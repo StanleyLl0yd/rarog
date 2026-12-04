@@ -1,6 +1,6 @@
 use rarog_engine::{
-    DEFAULT_MAX_DOCUMENT_SOURCE_BYTES, Engine, NavigationCompletion, NavigationRequest,
-    NavigationStartOutcome, RenderOptions, ViewOptions,
+    DEFAULT_MAX_DOCUMENT_SOURCE_BYTES, Engine, NavigationCompletion, NavigationId,
+    NavigationRequest, NavigationStartOutcome, RenderOptions, View, ViewOptions,
 };
 use rarog_fetch::{
     CredentialsMode, DEFAULT_MAX_HEADER_BYTES, FetchError, FetchErrorKind, FetchResponse,
@@ -16,11 +16,16 @@ use std::time::{Duration, Instant};
 use ureq::tls::{RootCerts, TlsConfig};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(30);
+const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) fn render_url(url: &str, output: &str) -> Result<(), Box<dyn Error>> {
+pub(super) fn render_url(
+    url: &str,
+    output: &str,
+    follow: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
     let page = render_document(
         url,
+        follow,
         &mut HttpNetwork::new(agent(ureq::Proxy::try_from_env())),
     )?;
     std::fs::write(output, page.ppm)?;
@@ -56,7 +61,7 @@ impl HttpNetwork {
     fn new(agent: ureq::Agent) -> Self {
         Self {
             agent,
-            deadline: Instant::now() + DOCUMENT_TIMEOUT,
+            deadline: Instant::now() + RENDER_TIMEOUT,
             next_ticket: NonZeroU64::MIN,
             pending: None,
         }
@@ -81,7 +86,7 @@ impl HttpNetwork {
     fn exchange(&self, request: NetworkRequest) -> Result<FetchResponse, FetchError> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(FetchError::network("document network deadline exceeded"));
+            return Err(FetchError::network("render network deadline exceeded"));
         }
         let mut wire_request = self
             .agent
@@ -213,7 +218,11 @@ struct RenderedPage {
     discovered: usize,
 }
 
-fn render_document(url: &str, network: &mut HttpNetwork) -> Result<RenderedPage, Box<dyn Error>> {
+fn render_document(
+    url: &str,
+    follow: Option<&str>,
+    network: &mut HttpNetwork,
+) -> Result<RenderedPage, Box<dyn Error>> {
     let engine = Engine::builder().build()?;
     let mut view = engine.create_view(ViewOptions::default())?;
     let NavigationStartOutcome::Started(start) =
@@ -228,7 +237,43 @@ fn render_document(url: &str, network: &mut HttpNetwork) -> Result<RenderedPage,
     })?;
     let context = host.open_navigation_context(request.url())?;
     let capability = host.grant_navigation_context_network_capability(context.context())?;
-    let response = host_exchange(&mut host, capability, request, network)?;
+    let initial_resources = load_page(
+        &mut view, &mut host, capability, navigation, request, network,
+    )?;
+    let (loaded, discovered) = if let Some(element_id) = follow {
+        let start = match view.begin_named_link_navigation(element_id)? {
+            Some(NavigationStartOutcome::Started(start)) => start,
+            Some(NavigationStartOutcome::Blocked) => {
+                return Err("link navigation was blocked".into());
+            }
+            None => return Err("no eligible same-origin link with that HTML id".into()),
+        };
+        let (navigation, request) = start.into_parts().0.into_parts();
+        host.navigate_navigation_context(context.context(), request.url())?;
+        load_page(
+            &mut view, &mut host, capability, navigation, request, network,
+        )?
+    } else {
+        initial_resources
+    };
+    let frame = view.render(RenderOptions::default().viewport)?;
+    Ok(RenderedPage {
+        ppm: frame.framebuffer.to_ppm(),
+        display_commands: frame.display_list.len(),
+        loaded,
+        discovered,
+    })
+}
+
+fn load_page(
+    view: &mut View,
+    host: &mut HostControlPlane,
+    capability: NavigationContextCapability,
+    navigation: NavigationId,
+    request: NetworkRequest,
+    network: &mut HttpNetwork,
+) -> Result<(usize, usize), Box<dyn Error>> {
+    let response = host_exchange(host, capability, request, network)?;
     match view.complete_navigation(navigation, response) {
         NavigationCompletion::Committed(_) => {}
         NavigationCompletion::Failed(error) => return Err(error.into()),
@@ -242,7 +287,7 @@ fn render_document(url: &str, network: &mut HttpNetwork) -> Result<RenderedPage,
     let mut loaded = 0;
     for (index, resource) in resources.into_iter().enumerate() {
         let (id, request) = resource.into_parts();
-        let result = host_exchange(&mut host, capability, request, network).and_then(|response| {
+        let result = host_exchange(host, capability, request, network).and_then(|response| {
             view.complete_document_subresource(id, response, decode_png)
                 .map_err(Into::into)
         });
@@ -256,13 +301,7 @@ fn render_document(url: &str, network: &mut HttpNetwork) -> Result<RenderedPage,
         }
     }
 
-    let frame = view.render(viewport)?;
-    Ok(RenderedPage {
-        ppm: frame.framebuffer.to_ppm(),
-        display_commands: frame.display_list.len(),
-        loaded,
-        discovered,
-    })
+    Ok((loaded, discovered))
 }
 
 fn decode_png(kind: &str, input: &[u8], limits: ImageResourceLimits) -> Option<DecodedImage> {
@@ -441,6 +480,7 @@ mod tests {
         ]);
         let page = render_document(
             &format!("{url}/index.html"),
+            None,
             &mut HttpNetwork::new(agent(None)),
         )
         .unwrap();
@@ -459,6 +499,54 @@ mod tests {
             assert!(!request.contains("\r\ncookie:"));
             assert!(!request.contains("\r\nauthorization:"));
         }
+    }
+
+    #[test]
+    fn loopback_link_navigation_renders_the_target_with_its_own_subresources() {
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/catalog/index.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<base href=/shop/><link rel=stylesheet href=old.css><a id=details href=item.html?sku=42#details>Details</a>",
+            },
+            Reply {
+                path: "/shop/old.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"#details { background: red }",
+            },
+            Reply {
+                path: "/shop/item.html?sku=42",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<link rel=stylesheet href=item.css><p id=details>Item</p><img src=item.png>",
+            },
+            Reply {
+                path: "/shop/item.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p { background: lime; width: 20px; height: 20px } img { width: 8px }",
+            },
+            Reply {
+                path: "/shop/item.png",
+                status: "200 OK",
+                headers: "Content-Type: image/png",
+                body: IMAGE,
+            },
+        ]);
+        let page = render_document(
+            &format!("{url}/catalog/index.html"),
+            Some("details"),
+            &mut HttpNetwork::new(agent(None)),
+        )
+        .unwrap();
+        assert_eq!((page.loaded, page.discovered), (2, 2));
+        let pixels = page.ppm.splitn(4, |&byte| byte == b'\n').nth(3).unwrap();
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 255, 0]));
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 0, 255]));
+        assert!(!pixels.chunks_exact(3).any(|pixel| pixel == [255, 0, 0]));
+        assert_eq!(server.join().unwrap().len(), 5);
     }
 
     #[test]

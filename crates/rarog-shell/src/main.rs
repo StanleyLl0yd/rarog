@@ -17,14 +17,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let input = args.next().unwrap_or_else(|| "examples/hello.html".into());
     if input == "--url" {
-        let url = args
-            .next()
-            .ok_or("usage: rarog-shell --url URL [output.ppm]")?;
-        let output = args.next().unwrap_or_else(|| "rarog.ppm".into());
+        const USAGE: &str = "usage: rarog-shell --url URL [output.ppm] [--follow LINK_ID]";
+        let url = args.next().ok_or(USAGE)?;
+        let mut args = args.peekable();
+        let output = if args.peek().is_some_and(|arg| arg != "--follow") {
+            args.next().ok_or(USAGE)?
+        } else {
+            "rarog.ppm".into()
+        };
+        let follow = match args.next().as_deref() {
+            Some("--follow") => Some(args.next().filter(|id| !id.is_empty()).ok_or(USAGE)?),
+            None => None,
+            _ => return Err(USAGE.into()),
+        };
         if args.next().is_some() {
-            return Err("usage: rarog-shell --url URL [output.ppm]".into());
+            return Err(USAGE.into());
         }
-        return remote::render_url(&url, &output);
+        return remote::render_url(&url, &output, follow.as_deref());
     }
     let output = args.next().unwrap_or_else(|| "rarog.ppm".into());
     let source = fs::read_to_string(&input)?;

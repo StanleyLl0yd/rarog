@@ -88,6 +88,11 @@ impl NetworkCapability for FixtureNetwork {
 struct FixturePolicy;
 
 impl HostPolicy for FixturePolicy {
+    fn allow_navigation(&self, _view: ViewId, request: &NavigationRequest) -> bool {
+        !request.url.as_str().ends_with("/denied.html")
+            && (!request.url.as_str().contains("/assets/details.html") || request.user_initiated)
+    }
+
     fn allow_resource_request(&self, _view: ViewId, request: &ResourceRequest) -> bool {
         !request.url.as_str().ends_with("/blocked.png")
     }
@@ -125,6 +130,95 @@ fn commit_fixture(view: &mut View, html: &str) {
         NavigationCompletion::Committed(_)
     ));
     view.render(VIEWPORT).unwrap();
+}
+
+#[test]
+fn named_link_navigation_resolves_the_document_base_and_applies_host_policy() {
+    let mut view = new_view(ResourceBudget::default());
+    assert!(
+        view.begin_named_link_navigation("details")
+            .unwrap()
+            .is_none()
+    );
+    commit_fixture(
+        &mut view,
+        r#"<base href="/assets/" target="_blank">
+            <a id="details" target="_self" href="details.html?lang=en#facts">Details</a>
+            <a id="denied" target="_self" href="denied.html">Denied</a>
+            <a id="new-window" href="details.html">New window</a>"#,
+    );
+    let (previous, _) = navigate(&mut view, URL);
+    assert!(
+        view.begin_named_link_navigation("new-window")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        view.begin_named_link_navigation("denied").unwrap(),
+        Some(NavigationStartOutcome::Blocked)
+    );
+    assert_eq!(view.pending_navigation(), Some(previous));
+
+    let Some(NavigationStartOutcome::Started(start)) =
+        view.begin_named_link_navigation("details").unwrap()
+    else {
+        panic!("expected user-initiated same-origin navigation");
+    };
+    let (transport, superseded) = start.into_parts();
+    assert_eq!(superseded, Some(previous));
+    let (id, request) = transport.into_parts();
+    assert_eq!(
+        request.url().as_str(),
+        "https://app.example.test/assets/details.html?lang=en"
+    );
+    let NavigationCompletion::Committed(commit) = view.complete_navigation(
+        id,
+        response(
+            request.url().as_str(),
+            "text/html; charset=utf-8",
+            b"<p>Details</p>",
+        ),
+    ) else {
+        panic!("link navigation did not commit");
+    };
+    assert_eq!(commit.url().fragment(), Some("facts"));
+    assert!(
+        view.begin_named_link_navigation("details")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn named_link_navigation_leaves_unsupported_targets_unstarted() {
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(
+        &mut view,
+        r##"<a id="cross" href="https://other.example.test/">Cross-origin</a>
+            <a id="downgrade" href="http://app.example.test/">Downgrade</a>
+            <a id="credentials" href="https://fixture@app.example.test/details.html">Credentials</a>
+            <a id="scheme" href="mailto:test@example.test">Mail</a>
+            <a id="fragment" href="#details">Fragment</a>
+            <a id="download" href="file.html" download>Download</a>
+            <div id="not-link" href="details.html">Not a link</div>
+            <template><a id="template" href="details.html">Template</a></template>"##,
+    );
+    for id in [
+        "cross",
+        "downgrade",
+        "credentials",
+        "scheme",
+        "fragment",
+        "download",
+        "not-link",
+        "template",
+    ] {
+        assert!(
+            view.begin_named_link_navigation(id).unwrap().is_none(),
+            "{id}"
+        );
+    }
+    assert_eq!(view.pending_navigation(), None);
 }
 
 fn exchange(

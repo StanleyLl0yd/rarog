@@ -1,9 +1,9 @@
 use super::{
     BaseUrl, EngineError, FrameCause, NavigationId, RequestDestination, RequestDisposition,
-    ResourceRequest, View, ViewId,
+    ResourceRequest, View, ViewId, document_base_url, html_elements,
 };
 use crate::RenderError;
-use rarog_dom::{Document, ElementData, Namespace, NodeId, NodeKind};
+use rarog_dom::{ElementData, NodeId};
 use rarog_fetch::{
     CredentialsMode, FetchLimits, FetchRequest, FetchResponse, NetworkRequest, RedirectMode,
     RequestDestination as FetchDestination, RequestMode,
@@ -110,14 +110,7 @@ impl View {
         else {
             return Ok(Vec::new());
         };
-        let base = html_elements(document)
-            .find_map(|(_, element)| {
-                (element.tag_name.as_str() == "base")
-                    .then(|| element.attributes.get("href"))
-                    .flatten()
-            })
-            .and_then(|href| document_url.join(href).ok())
-            .unwrap_or_else(|| document_url.clone());
+        let base = document_base_url(document, document_url);
 
         self.document_subresources.navigation = None;
         if html_elements(document).any(|(_, element)| {
@@ -272,29 +265,6 @@ impl View {
         self.frame_scheduler.request(FrameCause::ResourceReady);
         Ok(true)
     }
-}
-
-fn html_elements(document: &Document) -> impl Iterator<Item = (NodeId, &ElementData)> {
-    let mut stack = vec![document.root()];
-    std::iter::from_fn(move || {
-        while let Some(id) = stack.pop() {
-            let node = document.node(id)?;
-            if let NodeKind::Element(element) = &node.kind {
-                if element.namespace == Namespace::Html {
-                    if !matches!(
-                        element.tag_name.as_str(),
-                        "template" | "picture" | "noscript"
-                    ) {
-                        stack.extend(node.children.iter().rev().copied());
-                        return Some((id, element));
-                    }
-                    continue;
-                }
-            }
-            stack.extend(node.children.iter().rev().copied());
-        }
-        None
-    })
 }
 
 fn attr_is(element: &ElementData, name: &str, value: &str) -> bool {
