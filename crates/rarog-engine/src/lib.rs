@@ -3655,9 +3655,10 @@ mod tests {
             first.framebuffer.stable_hash64(),
             18_007_819_523_596_154_863
         );
+        // The UA stylesheet hides the parsed head, changing style and layout snapshots.
         assert_eq!(
             first.deterministic_signature_hash(),
-            9_860_244_826_400_266_395
+            2_536_585_354_823_290_754
         );
     }
 }

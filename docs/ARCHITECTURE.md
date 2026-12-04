@@ -401,6 +401,10 @@ origin → layer → specificity → sheet order → rule order → declaration 
 
 The original R0 style-source/cascade boundary remains the ownership model, while R1 added standards-oriented CSS syntax parsing, importance, inheritance, CSS-wide values, selector combinators, attribute selectors, pseudo-classes and namespace-aware matching. This remains a bounded implementation rather than a claim of CSS Cascade or selector completeness.
 
+R6 resolves HTML directionality in the DOM and uses it to match `:dir(ltr)` and `:dir(rtl)`. Initial form values and first-strong Unicode text participate. The document caches at most one auto-direction result per applicable node and clears the cache on relevant mutation. CSS supports bounded `:not()` lists of compound selectors. A relevant connected mutation conservatively invalidates styles throughout the document when these selectors have nonlocal dependencies. CSS writing-mode direction, live form value state, shadow-tree directionality and complex selector arguments to `:not()` remain outside this slice.
+
+The UA stylesheet keeps document metadata such as `head`, `title` and `script` out of layout and paint. The DOM and stylesheet collection still see their underlying content.
+
 ### Invalidation primitives
 
 Selectors expose a `SelectorInvalidationKey` containing the tag/ID/class keys that can make the selector relevant. `InvalidationSet::from_document_since` converts DOM mutation records into conservative dirty flags:

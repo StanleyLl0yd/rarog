@@ -339,6 +339,14 @@ pub struct Specificity {
     pub types: u16,
 }
 
+impl Specificity {
+    fn add(&mut self, other: Self) {
+        self.ids = self.ids.saturating_add(other.ids);
+        self.classes = self.classes.saturating_add(other.classes);
+        self.types = self.types.saturating_add(other.types);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SelectorInvalidationKey {
     pub tag: Option<String>,
@@ -363,6 +371,7 @@ pub enum SelectorDependencyScope {
     Descendants,
     FollowingSiblings,
     SiblingSet,
+    Document,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -405,9 +414,10 @@ impl SelectorInvalidationDependencies {
         &'a self,
         name: &'a str,
     ) -> impl Iterator<Item = &'a SelectorDependency> + 'a {
-        self.entries
-            .iter()
-            .filter(move |dependency| dependency.trigger.depends_on_attribute(name))
+        self.entries.iter().filter(move |dependency| {
+            dependency.scope != SelectorDependencyScope::Document
+                && dependency.trigger.depends_on_attribute(name)
+        })
     }
 }
 
@@ -586,7 +596,9 @@ impl StyleSet {
         let mut set = Self::default();
         set.stylesheets.push(Stylesheet::parse(
             StyleSource::user_agent(),
-            "body { margin: 8px; background-color: white; } style { display: none; }",
+            "body { margin: 8px; background-color: white; }
+             area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp,
+             script, style, template, title { display: none; }",
         ));
 
         let mut author_sources = Vec::new();
@@ -1870,11 +1882,8 @@ fn parse_color(value: &str) -> Option<Color> {
     if value.eq_ignore_ascii_case("transparent") {
         return Some(Color::TRANSPARENT);
     }
-    if value.eq_ignore_ascii_case("white") {
-        return Some(Color::WHITE);
-    }
-    if value.eq_ignore_ascii_case("black") {
-        return Some(Color::BLACK);
+    if let Ok((red, green, blue)) = cssparser::color::parse_named_color(value) {
+        return Some(Color::rgb(red, green, blue));
     }
 
     let hex = value.strip_prefix('#')?;
@@ -1951,7 +1960,34 @@ impl InvalidationSet {
             Err(_) => return Self::for_stylesheet_change(document),
         };
 
+        let has_document_dependencies = dependencies.has_scope(SelectorDependencyScope::Document);
         for record in records {
+            // Text can change an ancestor's directionality, which can in turn affect
+            // descendants and sibling selectors outside the mutated subtree.
+            if has_document_dependencies
+                && match &record.kind {
+                    MutationKind::NodeCreated { .. } => false,
+                    MutationKind::ChildAdded { parent, .. } => document.is_connected(*parent),
+                    MutationKind::Reparented {
+                        old_parent,
+                        new_parent,
+                        ..
+                    } => old_parent
+                        .iter()
+                        .chain(new_parent)
+                        .any(|parent| document.is_connected(*parent)),
+                    MutationKind::Attribute { node, name } => {
+                        dependencies.entries().iter().any(|dependency| {
+                            dependency.scope == SelectorDependencyScope::Document
+                                && (dependency.trigger.attributes.is_empty()
+                                    || dependency.trigger.depends_on_attribute(name))
+                        }) && document.is_connected(*node)
+                    }
+                    MutationKind::CharacterData { node } => document.is_connected(*node),
+                }
+            {
+                return Self::for_stylesheet_change(document);
+            }
             match &record.kind {
                 MutationKind::NodeCreated { node } => {
                     if document.is_connected(*node) {
@@ -2114,6 +2150,7 @@ impl InvalidationSet {
                         self.mark_child_subtrees(document, parent, DirtyFlags::STYLE_LAYOUT_PAINT);
                     }
                 }
+                SelectorDependencyScope::Document => {}
             }
         }
         affected
@@ -2218,6 +2255,49 @@ mod tests {
         );
         assert!(selector.matches(&document, node));
         assert_eq!(selector.invalidation_key().id.as_deref(), Some("hero"));
+    }
+
+    #[test]
+    fn direction_and_negation_require_valid_arguments_and_use_selector_specificity() {
+        let (document, node) = document_with_element("div", &[("dir", "RTL"), ("class", "card")]);
+        for source in [
+            ":DIR( rtl )",
+            ":not(:dir(ltr), #other)",
+            ":not(:dir(unknown))",
+        ] {
+            assert!(
+                parse_selector(source).unwrap().matches(&document, node),
+                "{source}"
+            );
+        }
+        for source in [":dir(unknown)", ":not(:dir(rtl), #other)", ":not(div.card)"] {
+            assert!(
+                !parse_selector(source).unwrap().matches(&document, node),
+                "{source}"
+            );
+        }
+        for source in [
+            ":dir()",
+            ":dir(\"rtl\")",
+            ":dir(rtl ltr)",
+            ":not()",
+            ":not(div > span)",
+            ":not(.card, :unsupported)",
+        ] {
+            assert!(parse_selector(source).is_none(), "{source}");
+        }
+        let too_deep = format!("{}div{}", ":not(".repeat(9), ")".repeat(9),);
+        assert!(parse_selector(&too_deep).is_none());
+        assert_eq!(
+            parse_selector("div:not(.card, #other):dir(ltr)")
+                .unwrap()
+                .specificity(),
+            Specificity {
+                ids: 1,
+                classes: 1,
+                types: 1
+            },
+        );
     }
 
     #[test]
