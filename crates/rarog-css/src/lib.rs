@@ -605,6 +605,14 @@ pub struct StyleSet {
 
 impl StyleSet {
     pub fn for_document(document: &Document) -> Self {
+        Self::for_document_with_linked_stylesheets(document, &BTreeMap::new())
+    }
+
+    /// Linked sheets are keyed by their owner element to preserve document order.
+    pub fn for_document_with_linked_stylesheets(
+        document: &Document,
+        linked: &BTreeMap<NodeId, String>,
+    ) -> Self {
         let mut set = Self::default();
         set.stylesheets.push(Stylesheet::parse(
             StyleSource::user_agent(),
@@ -617,7 +625,7 @@ impl StyleSet {
         ));
 
         let mut author_sources = Vec::new();
-        collect_style_elements(document, document.root(), &mut author_sources);
+        collect_style_elements(document, linked, &mut author_sources);
         for (index, css) in author_sources.into_iter().enumerate() {
             set.stylesheets.push(Stylesheet::parse(
                 StyleSource::author(index as u32 + 1, format!("style-element-{}", index + 1)),
@@ -1088,8 +1096,12 @@ fn apply_property_value(style: &mut ComputedStyle, property: PropertyId, value: 
     }
 }
 
-fn collect_style_elements(document: &Document, node: NodeId, output: &mut Vec<String>) {
-    let mut stack = vec![node];
+fn collect_style_elements(
+    document: &Document,
+    linked: &BTreeMap<NodeId, String>,
+    output: &mut Vec<String>,
+) {
+    let mut stack = vec![document.root()];
     while let Some(node) = stack.pop() {
         let Some(current) = document.node(node) else {
             continue;
@@ -1102,6 +1114,9 @@ fn collect_style_elements(document: &Document, node: NodeId, output: &mut Vec<St
                 output.push(text);
             }
             continue;
+        }
+        if let Some(text) = linked.get(&node) {
+            output.push(text.clone());
         }
         stack.extend(current.children.iter().rev().copied());
     }

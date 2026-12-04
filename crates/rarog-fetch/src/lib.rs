@@ -450,6 +450,7 @@ impl FetchRequest {
             method: self.method.clone(),
             headers: self.headers.clone(),
             body: self.body.clone(),
+            credentials: self.credentials,
             max_response_body_bytes: self.limits.max_response_body_bytes,
         }
     }
@@ -460,6 +461,7 @@ impl FetchRequest {
             method: self.method,
             headers: self.headers,
             body: self.body,
+            credentials: self.credentials,
             max_response_body_bytes: self.limits.max_response_body_bytes,
         }
     }
@@ -471,6 +473,7 @@ pub struct NetworkRequest {
     method: FetchMethod,
     headers: HeaderList,
     body: Option<Vec<u8>>,
+    credentials: CredentialsMode,
     max_response_body_bytes: usize,
 }
 
@@ -493,6 +496,10 @@ impl NetworkRequest {
 
     pub fn max_response_body_bytes(&self) -> usize {
         self.max_response_body_bytes
+    }
+
+    pub fn credentials(&self) -> CredentialsMode {
+        self.credentials
     }
 }
 

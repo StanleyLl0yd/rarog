@@ -12,17 +12,20 @@ use rarog_compositor::{
 use rarog_css::{ComputedStyle, DirtyFlags, InvalidationSet, StyleSet, computed_style};
 use rarog_dom::{Document, MutationError, MutationKind, NodeId, NodeKind};
 use rarog_layout::{
-    Fragment, LayoutNode, LayoutOutput, build_layout_tree, fragment_flow_start_index,
-    fragment_for_dom, fragments_for_dom, layout_document_with_styles, refresh_layout_subtrees,
-    refresh_text_nodes, relayout_fragment_flow, relayout_fragment_subtree, relayout_tree,
+    Fragment, LayoutNode, LayoutOutput, build_layout_tree, build_layout_tree_with_images,
+    fragment_flow_start_index, fragment_for_dom, fragments_for_dom, layout_document_with_styles,
+    refresh_layout_subtrees, refresh_text_nodes, relayout_fragment_flow, relayout_fragment_subtree,
+    relayout_tree,
 };
 use rarog_paint::{
     DamageRegion, DisplayCommand, DisplayList, DisplayListError, Framebuffer, FramebufferError,
-    build_display_list, replace_display_items_for_fragment, replace_display_items_for_fragments,
+    build_display_list, build_display_list_with_images, replace_display_items_for_fragment,
+    replace_display_items_for_fragments,
 };
 use rarog_resources::{
-    ImageDecodeOutcome, ImageDecodeQueue, ImageDecodeQueueError, ImageDecodeRequestId,
-    ImageDecodeReservation, ImageDecodeWork, ImageResourceId, ImageResourceRef, ImageResourceStore,
+    DecodedImage, ImageDecodeOutcome, ImageDecodeQueue, ImageDecodeQueueError,
+    ImageDecodeRequestId, ImageDecodeReservation, ImageDecodeWork, ImageResourceId,
+    ImageResourceRef, ImageResourceStore,
 };
 use rarog_types::{Color, Point, Size};
 use std::collections::{BTreeMap, BTreeSet};
@@ -360,6 +363,8 @@ pub struct RenderSession {
     viewport_translation: Point,
     image_resources: ImageResourceStore,
     image_decodes: ImageDecodeQueue,
+    linked_stylesheets: BTreeMap<NodeId, String>,
+    document_images: BTreeMap<NodeId, ImageResourceRef>,
     pending_image_refreshes: BTreeMap<ImageResourceId, ImageResourceRef>,
     dirty: DirtyState,
     observability: RenderObservability,
@@ -396,6 +401,8 @@ impl RenderSession {
             viewport_translation: Point::default(),
             image_resources: ImageResourceStore::default(),
             image_decodes: ImageDecodeQueue::default(),
+            linked_stylesheets: BTreeMap::new(),
+            document_images: BTreeMap::new(),
             pending_image_refreshes: BTreeMap::new(),
             dirty: DirtyState::clean_at(generation),
             observability: output.observability,
@@ -536,18 +543,63 @@ impl RenderSession {
         self.observability
     }
 
+    fn install_linked_stylesheet(&mut self, node: NodeId, css: String) -> Result<(), RenderError> {
+        self.linked_stylesheets.insert(node, css);
+        if let Err(error) = self.resize_render_state(self.options.viewport) {
+            self.linked_stylesheets.remove(&node);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn install_document_image(
+        &mut self,
+        node: NodeId,
+        image: DecodedImage,
+    ) -> Result<(), RenderError> {
+        let id = self
+            .image_resources
+            .reserve()
+            .map_err(ImageDecodeQueueError::from)?;
+        let reference = match self.image_resources.resolve(id, image) {
+            Ok(reference) => reference,
+            Err(error) => {
+                self.image_resources.remove(id);
+                return Err(ImageDecodeQueueError::from(error).into());
+            }
+        };
+        self.document_images.insert(node, reference);
+        if let Err(error) = self.resize_render_state(self.options.viewport) {
+            self.document_images.remove(&node);
+            self.image_resources.remove(id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(crate) fn resize_render_state(&mut self, viewport: Size) -> Result<(), RenderError> {
         validate_viewport_size(viewport)?;
         validate_document_limits(&self.document, self.limits)?;
         let total_started = Instant::now();
 
         let stage_started = Instant::now();
-        let styles = StyleSet::for_document(&self.document);
+        let styles = StyleSet::for_document_with_linked_stylesheets(
+            &self.document,
+            &self.linked_stylesheets,
+        );
         validate_style_limits(&styles, self.limits)?;
         let style = stage_started.elapsed();
 
         let stage_started = Instant::now();
-        let tree = build_layout_tree(&self.document, &styles);
+        let tree = build_layout_tree_with_images(&self.document, &styles, &|node| {
+            let image = self
+                .image_resources
+                .image(*self.document_images.get(&node)?)?;
+            Some(Size {
+                width: image.width() as f32,
+                height: image.height() as f32,
+            })
+        });
         let layout_tree = stage_started.elapsed();
 
         let stage_started = Instant::now();
@@ -557,7 +609,9 @@ impl RenderSession {
         validate_layout_limits(&layout, self.limits)?;
 
         let stage_started = Instant::now();
-        let display_list = build_display_list(&layout.fragments);
+        let display_list = build_display_list_with_images(&layout.fragments, |fragment| {
+            self.document_images.get(&fragment.dom_node?).copied()
+        });
         validate_display_list_limits(&display_list, self.limits)?;
         let damage = DamageRegion::between(Some(&self.display_list), &display_list);
         let display_list_revision = next_display_list_revision(
@@ -628,6 +682,22 @@ impl RenderSession {
         let dirty_nodes = dirty.entries().len();
         let no_document_updates =
             !mutation_history_lost && (mutations.is_empty() || dirty_nodes == 0);
+
+        if !no_document_updates
+            && (!self.linked_stylesheets.is_empty() || !self.document_images.is_empty())
+        {
+            self.resize_render_state(self.options.viewport)?;
+            return Ok(IncrementalReport {
+                mode: IncrementalMode::FullRebuild,
+                from_generation,
+                through_generation,
+                dirty_nodes,
+                patched_nodes: 0,
+                retained_display_list: false,
+                styles_rebuilt: true,
+                elapsed: update_started.elapsed(),
+            });
+        }
 
         if no_document_updates && self.pending_image_refreshes.is_empty() {
             dirty.clear();

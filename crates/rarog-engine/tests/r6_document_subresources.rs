@@ -1,0 +1,411 @@
+use rarog_engine::{
+    DocumentSubresourceError, Engine, EngineError, HostPolicy, NavigationCompletion, NavigationId,
+    NavigationRequest, NavigationStartOutcome, RequestDestination, ResourceBudget, ResourceRequest,
+    View, ViewId, ViewOptions,
+};
+use rarog_fetch::{
+    CredentialsMode, FetchError, FetchResponse, HeaderList, NetworkCapability, NetworkPoll,
+    NetworkRequest, NetworkTicket,
+};
+use rarog_host::{HostControlPlane, HostLimits, NavigationContextCapability};
+use rarog_paint::DisplayCommand;
+use rarog_resources::{DecodedImage, ImageResourceLimits};
+use rarog_types::{Color, Size};
+use rarog_url::WebUrl;
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+
+const URL: &str = "https://app.example.test/catalog/index.html";
+const CSS_URL: &str = "https://app.example.test/assets/style.css";
+const IMAGE_URL: &str = "https://app.example.test/assets/sample.png";
+const VIEWPORT: Size = Size {
+    width: 120.0,
+    height: 100.0,
+};
+const HTML: &str = r#"<base href="/assets/">
+    <link rel="stylesheet" href="style.css#sheet">
+    <style>#title { color: red }</style>
+    <div id="title">Catalog</div>
+    <img src="sample.png">
+    <img src="https://other.example.test/other.png">
+    <img src="http://app.example.test/downgrade.png">
+    <img src="https://alice@app.example.test/private.png">
+    <img src="blocked.png">
+    <link rel="stylesheet" href="signed.css" integrity="sha256-fixture">"#;
+
+// Two opaque sRGB pixels, blue and black, encoded as PNG.
+const IMAGE: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 123, 64, 232, 221, 0, 0, 0, 15, 73, 68, 65, 84, 120, 156, 99, 96, 96, 248, 207, 192, 192,
+    0, 0, 4, 3, 1, 0, 181, 209, 237, 135, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+#[derive(Default)]
+struct FixtureNetwork {
+    requests: Vec<String>,
+    pending: BTreeMap<NetworkTicket, FetchResponse>,
+}
+
+impl NetworkCapability for FixtureNetwork {
+    fn start(&mut self, request: NetworkRequest) -> Result<NetworkTicket, FetchError> {
+        assert_eq!(request.method().as_str(), "GET");
+        assert!(request.headers().is_empty());
+        let url = request.url().as_str();
+        assert_eq!(
+            request.credentials(),
+            if url == URL {
+                CredentialsMode::Include
+            } else {
+                CredentialsMode::Omit
+            }
+        );
+        let (kind, body) = match url {
+            URL => ("text/html; charset=utf-8", HTML.as_bytes()),
+            CSS_URL => (
+                "text/css",
+                b"#title { color: blue; background: green } img { width: 10px }".as_slice(),
+            ),
+            IMAGE_URL => ("image/png", IMAGE),
+            other => panic!("unexpected fixture request: {other}"),
+        };
+        assert!(body.len() <= request.max_response_body_bytes());
+        self.requests.push(url.to_owned());
+        let ticket = NetworkTicket::new(NonZeroU64::new(self.requests.len() as u64).unwrap());
+        self.pending.insert(ticket, response(url, kind, body));
+        Ok(ticket)
+    }
+
+    fn poll(&mut self, ticket: NetworkTicket) -> Result<NetworkPoll, FetchError> {
+        Ok(NetworkPoll::Complete(self.pending.remove(&ticket).unwrap()))
+    }
+
+    fn cancel(&mut self, ticket: NetworkTicket) -> Result<(), FetchError> {
+        self.pending.remove(&ticket);
+        Ok(())
+    }
+}
+
+struct FixturePolicy;
+
+impl HostPolicy for FixturePolicy {
+    fn allow_resource_request(&self, _view: ViewId, request: &ResourceRequest) -> bool {
+        !request.url.as_str().ends_with("/blocked.png")
+    }
+}
+
+fn response(url: &str, kind: &str, body: &[u8]) -> FetchResponse {
+    let mut headers = HeaderList::default();
+    headers.append("content-type", kind).unwrap();
+    FetchResponse::try_new(
+        Some(WebUrl::parse(url).unwrap()),
+        200,
+        headers,
+        body.to_vec(),
+        usize::MAX,
+    )
+    .unwrap()
+}
+
+fn navigate(view: &mut View, url: &str) -> (NavigationId, NetworkRequest) {
+    let NavigationStartOutcome::Started(start) =
+        view.begin_navigation(NavigationRequest::new(url)).unwrap()
+    else {
+        panic!("fixture navigation was blocked");
+    };
+    start.into_parts().0.into_parts()
+}
+
+fn commit_fixture(view: &mut View, html: &str) {
+    let (navigation, _) = navigate(view, URL);
+    assert!(matches!(
+        view.complete_navigation(
+            navigation,
+            response(URL, "text/html; charset=utf-8", html.as_bytes())
+        ),
+        NavigationCompletion::Committed(_)
+    ));
+    view.render(VIEWPORT).unwrap();
+}
+
+fn exchange(
+    host: &mut HostControlPlane,
+    capability: NavigationContextCapability,
+    request: NetworkRequest,
+    network: &mut FixtureNetwork,
+) -> FetchResponse {
+    let operation = host
+        .start_navigation_context_network_operation(capability, request, network)
+        .unwrap();
+    let NetworkPoll::Complete(response) = host
+        .poll_navigation_context_network_operation(capability, operation, network)
+        .unwrap()
+    else {
+        panic!("fixture response must be ready");
+    };
+    response
+}
+
+fn new_view(budget: ResourceBudget) -> View {
+    Engine::builder()
+        .host_policy(FixturePolicy)
+        .resource_budget(budget)
+        .build()
+        .unwrap()
+        .create_view(ViewOptions::default())
+        .unwrap()
+}
+
+fn no_decoder(_: &str, _: &[u8], _: ImageResourceLimits) -> Option<DecodedImage> {
+    panic!("image decoder must not run");
+}
+
+#[test]
+fn authorized_document_stylesheet_and_raster_image_reach_the_framebuffer() {
+    let mut view = new_view(ResourceBudget::default());
+    let (navigation, request) = navigate(&mut view, URL);
+    let mut host = HostControlPlane::try_new(HostLimits::default()).unwrap();
+    let context = host.open_navigation_context(request.url()).unwrap();
+    let capability = host
+        .grant_navigation_context_network_capability(context.context())
+        .unwrap();
+    let mut network = FixtureNetwork::default();
+    let document = exchange(&mut host, capability, request, &mut network);
+    assert!(matches!(
+        view.complete_navigation(navigation, document),
+        NavigationCompletion::Committed(_)
+    ));
+    assert_eq!(
+        view.begin_document_subresources().unwrap_err(),
+        EngineError::NoActiveRenderSession
+    );
+    let initial = view.render(VIEWPORT).unwrap().framebuffer.stable_hash64();
+
+    let mut requests = view.begin_document_subresources().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(view.begin_document_subresources().unwrap().is_empty());
+    assert_eq!(requests[0].destination(), RequestDestination::Style);
+    assert_eq!(requests[1].destination(), RequestDestination::Image);
+    let (image, request) = requests.pop().unwrap().into_parts();
+    let image_response = exchange(&mut host, capability, request, &mut network);
+    assert!(
+        view.complete_document_subresource(image, image_response, |kind, bytes, limits| {
+            assert_eq!(kind, "image/png");
+            assert_eq!(bytes, IMAGE);
+            assert!(limits.max_pixels_per_resource >= 2);
+            Some(DecodedImage::try_new(2, 1, vec![Color::rgb(0, 0, 255), Color::BLACK]).unwrap())
+        })
+        .unwrap()
+    );
+    let (stylesheet, request) = requests.pop().unwrap().into_parts();
+    assert_eq!(stylesheet.navigation(), navigation);
+    let stylesheet_response = exchange(&mut host, capability, request, &mut network);
+    assert!(
+        view.complete_document_subresource(stylesheet, stylesheet_response, no_decoder)
+            .unwrap()
+    );
+    assert_eq!(network.requests, [URL, IMAGE_URL, CSS_URL]);
+
+    for viewport in [
+        VIEWPORT,
+        Size {
+            width: 150.0,
+            ..VIEWPORT
+        },
+    ] {
+        let frame = view.render(viewport).unwrap();
+        assert_ne!(frame.framebuffer.stable_hash64(), initial);
+        assert!(!frame.damage.rects.is_empty());
+        let image = frame
+            .display_list
+            .commands()
+            .iter()
+            .find_map(|command| match command {
+                DisplayCommand::DrawImage { rect, image } => Some((*rect, *image)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((image.0.size.width, image.0.size.height), (10.0, 5.0));
+        assert!(frame.image_resources.image(image.1).is_some());
+        let commands = frame.display_list.commands();
+        assert!(commands.iter().any(|command| matches!(command,
+            DisplayCommand::TextPlaceholder { color, .. } if *color == Color::rgb(255, 0, 0)
+        )));
+        let pixels = frame.framebuffer.to_rgba8();
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .any(|pixel| pixel == [0, 128, 0, 255])
+        );
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .any(|pixel| pixel == [0, 0, 255, 255])
+        );
+    }
+}
+
+#[test]
+fn invalid_cancelled_and_replaced_responses_cannot_install_resources() {
+    let mut view = new_view(ResourceBudget::default());
+    let html =
+        "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/b.css><img src=/image.png>";
+    commit_fixture(&mut view, html);
+    let original = view.render(VIEWPORT).unwrap().framebuffer.stable_hash64();
+    let mut requests = view.begin_document_subresources().unwrap().into_iter();
+    let (wrong_url, _) = requests.next().unwrap().into_parts();
+    let (cancelled, _) = requests.next().unwrap().into_parts();
+    let (replaced, _) = requests.next().unwrap().into_parts();
+    let css = b"div { background: red }";
+    assert_eq!(
+        view.complete_document_subresource(
+            wrong_url,
+            response(CSS_URL, "text/css", css),
+            no_decoder
+        ),
+        Err(DocumentSubresourceError::InvalidResponse)
+    );
+    assert!(view.cancel_document_subresource(cancelled));
+    assert!(
+        !view
+            .complete_document_subresource(
+                cancelled,
+                response(CSS_URL, "text/css", css),
+                no_decoder
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        view.render(VIEWPORT).unwrap().framebuffer.stable_hash64(),
+        original
+    );
+    commit_fixture(&mut view, html);
+    assert!(
+        !view
+            .complete_document_subresource(
+                replaced,
+                response(IMAGE_URL, "image/png", IMAGE),
+                no_decoder
+            )
+            .unwrap()
+    );
+    assert_eq!(view.begin_document_subresources().unwrap().len(), 3);
+}
+
+#[test]
+fn response_budget_and_stylesheet_rebuild_failure_preserve_the_frame() {
+    let mut view = new_view(ResourceBudget {
+        max_document_source_bytes: 256,
+        max_css_rules: 30,
+        ..ResourceBudget::default()
+    });
+    commit_fixture(
+        &mut view,
+        "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/b.css><link rel=stylesheet href=/c.css><div>Hello</div>",
+    );
+    let mut requests = view.begin_document_subresources().unwrap().into_iter();
+    let (first, first_request) = requests.next().unwrap().into_parts();
+    let (second, second_request) = requests.next().unwrap().into_parts();
+    let (third, third_request) = requests.next().unwrap().into_parts();
+    let too_many = "a {color:red}".repeat(12);
+    assert!(matches!(
+        view.complete_document_subresource(
+            first,
+            response(
+                first_request.url().as_str(),
+                "text/css",
+                too_many.as_bytes()
+            ),
+            no_decoder
+        ),
+        Err(DocumentSubresourceError::Render(_))
+    ));
+    let original = view.render(VIEWPORT).unwrap().framebuffer.stable_hash64();
+    let css = format!("div {{ background: green }} /*{}*/", " ".repeat(128));
+    assert!(
+        view.complete_document_subresource(
+            second,
+            response(second_request.url().as_str(), "text/css", css.as_bytes()),
+            no_decoder
+        )
+        .unwrap()
+    );
+    let applied = view.render(VIEWPORT).unwrap().framebuffer.stable_hash64();
+    assert_ne!(original, applied);
+    assert_eq!(
+        view.complete_document_subresource(
+            third,
+            response(third_request.url().as_str(), "text/css", css.as_bytes()),
+            no_decoder
+        ),
+        Err(DocumentSubresourceError::ByteLimitExceeded)
+    );
+    assert_eq!(
+        view.render(VIEWPORT).unwrap().framebuffer.stable_hash64(),
+        applied
+    );
+}
+
+#[test]
+fn enforcing_policy_disables_fetch_until_subresource_csp_is_supported() {
+    let mut view = new_view(ResourceBudget::default());
+    let html = "<link rel=stylesheet href=/style.css><meta http-equiv=content-security-policy content=\"default-src 'none'\">";
+    commit_fixture(&mut view, html);
+    assert!(view.begin_document_subresources().unwrap().is_empty());
+
+    let (navigation, _) = navigate(&mut view, URL);
+    let mut headers = HeaderList::default();
+    headers
+        .append("content-type", "text/html; charset=utf-8")
+        .unwrap();
+    headers
+        .append("content-security-policy", "img-src 'none'")
+        .unwrap();
+    let document = FetchResponse::try_new(
+        Some(WebUrl::parse(URL).unwrap()),
+        200,
+        headers,
+        b"<img src=/image.png>".to_vec(),
+        256,
+    )
+    .unwrap();
+    assert!(matches!(
+        view.complete_navigation(navigation, document),
+        NavigationCompletion::Committed(_)
+    ));
+    view.render(VIEWPORT).unwrap();
+    assert!(view.begin_document_subresources().unwrap().is_empty());
+}
+
+#[test]
+fn mismatched_media_and_invalid_stylesheet_bytes_never_reach_the_renderer() {
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(
+        &mut view,
+        "<img src=/image.png><link rel=stylesheet href=/a.css>",
+    );
+    let original = view.render(VIEWPORT).unwrap().framebuffer.stable_hash64();
+    let mut requests = view.begin_document_subresources().unwrap().into_iter();
+    let (image, image_request) = requests.next().unwrap().into_parts();
+    let (sheet, sheet_request) = requests.next().unwrap().into_parts();
+
+    assert_eq!(
+        view.complete_document_subresource(
+            image,
+            response(image_request.url().as_str(), "image/svg+xml", b"<svg/>"),
+            no_decoder,
+        ),
+        Err(DocumentSubresourceError::UnsupportedContentType)
+    );
+    assert_eq!(
+        view.complete_document_subresource(
+            sheet,
+            response(sheet_request.url().as_str(), "text/css", &[255]),
+            no_decoder,
+        ),
+        Err(DocumentSubresourceError::InvalidStylesheetEncoding)
+    );
+    assert_eq!(
+        view.render(VIEWPORT).unwrap().framebuffer.stable_hash64(),
+        original
+    );
+}

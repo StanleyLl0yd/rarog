@@ -30,6 +30,9 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+mod subresources;
+pub use subresources::{DocumentSubresource, DocumentSubresourceError, DocumentSubresourceId};
+
 pub const DEFAULT_MAX_DOCUMENT_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -567,6 +570,7 @@ impl Engine {
             document_origin: None,
             next_navigation_id: 1,
             pending_navigation: None,
+            document_subresources: subresources::DocumentSubresources::default(),
             viewport: None,
             session: None,
             scroll_tree: None,
@@ -610,6 +614,7 @@ pub struct View {
     document_origin: Option<Origin>,
     next_navigation_id: u64,
     pending_navigation: Option<PendingNavigation>,
+    document_subresources: subresources::DocumentSubresources,
     viewport: Option<Size>,
     session: Option<RenderSession>,
     scroll_tree: Option<ScrollTree>,
@@ -970,6 +975,13 @@ impl View {
                     return NavigationCompletion::Failed(error);
                 }
                 self.document_origin = Some(origin);
+                if response
+                    .headers()
+                    .get_first("content-security-policy")
+                    .is_none()
+                {
+                    self.document_subresources.navigation = Some(navigation);
+                }
                 let commit = NavigationCommit {
                     navigation,
                     url: final_url,
@@ -1116,6 +1128,7 @@ impl View {
         });
         self.viewport = None;
         self.session = None;
+        self.document_subresources = subresources::DocumentSubresources::default();
         self.scroll_tree = None;
         self.pending_scroll_damage = DamageRegion::default();
         self.frame_scheduler = FrameScheduler::new();
@@ -1252,6 +1265,9 @@ impl View {
         damage
             .rects
             .extend(std::mem::take(&mut self.pending_scroll_damage).rects);
+        if std::mem::take(&mut self.document_subresources.presentation_pending) {
+            damage.rects.push(viewport_rect);
+        }
 
         let session = self
             .session

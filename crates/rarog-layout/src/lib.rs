@@ -1334,7 +1334,19 @@ pub fn layout_document(doc: &Document, viewport: Size) -> LayoutOutput {
 }
 
 pub fn build_layout_tree(doc: &Document, styles: &StyleSet) -> LayoutTree {
-    let mut tree_builder = LayoutTreeBuilder::new(styles);
+    build_layout_tree_with_images(doc, styles, &|_| None)
+}
+
+pub fn build_layout_tree_with_images(
+    doc: &Document,
+    styles: &StyleSet,
+    image_size: &dyn Fn(NodeId) -> Option<Size>,
+) -> LayoutTree {
+    let mut tree_builder = LayoutTreeBuilder {
+        next_id: 0,
+        styles,
+        image_size,
+    };
     let mut root = tree_builder
         .build_node(doc, doc.root(), None)
         .expect("document root always creates a layout root");
@@ -1451,6 +1463,7 @@ fn refresh_layout_subtree_recursive(
         let mut builder = LayoutTreeBuilder {
             next_id: *next_id,
             styles,
+            image_size: &|_| None,
         };
         let Some(mut replacement) = builder.build_node(document, dom_node, parent_style) else {
             return false;
@@ -1984,13 +1997,10 @@ fn relayout_fragment_child(
 struct LayoutTreeBuilder<'a> {
     next_id: usize,
     styles: &'a StyleSet,
+    image_size: &'a dyn Fn(NodeId) -> Option<Size>,
 }
 
 impl<'a> LayoutTreeBuilder<'a> {
-    fn new(styles: &'a StyleSet) -> Self {
-        Self { next_id: 0, styles }
-    }
-
     fn build_node(
         &mut self,
         doc: &Document,
@@ -2005,9 +2015,33 @@ impl<'a> LayoutTreeBuilder<'a> {
                 computed_style_with_parent(doc, node, self.styles, parent_style),
             ),
             NodeKind::Element(_) => {
-                let style = computed_style_with_parent(doc, node, self.styles, parent_style);
+                let mut style = computed_style_with_parent(doc, node, self.styles, parent_style);
                 if style.display_none {
                     return None;
+                }
+                if let Some(size) = (self.image_size)(node).filter(|size| {
+                    size.width.is_finite()
+                        && size.width > 0.0
+                        && size.height.is_finite()
+                        && size.height > 0.0
+                }) {
+                    let scaled = |length: f32, from: f32, to: f32| {
+                        (f64::from(length) * f64::from(to) / f64::from(from))
+                            .min(f64::from(f32::MAX)) as f32
+                    };
+                    match (style.width, style.height) {
+                        (None, None) => {
+                            style.width = Some(size.width);
+                            style.height = Some(size.height);
+                        }
+                        (Some(width), None) => {
+                            style.height = Some(scaled(width, size.width, size.height));
+                        }
+                        (None, Some(height)) => {
+                            style.width = Some(scaled(height, size.height, size.width));
+                        }
+                        (Some(_), Some(_)) => {}
+                    }
                 }
                 (LayoutNodeKind::Box, style)
             }

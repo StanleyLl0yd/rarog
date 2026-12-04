@@ -2,6 +2,8 @@
 
 Status: accepted
 
+The transport projection carries the credential mode so network adapters can honor credential omission for document subresources.
+
 ## Context
 
 R2 needs Fetch-facing request and response state before navigation, subresource loading and script APIs can share a coherent networking model. The browser engine must own URL/origin policy and Fetch semantics, while an embedder must remain free to choose the actual HTTP/network stack.
