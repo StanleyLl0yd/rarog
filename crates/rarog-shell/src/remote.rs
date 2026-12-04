@@ -1,0 +1,657 @@
+use rarog_engine::{
+    DEFAULT_MAX_DOCUMENT_SOURCE_BYTES, Engine, NavigationCompletion, NavigationId,
+    NavigationRequest, NavigationStartOutcome, RenderOptions, View, ViewOptions,
+};
+use rarog_fetch::{
+    CredentialsMode, DEFAULT_MAX_HEADER_BYTES, FetchError, FetchErrorKind, FetchResponse,
+    HeaderList, NetworkCapability, NetworkPoll, NetworkRequest, NetworkTicket,
+};
+use rarog_host::{HostControlPlane, HostLimits, NavigationContextCapability};
+use rarog_resources::{DecodedImage, ImageResourceLimits};
+use rarog_types::Color;
+use std::error::Error;
+use std::io::{Cursor, Read};
+use std::num::NonZeroU64;
+use std::time::{Duration, Instant};
+use ureq::tls::{RootCerts, TlsConfig};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) fn render_url(
+    url: &str,
+    output: &str,
+    follow: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    let page = render_document(
+        url,
+        follow,
+        &mut HttpNetwork::new(agent(ureq::Proxy::try_from_env())),
+    )?;
+    std::fs::write(output, page.ppm)?;
+    println!("Rarog rendered network document -> {output}");
+    println!("display commands: {}", page.display_commands);
+    println!("subresources loaded: {}/{}", page.loaded, page.discovered);
+    Ok(())
+}
+
+fn agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(proxy)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .max_response_header_size(DEFAULT_MAX_HEADER_BYTES)
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into()
+}
+
+struct HttpNetwork {
+    agent: ureq::Agent,
+    deadline: Instant,
+    next_ticket: NonZeroU64,
+    pending: Option<(NetworkTicket, NetworkRequest)>,
+}
+
+impl HttpNetwork {
+    fn new(agent: ureq::Agent) -> Self {
+        Self {
+            agent,
+            deadline: Instant::now() + RENDER_TIMEOUT,
+            next_ticket: NonZeroU64::MIN,
+            pending: None,
+        }
+    }
+
+    fn take_request(&mut self, ticket: NetworkTicket) -> Result<NetworkRequest, FetchError> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(active, _)| *active == ticket)
+        {
+            if let Some((_, request)) = self.pending.take() {
+                return Ok(request);
+            }
+        }
+        Err(FetchError::new(
+            FetchErrorKind::InvalidNetworkTicket,
+            "unknown HTTP request ticket",
+        ))
+    }
+
+    fn exchange(&self, request: NetworkRequest) -> Result<FetchResponse, FetchError> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(FetchError::network("render network deadline exceeded"));
+        }
+        let mut wire_request = self
+            .agent
+            .get(request.url().as_str())
+            .config()
+            .timeout_global(Some(remaining.min(REQUEST_TIMEOUT)))
+            .build()
+            .header("Accept-Encoding", "identity");
+        for header in request.headers().iter() {
+            let forward = match header.name() {
+                "authorization" | "cookie" => request.credentials() == CredentialsMode::Include,
+                "accept" | "accept-language" | "user-agent" => true,
+                _ => false,
+            };
+            if forward {
+                wire_request = wire_request.header(header.name(), header.value());
+            }
+        }
+        let mut response = wire_request.call().map_err(http_error)?;
+        let status = response.status();
+        let mut headers = HeaderList::default();
+        for (name, value) in response.headers() {
+            let value = value.to_str().map_err(|_| {
+                FetchError::new(
+                    FetchErrorKind::InvalidHeaderValue,
+                    "non-ASCII HTTP response header",
+                )
+            })?;
+            headers.append(name.as_str(), value)?;
+        }
+        let limit = request
+            .max_response_body_bytes()
+            .min(DEFAULT_MAX_DOCUMENT_SOURCE_BYTES);
+        let mut body = Vec::new();
+        if !status.is_redirection() {
+            if headers
+                .values("content-encoding")
+                .any(|value| !value.eq_ignore_ascii_case("identity"))
+            {
+                return Err(FetchError::policy("unsupported HTTP response encoding"));
+            }
+            response
+                .body_mut()
+                .as_reader()
+                .take(limit as u64 + 1)
+                .read_to_end(&mut body)
+                .map_err(|error| {
+                    FetchError::network(format!("HTTP response body failed: {}", error.kind()))
+                })?;
+        }
+        FetchResponse::try_new(
+            Some(request.url().clone()),
+            status.as_u16(),
+            headers,
+            body,
+            limit,
+        )
+    }
+}
+
+impl NetworkCapability for HttpNetwork {
+    fn start(&mut self, request: NetworkRequest) -> Result<NetworkTicket, FetchError> {
+        if request.method().as_str() != "GET"
+            || request.body().is_some()
+            || !matches!(request.url().scheme(), "http" | "https")
+            || !request.url().username().is_empty()
+            || request.url().password().is_some()
+        {
+            return Err(FetchError::policy(
+                "shell transport requires a bodyless HTTP(S) GET without URL credentials",
+            ));
+        }
+        if self.pending.is_some() {
+            return Err(FetchError::policy(
+                "shell transport already has a pending request",
+            ));
+        }
+        let ticket = NetworkTicket::new(self.next_ticket);
+        self.next_ticket = self
+            .next_ticket
+            .checked_add(1)
+            .ok_or_else(|| FetchError::policy("shell network ticket space exhausted"))?;
+        self.pending = Some((ticket, request));
+        Ok(ticket)
+    }
+
+    fn poll(&mut self, ticket: NetworkTicket) -> Result<NetworkPoll, FetchError> {
+        let request = self.take_request(ticket)?;
+        Ok(NetworkPoll::Complete(self.exchange(request)?))
+    }
+
+    fn cancel(&mut self, ticket: NetworkTicket) -> Result<(), FetchError> {
+        self.take_request(ticket).map(|_| ())
+    }
+}
+
+fn http_error(error: ureq::Error) -> FetchError {
+    let message = match error {
+        ureq::Error::Timeout(_) => "HTTP exchange timed out",
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "HTTP TLS verification or handshake failed",
+        ureq::Error::HostNotFound => "HTTP hostname resolution failed",
+        ureq::Error::LargeResponseHeader(..) => "HTTP response headers exceeded their limit",
+        _ => "HTTP exchange failed",
+    };
+    FetchError::network(message)
+}
+
+fn host_exchange(
+    host: &mut HostControlPlane,
+    capability: NavigationContextCapability,
+    request: NetworkRequest,
+    network: &mut HttpNetwork,
+) -> Result<FetchResponse, Box<dyn Error>> {
+    let operation =
+        host.start_navigation_context_network_operation(capability, request, network)?;
+    match host.poll_navigation_context_network_operation(capability, operation, network)? {
+        NetworkPoll::Complete(response) => Ok(response),
+        NetworkPoll::Pending => {
+            host.cancel_navigation_context_network_operation(capability, operation, network)?;
+            Err("shell transport did not complete its exchange".into())
+        }
+    }
+}
+
+struct RenderedPage {
+    ppm: Vec<u8>,
+    display_commands: usize,
+    loaded: usize,
+    discovered: usize,
+}
+
+fn render_document(
+    url: &str,
+    follow: Option<&str>,
+    network: &mut HttpNetwork,
+) -> Result<RenderedPage, Box<dyn Error>> {
+    let engine = Engine::builder().build()?;
+    let mut view = engine.create_view(ViewOptions::default())?;
+    let NavigationStartOutcome::Started(start) =
+        view.begin_navigation(NavigationRequest::new(url))?
+    else {
+        return Err("navigation was blocked".into());
+    };
+    let (navigation, request) = start.into_parts().0.into_parts();
+    let mut host = HostControlPlane::try_new(HostLimits {
+        max_network_operations: 1,
+        ..HostLimits::default()
+    })?;
+    let context = host.open_navigation_context(request.url())?;
+    let capability = host.grant_navigation_context_network_capability(context.context())?;
+    let initial_resources = load_page(
+        &mut view, &mut host, capability, navigation, request, network,
+    )?;
+    let (loaded, discovered) = if let Some(element_id) = follow {
+        let start = match view.begin_named_link_navigation(element_id)? {
+            Some(NavigationStartOutcome::Started(start)) => start,
+            Some(NavigationStartOutcome::Blocked) => {
+                return Err("link navigation was blocked".into());
+            }
+            None => return Err("no eligible same-origin link with that HTML id".into()),
+        };
+        let (navigation, request) = start.into_parts().0.into_parts();
+        host.navigate_navigation_context(context.context(), request.url())?;
+        load_page(
+            &mut view, &mut host, capability, navigation, request, network,
+        )?
+    } else {
+        initial_resources
+    };
+    let frame = view.render(RenderOptions::default().viewport)?;
+    Ok(RenderedPage {
+        ppm: frame.framebuffer.to_ppm(),
+        display_commands: frame.display_list.len(),
+        loaded,
+        discovered,
+    })
+}
+
+fn load_page(
+    view: &mut View,
+    host: &mut HostControlPlane,
+    capability: NavigationContextCapability,
+    navigation: NavigationId,
+    request: NetworkRequest,
+    network: &mut HttpNetwork,
+) -> Result<(usize, usize), Box<dyn Error>> {
+    let response = host_exchange(host, capability, request, network)?;
+    match view.complete_navigation(navigation, response) {
+        NavigationCompletion::Committed(_) => {}
+        NavigationCompletion::Failed(error) => return Err(error.into()),
+        NavigationCompletion::Stale => return Err("navigation response was stale".into()),
+    }
+
+    let viewport = RenderOptions::default().viewport;
+    view.render(viewport)?;
+    let resources = view.begin_document_subresources()?;
+    let discovered = resources.len();
+    let mut loaded = 0;
+    for (index, resource) in resources.into_iter().enumerate() {
+        let (id, request) = resource.into_parts();
+        let result = host_exchange(host, capability, request, network).and_then(|response| {
+            view.complete_document_subresource(id, response, decode_png)
+                .map_err(Into::into)
+        });
+        match result {
+            Ok(true) => loaded += 1,
+            Ok(false) => eprintln!("rarog-shell: subresource {} was discarded", index + 1),
+            Err(error) => {
+                view.cancel_document_subresource(id);
+                eprintln!("rarog-shell: subresource {} failed: {error}", index + 1);
+            }
+        }
+    }
+
+    Ok((loaded, discovered))
+}
+
+fn decode_png(kind: &str, input: &[u8], limits: ImageResourceLimits) -> Option<DecodedImage> {
+    if kind != "image/png" {
+        return None;
+    }
+    let pixel_limit = limits.max_pixels_per_resource.min(limits.max_total_pixels);
+    let byte_limit = usize::try_from(pixel_limit.checked_mul(4)?).ok()?;
+    let mut decoder = png::Decoder::new(Cursor::new(input));
+    decoder.set_limits(png::Limits { bytes: byte_limit });
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let header = decoder.read_header_info().ok()?;
+    let pixels = u64::from(header.width) * u64::from(header.height);
+    if pixels == 0 || pixels > pixel_limit {
+        return None;
+    }
+    let mut reader = decoder.read_info().ok()?;
+    if reader.info().animation_control.is_some() {
+        return None;
+    }
+    let size = reader
+        .output_buffer_size()
+        .filter(|&size| size <= byte_limit)?;
+    let mut decoded = vec![0; size];
+    let output = reader.next_frame(&mut decoded).ok()?;
+    reader.finish().ok()?;
+    let pixels = decoded.get(..output.buffer_size())?;
+    let colors = match output.color_type {
+        png::ColorType::Grayscale => pixels.iter().map(|&g| Color::rgb(g, g, g)).collect(),
+        png::ColorType::GrayscaleAlpha => pixels
+            .chunks_exact(2)
+            .map(|px| Color {
+                r: px[0],
+                g: px[0],
+                b: px[0],
+                a: px[1],
+            })
+            .collect(),
+        png::ColorType::Rgb => pixels
+            .chunks_exact(3)
+            .map(|px| Color::rgb(px[0], px[1], px[2]))
+            .collect(),
+        png::ColorType::Rgba => pixels
+            .chunks_exact(4)
+            .map(|px| Color {
+                r: px[0],
+                g: px[1],
+                b: px[2],
+                a: px[3],
+            })
+            .collect(),
+        png::ColorType::Indexed => return None,
+    };
+    DecodedImage::try_new(output.width, output.height, colors).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HttpNetwork, agent, decode_png, render_document};
+    use rarog_fetch::{
+        CredentialsMode, FetchErrorKind, FetchLimits, FetchRequest, NetworkCapability, NetworkPoll,
+    };
+    use rarog_resources::ImageResourceLimits;
+    use rarog_types::Color;
+    use rarog_url::WebUrl;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    struct Reply {
+        path: &'static str,
+        status: &'static str,
+        headers: &'static str,
+        body: &'static [u8],
+    }
+
+    fn serve(replies: Vec<Reply>) -> (String, JoinHandle<Vec<String>>) {
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            let accept_deadline = Instant::now() + Duration::from_secs(15);
+            replies
+                .into_iter()
+                .map(|reply| {
+                    let mut stream = loop {
+                        match server.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(
+                                    Instant::now() < accept_deadline,
+                                    "missing GET {}",
+                                    reply.path
+                                );
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => panic!("fixture accept failed: {error}"),
+                        }
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = String::new();
+                    let mut reader = BufReader::new((&stream).take(64 * 1024));
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(
+                            reader.read_line(&mut line).unwrap(),
+                            0,
+                            "missing end of request headers"
+                        );
+                        if line == "\r\n" {
+                            break;
+                        }
+                        request.push_str(&line);
+                    }
+                    assert_eq!(
+                        request.lines().next().unwrap(),
+                        format!("GET {} HTTP/1.1", reply.path)
+                    );
+                    write!(
+                        stream,
+                        "HTTP/1.1 {}\r\n{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        reply.status,
+                        reply.headers,
+                        reply.body.len()
+                    )
+                    .unwrap();
+                    stream.write_all(reply.body).unwrap();
+                    request
+                })
+                .collect()
+        });
+        (url, worker)
+    }
+
+    // Two opaque sRGB pixels, blue and black.
+    const IMAGE: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 123, 64, 232, 221, 0, 0, 0, 15, 73, 68, 65, 84, 120, 156, 99, 96, 96, 248, 207,
+        192, 192, 0, 0, 4, 3, 1, 0, 181, 209, 237, 135, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+        130,
+    ];
+
+    #[test]
+    fn loopback_navigation_fetches_assets_and_renders_pixels_without_following_redirects() {
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/index.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8\r\nSet-Cookie: fixture=public-probe",
+                body: b"<link rel=stylesheet href=redirect.css><link rel=stylesheet href=style.css><div>Catalog</div><img src=sample.png>",
+            },
+            Reply {
+                path: "/redirect.css",
+                status: "302 Found",
+                headers: "Content-Type: text/css\r\nLocation: /must-not-fetch.css",
+                body: b"",
+            },
+            Reply {
+                path: "/style.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"div { background: lime; width: 20px; height: 20px } img { width: 8px }",
+            },
+            Reply {
+                path: "/sample.png",
+                status: "200 OK",
+                headers: "Content-Type: image/png",
+                body: IMAGE,
+            },
+        ]);
+        let page = render_document(
+            &format!("{url}/index.html"),
+            None,
+            &mut HttpNetwork::new(agent(None)),
+        )
+        .unwrap();
+        assert_eq!((page.loaded, page.discovered), (2, 3));
+        let pixels = page.ppm.splitn(4, |&byte| byte == b'\n').nth(3).unwrap();
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 255, 0]));
+        assert_eq!(
+            pixels
+                .chunks_exact(3)
+                .filter(|pixel| *pixel == [0, 0, 255])
+                .count(),
+            16
+        );
+        for request in server.join().unwrap() {
+            let request = request.to_ascii_lowercase();
+            assert!(!request.contains("\r\ncookie:"));
+            assert!(!request.contains("\r\nauthorization:"));
+        }
+    }
+
+    #[test]
+    fn loopback_link_navigation_renders_the_target_with_its_own_subresources() {
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/catalog/index.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<base href=/shop/><link rel=stylesheet href=old.css><a id=details href=item.html?sku=42#details>Details</a>",
+            },
+            Reply {
+                path: "/shop/old.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"#details { background: red }",
+            },
+            Reply {
+                path: "/shop/item.html?sku=42",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<link rel=stylesheet href=item.css><p id=details>Item</p><img src=item.png>",
+            },
+            Reply {
+                path: "/shop/item.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p { background: lime; width: 20px; height: 20px } img { width: 8px }",
+            },
+            Reply {
+                path: "/shop/item.png",
+                status: "200 OK",
+                headers: "Content-Type: image/png",
+                body: IMAGE,
+            },
+        ]);
+        let page = render_document(
+            &format!("{url}/catalog/index.html"),
+            Some("details"),
+            &mut HttpNetwork::new(agent(None)),
+        )
+        .unwrap();
+        assert_eq!((page.loaded, page.discovered), (2, 2));
+        let pixels = page.ppm.splitn(4, |&byte| byte == b'\n').nth(3).unwrap();
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 255, 0]));
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 0, 255]));
+        assert!(!pixels.chunks_exact(3).any(|pixel| pixel == [255, 0, 0]));
+        assert_eq!(server.join().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn http_transport_omits_explicit_credentials_and_bounds_response_reads() {
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/small",
+                status: "200 OK",
+                headers: "Content-Type: text/plain",
+                body: b"abcd",
+            },
+            Reply {
+                path: "/large",
+                status: "200 OK",
+                headers: "Content-Type: text/plain",
+                body: b"abcde",
+            },
+        ]);
+        let mut network = HttpNetwork::new(agent(None));
+        let request = |path, credentials| {
+            let url = WebUrl::parse(&format!("{url}{path}")).unwrap();
+            let origin = url.origin().unwrap();
+            let mut request = FetchRequest::try_new(
+                url,
+                origin,
+                FetchLimits {
+                    max_response_body_bytes: 4,
+                    ..FetchLimits::default()
+                },
+            )
+            .unwrap();
+            request.set_credentials(credentials);
+            request
+                .headers_mut()
+                .append("cookie", "fixture=public-probe")
+                .unwrap();
+            request
+                .headers_mut()
+                .append("authorization", "Qualification public-probe")
+                .unwrap();
+            request.into_network_request()
+        };
+        let cancelled = network
+            .start(request("/cancelled", CredentialsMode::Omit))
+            .unwrap();
+        network.cancel(cancelled).unwrap();
+        assert_eq!(
+            network.poll(cancelled).unwrap_err().kind,
+            FetchErrorKind::InvalidNetworkTicket
+        );
+        let ticket = network
+            .start(request("/small", CredentialsMode::Omit))
+            .unwrap();
+        let NetworkPoll::Complete(response) = network.poll(ticket).unwrap() else {
+            panic!("loopback response was not ready");
+        };
+        assert_eq!(response.body(), b"abcd");
+        let ticket = network
+            .start(request("/large", CredentialsMode::Include))
+            .unwrap();
+        assert_eq!(
+            network.poll(ticket).unwrap_err().kind,
+            FetchErrorKind::ResponseBodyLimitExceeded
+        );
+
+        let requests = server.join().unwrap();
+        assert!(!requests[0].to_ascii_lowercase().contains("\r\ncookie:"));
+        assert!(
+            !requests[0]
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization:")
+        );
+        assert!(
+            requests[1]
+                .to_ascii_lowercase()
+                .contains("\r\ncookie: fixture=public-probe")
+        );
+        assert!(
+            requests[1]
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: qualification public-probe")
+        );
+    }
+
+    #[test]
+    fn png_decoder_enforces_pixel_budget_and_validates_the_complete_stream() {
+        let limits = ImageResourceLimits {
+            max_pixels_per_resource: 2,
+            max_total_pixels: 2,
+            ..ImageResourceLimits::default()
+        };
+        let image = decode_png("image/png", IMAGE, limits).unwrap();
+        assert_eq!(image.pixels(), [Color::rgb(0, 0, 255), Color::BLACK]);
+        assert!(
+            decode_png(
+                "image/png",
+                IMAGE,
+                ImageResourceLimits {
+                    max_pixels_per_resource: 1,
+                    ..limits
+                }
+            )
+            .is_none()
+        );
+        assert!(decode_png("image/png", &IMAGE[..IMAGE.len() - 3], limits).is_none());
+        assert!(decode_png("image/jpeg", IMAGE, limits).is_none());
+    }
+}

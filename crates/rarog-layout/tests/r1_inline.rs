@@ -89,7 +89,7 @@ fn tallest_inline_box_sets_the_line_advance() {
     let root = document.root();
     append_box(&mut document, root, "display:inline;width:30px;height:10px");
     append_box(&mut document, root, "display:inline;width:30px;height:25px");
-    let block = append_box(&mut document, root, "height:10px");
+    let block = append_box(&mut document, root, "display:block;height:10px");
 
     let output = layout(&document, 100.0);
     let block = fragment_for_dom(&output.fragments, block).unwrap();

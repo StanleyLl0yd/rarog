@@ -1,6 +1,7 @@
 # Contributing to Rarog
 
-Rarog is architecture-first and measurement-driven.
+Rarog develops working Web-platform behavior in measured slices. See the
+[development strategy](docs/DEVELOPMENT_STRATEGY.md) and [roadmap](docs/ROADMAP.md).
 
 The primary product target is **Windows 10/11**. Engine-core changes must still preserve platform boundaries so later Linux/macOS ports do not require rewriting Web semantics.
 

@@ -246,6 +246,7 @@ pub struct ComputedStyle {
     pub column_gap: f32,
     pub establishes_bfc: bool,
     pub vertical_align: VerticalAlign,
+    pub white_space: WhiteSpace,
 }
 
 impl Default for ComputedStyle {
@@ -287,6 +288,7 @@ impl Default for ComputedStyle {
             column_gap: 0.0,
             establishes_bfc: false,
             vertical_align: VerticalAlign::Baseline,
+            white_space: WhiteSpace::Normal,
         }
     }
 }
@@ -339,6 +341,14 @@ pub struct Specificity {
     pub types: u16,
 }
 
+impl Specificity {
+    fn add(&mut self, other: Self) {
+        self.ids = self.ids.saturating_add(other.ids);
+        self.classes = self.classes.saturating_add(other.classes);
+        self.types = self.types.saturating_add(other.types);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SelectorInvalidationKey {
     pub tag: Option<String>,
@@ -363,6 +373,7 @@ pub enum SelectorDependencyScope {
     Descendants,
     FollowingSiblings,
     SiblingSet,
+    Document,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -405,9 +416,10 @@ impl SelectorInvalidationDependencies {
         &'a self,
         name: &'a str,
     ) -> impl Iterator<Item = &'a SelectorDependency> + 'a {
-        self.entries
-            .iter()
-            .filter(move |dependency| dependency.trigger.depends_on_attribute(name))
+        self.entries.iter().filter(move |dependency| {
+            dependency.scope != SelectorDependencyScope::Document
+                && dependency.trigger.depends_on_attribute(name)
+        })
     }
 }
 
@@ -481,6 +493,15 @@ pub enum PropertyId {
     RowGap,
     ColumnGap,
     VerticalAlign,
+    WhiteSpace,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WhiteSpace {
+    #[default]
+    Normal,
+    Pre,
+    PreWrap,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -522,6 +543,7 @@ pub enum PropertyValue {
     FlexWrap(FlexWrap),
     FlexDirection(FlexDirection),
     VerticalAlign(VerticalAlign),
+    WhiteSpace(WhiteSpace),
     CssWide(CssWideKeyword),
 }
 
@@ -583,14 +605,27 @@ pub struct StyleSet {
 
 impl StyleSet {
     pub fn for_document(document: &Document) -> Self {
+        Self::for_document_with_linked_stylesheets(document, &BTreeMap::new())
+    }
+
+    /// Linked sheets are keyed by their owner element to preserve document order.
+    pub fn for_document_with_linked_stylesheets(
+        document: &Document,
+        linked: &BTreeMap<NodeId, String>,
+    ) -> Self {
         let mut set = Self::default();
         set.stylesheets.push(Stylesheet::parse(
             StyleSource::user_agent(),
-            "body { margin: 8px; background-color: white; } style { display: none; }",
+            "body { margin: 8px; background-color: white; }
+             area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp,
+             script, style, template, title { display: none; }
+             span { display: inline; }
+             pre { white-space: pre; }
+             textarea { white-space: pre-wrap; }",
         ));
 
         let mut author_sources = Vec::new();
-        collect_style_elements(document, document.root(), &mut author_sources);
+        collect_style_elements(document, linked, &mut author_sources);
         for (index, css) in author_sources.into_iter().enumerate() {
             set.stylesheets.push(Stylesheet::parse(
                 StyleSource::author(index as u32 + 1, format!("style-element-{}", index + 1)),
@@ -788,6 +823,7 @@ fn inherited_style(parent_style: Option<ComputedStyle>) -> ComputedStyle {
     let mut style = ComputedStyle::default();
     if let Some(parent) = parent_style {
         style.color = parent.color;
+        style.white_space = parent.white_space;
     }
     style
 }
@@ -882,7 +918,7 @@ fn apply_css_wide(
 }
 
 fn is_inherited_property(property: PropertyId) -> bool {
-    property == PropertyId::Color
+    matches!(property, PropertyId::Color | PropertyId::WhiteSpace)
 }
 
 fn copy_property_from_parent(
@@ -952,6 +988,7 @@ fn copy_property_from_style(
         PropertyId::RowGap => style.row_gap = source.row_gap,
         PropertyId::ColumnGap => style.column_gap = source.column_gap,
         PropertyId::VerticalAlign => style.vertical_align = source.vertical_align,
+        PropertyId::WhiteSpace => style.white_space = source.white_space,
     }
 }
 
@@ -1054,12 +1091,17 @@ fn apply_property_value(style: &mut ComputedStyle, property: PropertyId, value: 
         (PropertyId::VerticalAlign, PropertyValue::VerticalAlign(value)) => {
             style.vertical_align = value
         }
+        (PropertyId::WhiteSpace, PropertyValue::WhiteSpace(value)) => style.white_space = value,
         (_, PropertyValue::CssWide(_)) | (_, _) => {}
     }
 }
 
-fn collect_style_elements(document: &Document, node: NodeId, output: &mut Vec<String>) {
-    let mut stack = vec![node];
+fn collect_style_elements(
+    document: &Document,
+    linked: &BTreeMap<NodeId, String>,
+    output: &mut Vec<String>,
+) {
+    let mut stack = vec![document.root()];
     while let Some(node) = stack.pop() {
         let Some(current) = document.node(node) else {
             continue;
@@ -1072,6 +1114,9 @@ fn collect_style_elements(document: &Document, node: NodeId, output: &mut Vec<St
                 output.push(text);
             }
             continue;
+        }
+        if let Some(text) = linked.get(&node) {
+            output.push(text.clone());
         }
         stack.extend(current.children.iter().rev().copied());
     }
@@ -1462,6 +1507,19 @@ fn append_property(output: &mut Vec<Declaration>, name: &str, value: &str, impor
                 });
             }
         }
+        "white-space" => {
+            let value = match value.trim().to_ascii_lowercase().as_str() {
+                "normal" => WhiteSpace::Normal,
+                "pre" => WhiteSpace::Pre,
+                "pre-wrap" => WhiteSpace::PreWrap,
+                _ => return,
+            };
+            output.push(Declaration {
+                property: PropertyId::WhiteSpace,
+                value: PropertyValue::WhiteSpace(value),
+                important,
+            });
+        }
         "vertical-align" => {
             let value = value.trim();
             let value = if value.eq_ignore_ascii_case("baseline") {
@@ -1569,6 +1627,7 @@ fn push_css_wide(
         "column-gap" => &[PropertyId::ColumnGap],
         "gap" => &[PropertyId::RowGap, PropertyId::ColumnGap],
         "vertical-align" => &[PropertyId::VerticalAlign],
+        "white-space" => &[PropertyId::WhiteSpace],
         _ => return,
     };
     for property in properties {
@@ -1870,11 +1929,8 @@ fn parse_color(value: &str) -> Option<Color> {
     if value.eq_ignore_ascii_case("transparent") {
         return Some(Color::TRANSPARENT);
     }
-    if value.eq_ignore_ascii_case("white") {
-        return Some(Color::WHITE);
-    }
-    if value.eq_ignore_ascii_case("black") {
-        return Some(Color::BLACK);
+    if let Ok((red, green, blue)) = cssparser::color::parse_named_color(value) {
+        return Some(Color::rgb(red, green, blue));
     }
 
     let hex = value.strip_prefix('#')?;
@@ -1951,7 +2007,34 @@ impl InvalidationSet {
             Err(_) => return Self::for_stylesheet_change(document),
         };
 
+        let has_document_dependencies = dependencies.has_scope(SelectorDependencyScope::Document);
         for record in records {
+            // Text can change an ancestor's directionality, which can in turn affect
+            // descendants and sibling selectors outside the mutated subtree.
+            if has_document_dependencies
+                && match &record.kind {
+                    MutationKind::NodeCreated { .. } => false,
+                    MutationKind::ChildAdded { parent, .. } => document.is_connected(*parent),
+                    MutationKind::Reparented {
+                        old_parent,
+                        new_parent,
+                        ..
+                    } => old_parent
+                        .iter()
+                        .chain(new_parent)
+                        .any(|parent| document.is_connected(*parent)),
+                    MutationKind::Attribute { node, name } => {
+                        dependencies.entries().iter().any(|dependency| {
+                            dependency.scope == SelectorDependencyScope::Document
+                                && (dependency.trigger.attributes.is_empty()
+                                    || dependency.trigger.depends_on_attribute(name))
+                        }) && document.is_connected(*node)
+                    }
+                    MutationKind::CharacterData { node } => document.is_connected(*node),
+                }
+            {
+                return Self::for_stylesheet_change(document);
+            }
             match &record.kind {
                 MutationKind::NodeCreated { node } => {
                     if document.is_connected(*node) {
@@ -2114,6 +2197,7 @@ impl InvalidationSet {
                         self.mark_child_subtrees(document, parent, DirtyFlags::STYLE_LAYOUT_PAINT);
                     }
                 }
+                SelectorDependencyScope::Document => {}
             }
         }
         affected
@@ -2218,6 +2302,49 @@ mod tests {
         );
         assert!(selector.matches(&document, node));
         assert_eq!(selector.invalidation_key().id.as_deref(), Some("hero"));
+    }
+
+    #[test]
+    fn direction_and_negation_require_valid_arguments_and_use_selector_specificity() {
+        let (document, node) = document_with_element("div", &[("dir", "RTL"), ("class", "card")]);
+        for source in [
+            ":DIR( rtl )",
+            ":not(:dir(ltr), #other)",
+            ":not(:dir(unknown))",
+        ] {
+            assert!(
+                parse_selector(source).unwrap().matches(&document, node),
+                "{source}"
+            );
+        }
+        for source in [":dir(unknown)", ":not(:dir(rtl), #other)", ":not(div.card)"] {
+            assert!(
+                !parse_selector(source).unwrap().matches(&document, node),
+                "{source}"
+            );
+        }
+        for source in [
+            ":dir()",
+            ":dir(\"rtl\")",
+            ":dir(rtl ltr)",
+            ":not()",
+            ":not(div > span)",
+            ":not(.card, :unsupported)",
+        ] {
+            assert!(parse_selector(source).is_none(), "{source}");
+        }
+        let too_deep = format!("{}div{}", ":not(".repeat(9), ")".repeat(9),);
+        assert!(parse_selector(&too_deep).is_none());
+        assert_eq!(
+            parse_selector("div:not(.card, #other):dir(ltr)")
+                .unwrap()
+                .specificity(),
+            Specificity {
+                ids: 1,
+                classes: 1,
+                types: 1
+            },
+        );
     }
 
     #[test]

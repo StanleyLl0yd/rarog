@@ -42,7 +42,7 @@ Before R6 can close:
 3. **Compatibility profiles**
    - canonical reproducible profile payload. **R6.8 / #345 defines schema version 1 / profile revision 1 in `compatibility/profile.json`. It contains separate WPT and real-Web historical entries, each retaining its own measured Rarog commit, source identity, raw/normalized evidence digest, platform and exact scope. The generator reconstructs both committed evidence sets before inclusion and emits no aggregate score. See ADR-0146.**
    - independent reproduction check. **R6.9 / #348 adds separate profile/source verification, canonical byte SHA-256 and fail-closed tamper testing. See ADR-0147.**
-   - signature over the canonical payload. **Not yet implemented: a digest is not a signature.**
+   - offline signing/verification implementation. **Implemented and verified by #353 (ADR-0148); the profile remains unsigned.** Production key provisioning and publication are deferred to public-release preparation (#349), not an R6 exit prerequisite. The release signature trust/provenance gate remains mandatory before claiming a signed profile.
 4. **High-priority scenarios**
    - explicit action/outcome scenarios with measured results.
 5. **WebDriver/BiDi**
@@ -84,7 +84,7 @@ A later live run may observe different external addresses/content and must creat
 
 Issue #345 / R6.8 defines the first canonical compatibility-profile payload from the already-versioned WPT and real-Web baselines. `scripts/compat_profile.py` independently rebuilds the underlying evidence before producing the profile, so manually copied or stale digests cannot silently enter it. The profile explicitly preserves the WPT FAIL/ERROR counts and the real-Web scenario/dependency states, while keeping `dcd349dd…` and `2301370b…` as distinct measured engine commits. The repository commit that contains the profile is not substituted for either historical measurement identity.
 
-Signing is intentionally not part of R6.8. A later slice must first treat this reproducible/content-addressed payload as the signing input rather than signing mutable source files independently.
+R6.9 independently verifies the canonical payload. R6.10 foundation (#353) implements offline Ed25519 signing and verification. Production signing is deferred to public-release preparation; neither a production key nor an authentic published signature currently exists. Continue compatibility improvements without waiting for key provisioning.
 
 ## Non-goals
 

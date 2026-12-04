@@ -9,6 +9,7 @@ use rarog_compositor::{
     FrameRequestId, FrameRequestReasons, FrameScheduler, FrameSchedulerError,
     ScheduledFrameRequest, SurfaceSize,
 };
+use rarog_dom::{Document, ElementData, Namespace, NodeId, NodeKind};
 use rarog_fetch::{
     CredentialsMode, FetchLimits, FetchRequest, FetchResponse, NetworkRequest, RedirectMode,
     RequestDestination as FetchRequestDestination, RequestMode,
@@ -29,6 +30,9 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+
+mod subresources;
+pub use subresources::{DocumentSubresource, DocumentSubresourceError, DocumentSubresourceId};
 
 pub const DEFAULT_MAX_DOCUMENT_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -567,6 +571,7 @@ impl Engine {
             document_origin: None,
             next_navigation_id: 1,
             pending_navigation: None,
+            document_subresources: subresources::DocumentSubresources::default(),
             viewport: None,
             session: None,
             scroll_tree: None,
@@ -610,6 +615,7 @@ pub struct View {
     document_origin: Option<Origin>,
     next_navigation_id: u64,
     pending_navigation: Option<PendingNavigation>,
+    document_subresources: subresources::DocumentSubresources,
     viewport: Option<Size>,
     session: Option<RenderSession>,
     scroll_tree: Option<ScrollTree>,
@@ -818,6 +824,56 @@ impl View {
         }
     }
 
+    /// Begin user-requested navigation through a named HTML link in the current rendered
+    /// network document. An absent or unsupported link leaves pending navigation intact.
+    pub fn begin_named_link_navigation(
+        &mut self,
+        element_id: &str,
+    ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        self.named_link_target(element_id)
+            .map(|url| {
+                self.begin_navigation(
+                    NavigationRequest::new(url.as_str()).with_user_initiated(true),
+                )
+            })
+            .transpose()
+    }
+
+    fn named_link_target(&self, element_id: &str) -> Option<WebUrl> {
+        let document_url = self.document_url()?;
+        let origin = self.document_origin.as_ref()?;
+        let document = self.session.as_ref()?.document();
+        let (_, element) = html_elements(document).find(|(_, element)| {
+            element.attributes.get("id").map(String::as_str) == Some(element_id)
+        })?;
+        let attributes = &element.attributes;
+        if element.tag_name.as_str() != "a" || attributes.contains_key("download") {
+            return None;
+        }
+        let target = attributes.get("target").or_else(|| {
+            html_elements(document).find_map(|(_, element)| {
+                (element.tag_name.as_str() == "base")
+                    .then(|| element.attributes.get("target"))
+                    .flatten()
+            })
+        });
+        if target.is_some_and(|target| !target.is_empty() && !target.eq_ignore_ascii_case("_self"))
+        {
+            return None;
+        }
+        let href = attributes.get("href")?;
+        let url = document_base_url(document, document_url).join(href).ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.origin().as_ref() != Ok(origin)
+            || url.without_fragment() == document_url.without_fragment()
+        {
+            return None;
+        }
+        Some(url)
+    }
+
     pub fn begin_navigation(
         &mut self,
         request: NavigationRequest,
@@ -970,6 +1026,13 @@ impl View {
                     return NavigationCompletion::Failed(error);
                 }
                 self.document_origin = Some(origin);
+                if response
+                    .headers()
+                    .get_first("content-security-policy")
+                    .is_none()
+                {
+                    self.document_subresources.navigation = Some(navigation);
+                }
                 let commit = NavigationCommit {
                     navigation,
                     url: final_url,
@@ -1116,6 +1179,7 @@ impl View {
         });
         self.viewport = None;
         self.session = None;
+        self.document_subresources = subresources::DocumentSubresources::default();
         self.scroll_tree = None;
         self.pending_scroll_damage = DamageRegion::default();
         self.frame_scheduler = FrameScheduler::new();
@@ -1252,6 +1316,9 @@ impl View {
         damage
             .rects
             .extend(std::mem::take(&mut self.pending_scroll_damage).rects);
+        if std::mem::take(&mut self.document_subresources.presentation_pending) {
+            damage.rects.push(viewport_rect);
+        }
 
         let session = self
             .session
@@ -1282,6 +1349,40 @@ impl View {
         }
         Ok(())
     }
+}
+
+fn document_base_url(document: &Document, document_url: &WebUrl) -> WebUrl {
+    html_elements(document)
+        .find_map(|(_, element)| {
+            (element.tag_name.as_str() == "base")
+                .then(|| element.attributes.get("href"))
+                .flatten()
+        })
+        .and_then(|href| document_url.join(href).ok())
+        .unwrap_or_else(|| document_url.clone())
+}
+
+fn html_elements(document: &Document) -> impl Iterator<Item = (NodeId, &ElementData)> {
+    let mut stack = vec![document.root()];
+    std::iter::from_fn(move || {
+        while let Some(id) = stack.pop() {
+            let node = document.node(id)?;
+            if let NodeKind::Element(element) = &node.kind {
+                if element.namespace == Namespace::Html {
+                    if !matches!(
+                        element.tag_name.as_str(),
+                        "template" | "picture" | "noscript"
+                    ) {
+                        stack.extend(node.children.iter().rev().copied());
+                        return Some((id, element));
+                    }
+                    continue;
+                }
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        None
+    })
 }
 
 pub struct ViewFrame<'a> {

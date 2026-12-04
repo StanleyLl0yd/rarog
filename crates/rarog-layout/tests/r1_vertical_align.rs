@@ -24,7 +24,7 @@ fn append_text(document: &mut Document, parent: NodeId, text: &str) -> NodeId {
 
 fn host(document: &mut Document) -> NodeId {
     let root = document.root();
-    append_box(document, root, "")
+    append_box(document, root, "display:block")
 }
 
 fn layout(document: &Document) -> rarog_layout::LayoutOutput {
@@ -43,7 +43,7 @@ fn default_atomic_inline_baseline_aligns_with_text_baseline() {
     let host = host(&mut document);
     let text = append_text(&mut document, host, "a");
     let inline = append_box(&mut document, host, "display:inline;width:20px;height:10px");
-    let block = append_box(&mut document, host, "height:10px");
+    let block = append_box(&mut document, host, "display:block;height:10px");
 
     let output = layout(&document);
     let text = fragments_for_dom(&output.fragments, text);
@@ -61,7 +61,7 @@ fn tall_baseline_box_raises_text_and_expands_the_line() {
     let host = host(&mut document);
     let text = append_text(&mut document, host, "a");
     let inline = append_box(&mut document, host, "display:inline;width:20px;height:30px");
-    let block = append_box(&mut document, host, "height:10px");
+    let block = append_box(&mut document, host, "display:block;height:10px");
 
     let output = layout(&document);
     let text = fragments_for_dom(&output.fragments, text);
@@ -83,7 +83,7 @@ fn vertical_align_top_uses_the_line_top() {
         host,
         "display:inline;width:20px;height:30px;vertical-align:top",
     );
-    let block = append_box(&mut document, host, "height:10px");
+    let block = append_box(&mut document, host, "display:block;height:10px");
 
     let output = layout(&document);
     let text = fragments_for_dom(&output.fragments, text);
@@ -105,7 +105,7 @@ fn vertical_align_bottom_uses_the_line_bottom() {
         host,
         "display:inline;width:20px;height:10px;vertical-align:bottom",
     );
-    let block = append_box(&mut document, host, "height:10px");
+    let block = append_box(&mut document, host, "display:block;height:10px");
 
     let output = layout(&document);
     let inline = fragment_for_dom(&output.fragments, inline).unwrap();

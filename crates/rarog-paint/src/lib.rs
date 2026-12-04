@@ -406,16 +406,25 @@ pub fn build_display_list(tree: &FragmentTree) -> DisplayList {
     build_display_list_for_fragment(&tree.root)
 }
 
+pub fn build_display_list_with_images(
+    tree: &FragmentTree,
+    image: impl Fn(&Fragment) -> Option<ImageResourceRef>,
+) -> DisplayList {
+    let mut list = DisplayList::default();
+    collect(&tree.root, &mut list, &image);
+    list
+}
+
 pub fn build_display_list_for_fragment(fragment: &Fragment) -> DisplayList {
     let mut list = DisplayList::default();
-    collect(fragment, &mut list);
+    collect(fragment, &mut list, &|_| None);
     list
 }
 
 pub fn build_display_list_for_fragments(fragments: &[Fragment]) -> DisplayList {
     let mut list = DisplayList::default();
     for fragment in fragments {
-        collect(fragment, &mut list);
+        collect(fragment, &mut list, &|_| None);
     }
     list
 }
@@ -561,7 +570,11 @@ fn scope_stack_at(commands: &[DisplayCommand], boundary: usize) -> Option<Vec<St
     Some(scopes)
 }
 
-fn collect(fragment: &Fragment, list: &mut DisplayList) {
+fn collect(
+    fragment: &Fragment,
+    list: &mut DisplayList,
+    image: &impl Fn(&Fragment) -> Option<ImageResourceRef>,
+) {
     match fragment.kind {
         FragmentKind::Root => {}
         FragmentKind::Box => {
@@ -575,6 +588,15 @@ fn collect(fragment: &Fragment, list: &mut DisplayList) {
                 );
             }
             collect_border(fragment, list);
+            if let Some(reference) = image(fragment) {
+                list.push(
+                    item_id(fragment, 5),
+                    DisplayCommand::DrawImage {
+                        rect: fragment.boxes.content_box,
+                        image: reference,
+                    },
+                );
+            }
         }
         FragmentKind::Text => {
             let content = fragment.boxes.content_box;
@@ -594,7 +616,7 @@ fn collect(fragment: &Fragment, list: &mut DisplayList) {
     }
 
     for child in &fragment.children {
-        collect(child, list);
+        collect(child, list, image);
     }
 }
 

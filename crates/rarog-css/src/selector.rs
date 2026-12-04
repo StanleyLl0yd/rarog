@@ -1,9 +1,11 @@
 use crate::{SelectorDependency, SelectorDependencyScope, SelectorInvalidationKey, Specificity};
 use cssparser::{BasicParseErrorKind, ParseError, Parser, ParserInput, Token};
-use rarog_dom::{Document, NodeId, NodeKind};
+use rarog_dom::{Directionality, Document, NodeId, NodeKind};
 
 const MAX_SELECTOR_COMPOUNDS: usize = 64;
 const MAX_SIMPLE_SELECTORS: usize = 64;
+const MAX_NEGATION_DEPTH: usize = 8;
+const MAX_NEGATION_ARGUMENTS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Combinator {
@@ -19,11 +21,13 @@ pub struct AttributeSelector {
     pub value: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PseudoClass {
     Root,
     FirstChild,
     LastChild,
+    Dir(String),
+    Not(Vec<CompoundSelector>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -110,7 +114,7 @@ impl CompoundSelector {
             }
         }
         for pseudo_class in &self.pseudo_classes {
-            if !matches_pseudo_class(document, node, *pseudo_class) {
+            if !matches_pseudo_class(document, node, pseudo_class) {
                 return false;
             }
         }
@@ -139,13 +143,51 @@ impl CompoundSelector {
         }
         for pseudo_class in &self.pseudo_classes {
             output.push(':');
-            output.push_str(match pseudo_class {
-                PseudoClass::Root => "root",
-                PseudoClass::FirstChild => "first-child",
-                PseudoClass::LastChild => "last-child",
-            });
+            match pseudo_class {
+                PseudoClass::Root => output.push_str("root"),
+                PseudoClass::FirstChild => output.push_str("first-child"),
+                PseudoClass::LastChild => output.push_str("last-child"),
+                PseudoClass::Dir(direction) => {
+                    output.push_str("dir(");
+                    let _ = cssparser::serialize_identifier(direction, &mut output);
+                    output.push(')');
+                }
+                PseudoClass::Not(arguments) => {
+                    output.push_str("not(");
+                    for (index, argument) in arguments.iter().enumerate() {
+                        if index != 0 {
+                            output.push_str(", ");
+                        }
+                        output.push_str(&argument.snapshot());
+                    }
+                    output.push(')');
+                }
+            }
         }
         output
+    }
+
+    fn specificity(&self) -> Specificity {
+        let mut specificity = Specificity {
+            ids: u16::from(self.id.is_some()),
+            classes: self
+                .classes
+                .len()
+                .saturating_add(self.attributes.len())
+                .min(u16::MAX as usize) as u16,
+            types: u16::from(self.tag.is_some()),
+        };
+        for pseudo in &self.pseudo_classes {
+            match pseudo {
+                PseudoClass::Not(arguments) => {
+                    if let Some(argument) = arguments.iter().map(Self::specificity).max() {
+                        specificity.add(argument);
+                    }
+                }
+                _ => specificity.classes = specificity.classes.saturating_add(1),
+            }
+        }
+        specificity
     }
 }
 
@@ -159,19 +201,7 @@ impl Selector {
     pub fn specificity(&self) -> Specificity {
         let mut specificity = Specificity::default();
         for compound in &self.compounds {
-            specificity.ids = specificity
-                .ids
-                .saturating_add(u16::from(compound.id.is_some()));
-            let class_like = compound
-                .classes
-                .len()
-                .saturating_add(compound.attributes.len())
-                .saturating_add(compound.pseudo_classes.len())
-                .min(u16::MAX as usize) as u16;
-            specificity.classes = specificity.classes.saturating_add(class_like);
-            specificity.types = specificity
-                .types
-                .saturating_add(u16::from(compound.tag.is_some()));
+            specificity.add(compound.specificity());
         }
         specificity
     }
@@ -268,6 +298,30 @@ impl Selector {
                 scope: SelectorDependencyScope::SiblingSet,
             });
         }
+        let pseudo_classes = || {
+            self.compounds
+                .iter()
+                .flat_map(|compound| &compound.pseudo_classes)
+        };
+        let has_negation = pseudo_classes().any(|pseudo| matches!(pseudo, PseudoClass::Not(_)));
+        let has_directionality =
+            pseudo_classes().any(|pseudo| matches!(pseudo, PseudoClass::Dir(_)));
+        if has_negation || has_directionality {
+            dependencies.push(SelectorDependency {
+                trigger: SelectorInvalidationKey {
+                    attributes: if has_negation {
+                        Default::default()
+                    } else {
+                        ["dir", "type", "value"]
+                            .into_iter()
+                            .map(String::from)
+                            .collect()
+                    },
+                    ..SelectorInvalidationKey::default()
+                },
+                scope: SelectorDependencyScope::Document,
+            });
+        }
 
         dependencies.sort_by(|left, right| {
             left.scope
@@ -301,10 +355,13 @@ impl Selector {
 pub fn parse_selector(input: &str) -> Option<Selector> {
     let mut input_state = ParserInput::new(input);
     let mut input = Parser::new(&mut input_state);
-    parse_selector_input(&mut input).ok()
+    parse_selector_input(&mut input, 0).ok()
 }
 
-fn parse_selector_input<'i>(input: &mut Parser<'i, '_>) -> Result<Selector, ParseError<'i, ()>> {
+fn parse_selector_input<'i>(
+    input: &mut Parser<'i, '_>,
+    negation_depth: usize,
+) -> Result<Selector, ParseError<'i, ()>> {
     let mut compounds = Vec::new();
     let mut combinators = Vec::new();
     let mut current = CompoundSelector::default();
@@ -326,7 +383,7 @@ fn parse_selector_input<'i>(input: &mut Parser<'i, '_>) -> Result<Selector, Pars
                 continue;
             }
             Token::Delim('>') | Token::Delim('+') | Token::Delim('~') => {
-                if current.is_empty() {
+                if current.is_empty() || negation_depth != 0 {
                     return Err(input.new_custom_error(()));
                 }
                 push_compound(input, &mut compounds, std::mem::take(&mut current))?;
@@ -340,11 +397,14 @@ fn parse_selector_input<'i>(input: &mut Parser<'i, '_>) -> Result<Selector, Pars
             }
             token => {
                 if pending_whitespace && !current.is_empty() {
+                    if negation_depth != 0 {
+                        return Err(input.new_custom_error(()));
+                    }
                     push_compound(input, &mut compounds, std::mem::take(&mut current))?;
                     combinators.push(Combinator::Descendant);
                 }
                 pending_whitespace = false;
-                parse_simple_selector(input, token, &mut current)?;
+                parse_simple_selector(input, token, &mut current, negation_depth)?;
                 if current.simple_count() > MAX_SIMPLE_SELECTORS {
                     return Err(input.new_custom_error(()));
                 }
@@ -386,6 +446,7 @@ fn parse_simple_selector<'i>(
     input: &mut Parser<'i, '_>,
     token: Token<'i>,
     compound: &mut CompoundSelector,
+    negation_depth: usize,
 ) -> Result<(), ParseError<'i, ()>> {
     match token {
         Token::Ident(tag) if compound.is_empty() => {
@@ -414,6 +475,33 @@ fn parse_simple_selector<'i>(
                     _ => return Err(input.new_custom_error(())),
                 };
                 compound.pseudo_classes.push(pseudo_class);
+            }
+            Token::Function(name) if name.eq_ignore_ascii_case("dir") => {
+                let direction = input.parse_nested_block(|input| {
+                    let direction = input.expect_ident()?.to_ascii_lowercase();
+                    Ok(direction)
+                })?;
+                compound.pseudo_classes.push(PseudoClass::Dir(direction));
+            }
+            Token::Function(name)
+                if name.eq_ignore_ascii_case("not") && negation_depth < MAX_NEGATION_DEPTH =>
+            {
+                let arguments = input.parse_nested_block(|input| {
+                    let mut count = 0;
+                    input.parse_comma_separated(|input| {
+                        count += 1;
+                        if count > MAX_NEGATION_ARGUMENTS {
+                            return Err(input.new_custom_error(()));
+                        }
+                        let selector = parse_selector_input(input, negation_depth + 1)?;
+                        selector
+                            .compounds
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| input.new_custom_error(()))
+                    })
+                })?;
+                compound.pseudo_classes.push(PseudoClass::Not(arguments));
             }
             _ => return Err(input.new_custom_error(())),
         },
@@ -463,13 +551,21 @@ fn parse_attribute_selector<'i>(
     })
 }
 
-fn matches_pseudo_class(document: &Document, node: NodeId, pseudo_class: PseudoClass) -> bool {
+fn matches_pseudo_class(document: &Document, node: NodeId, pseudo_class: &PseudoClass) -> bool {
     match pseudo_class {
         PseudoClass::Root => {
             document.node(node).and_then(|node| node.parent) == Some(document.root())
         }
         PseudoClass::FirstChild => previous_element_sibling(document, node).is_none(),
         PseudoClass::LastChild => next_element_sibling(document, node).is_none(),
+        PseudoClass::Dir(direction) => match direction.as_str() {
+            "ltr" => document.directionality(node) == Some(Directionality::LeftToRight),
+            "rtl" => document.directionality(node) == Some(Directionality::RightToLeft),
+            _ => false,
+        },
+        PseudoClass::Not(arguments) => !arguments
+            .iter()
+            .any(|argument| argument.matches(document, node)),
     }
 }
 

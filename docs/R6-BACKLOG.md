@@ -8,6 +8,15 @@ Canonical R6 starting baseline: `bd463d919190c4c49273b152ee27d852d0ab1e3d`.
 
 R6 converts compatibility claims into reproducible evidence. It must not improve reported results by shrinking denominators, hiding failures, conflating synthetic fixtures with real runs, or treating unmeasured scope as passing.
 
+## Product work in execution order
+
+- Fix the measured selected CSS failures and rerun the same five-file WPT denominator. The first slice covers HTML directionality, selector negation, named colors and suppression of document metadata in paint.
+- Qualify normal whitespace and nested inline layout through the pinned directionality reftests. Both match their references in the Linux cloud renderer. Keep the three HTML testharness results explicit until a real DOM/script integration can execute them.
+- The shell's `--url` mode sends the `Engine`/`View` and Host scenario through a real HTTP(S) adapter and a bounded PNG decoder. Loopback tests verify decoded pixels, stylesheet effects, credential omission and redirect handling on the wire. The `--follow` mode verifies that an explicit same-origin link replaces the current document and the destination's resources reach the framebuffer. Extend the scenario to pointer and form input and basic DOM effects from external scripts.
+- Expand the live corpus and WPT selection around observable compatibility failures. Preserve historical evidence and distinguish real Windows hardware from hosted CI.
+
+WebDriver/BiDi and physical Windows work remain R6 exit requirements and can progress independently once their dependencies are ready. See the [roadmap](ROADMAP.md) for release blockers and later work.
+
 ## A. WPT measurement and dashboard
 
 - [x] Deterministic `wptreport` ingestion, canonical dashboard output and synthetic regression coverage (#330).
@@ -25,9 +34,13 @@ R6 converts compatibility claims into reproducible evidence. It must not improve
 
 - [x] Define the canonical compatibility profile payload from already-versioned evidence.
 - [x] Make profile generation reproducible and content-addressed.
-- [ ] Add signing only after canonical payload reproduction is verified independently.
+- [x] Implement and verify offline signing/verification tooling after independent profile reproduction (#353).
+
+Production signing and publication are deferred to public-release preparation (#349); they are not an R6 exit prerequisite. Retain the signing tests and trust/provenance requirements. Until provisioned and independently verified, profiles remain explicitly unsigned.
 
 ## D. High-priority Web app scenarios
+
+Prioritize observed engine failures and useful end-to-end scenarios over additional evidence infrastructure. Start with the existing selected WPT failures and preserve the historical baseline. Add focused standards-correct fixes, regression tests and fresh comparable measurements. Do not count unsupported testharness cases as passing.
 
 - [ ] Select high-priority scenarios using explicit user-visible outcomes and bounded scope.
 - [ ] Record deterministic setup, actions, expected observations and failure classification.

@@ -49,9 +49,13 @@ R1 uses `html5ever` for standards-oriented HTML tokenization and tree constructi
 
 R2 pins package `weedle2` 5.0.0 (imported as `weedle`) behind `rarog-webidl::StandardsWebIdlFrontend`. The dependency parses syntax; Rarog owns normalization, validation, binding metadata and the public WebIDL IR. The frontend has a dedicated fuzz target.
 
-### `url` 2.5.7 and `psl` 2.1.226
+### `url` 2.5.9 and `psl` 2.1.226
 
-R2 pins `url` 2.5.7 and `psl` 2.1.226 inside `rarog-url`. External URL and public-suffix representations do not cross the crate boundary; callers consume Rarog-owned URL, origin and site identity types. URL parsing/resolution has a dedicated fuzz target.
+`rarog-url` pins the patched `url` 2.5.9 and `psl` 2.1.226. Callers consume Rarog-owned URL, origin and site identity types. URL parsing and resolution have a dedicated fuzz target. The workspace and fuzz locks use the same Rust 1.85-compatible IDNA adapter and ICU releases.
+
+### `ureq` 3.5.2 and `png` 0.18.1
+
+The CLI network renderer confines `ureq` with Rustls and platform certificate verification to its Host transport adapter. It uses `png` for bounded static PNG decoding. The engine receives existing Fetch and image resource types.
 
 ### `harfrust` 0.13.3
 

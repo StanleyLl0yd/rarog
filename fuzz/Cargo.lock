@@ -457,6 +457,9 @@ dependencies = [
 [[package]]
 name = "rarog-dom"
 version = "0.1.0"
+dependencies = [
+ "unicode-bidi",
+]
 
 [[package]]
 name = "rarog-engine"

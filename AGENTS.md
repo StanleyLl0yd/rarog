@@ -4,15 +4,9 @@ These rules apply to all automated coding agents and repository-wide maintenance
 
 ## Project identity and priorities
 
-Rarog is an independent, Rust-first Web engine.
-
-Preserve these priorities, in order:
-
-1. Web compatibility and standards correctness.
-2. Security and trust-boundary preservation.
-3. Deterministic correctness.
-4. Resource efficiency.
-5. Embeddability and platform portability.
+Rarog is an independent, Rust-first Web engine. Follow
+[`docs/DEVELOPMENT_STRATEGY.md`](docs/DEVELOPMENT_STRATEGY.md) for product priorities,
+release work and cross-environment handoff.
 
 Rarog is Windows-first, not Windows-only. Windows 10/11 is the primary implementation target, but platform priority must not leak Windows-specific semantics into the portable engine core.
 
@@ -217,6 +211,10 @@ Never claim a check passed unless it actually ran successfully. State unavailabl
 ## Change discipline
 
 Use short-lived topic branches and pull requests. Do not use `main` as a working branch.
+
+Read [the current checkpoint](docs/agent/CHECKPOINT.md) after fetching. Verify its
+references against Git and GitHub, resume the active branch or PR where appropriate,
+and publish a refreshed checkpoint with independently verifiable progress.
 
 Keep commits and pull requests focused on one coherent purpose. Separate behavior-preserving refactoring from unrelated feature development.
 

@@ -159,6 +159,16 @@ The first reference browser, **Zorya Browser**, is also planned for Windows firs
 
 See `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, the milestone backlog/exit documents under `docs/`, and `docs/adr/`.
 
+## Render a network document
+
+```sh
+cargo run --locked -p rarog-shell -- --url https://example.com/ rarog.ppm
+```
+
+The CLI accepts UTF-8 HTML declared by the server, eligible same-origin stylesheets and static PNG images. It reports how many discovered subresources rendered. HTTPS uses the platform trust store. The shell surfaces redirects and uses a bounded response reader and decoder.
+
+Pass `--follow LINK_ID` after the URL or output path to follow one same-origin HTML link by its `id` and write the destination frame. For example, on a controlled fixture with `<a id="details" href="details.html">`, use `--url URL destination.ppm --follow details`.
+
 ## Development checks
 
 The same core checks used by CI include:
@@ -187,6 +197,6 @@ Rarog is dual-licensed under **Apache-2.0 OR MIT**, at your option. See `LICENSE
 
 ## Project status
 
-**R0 — Ember, R1 — Flame, R2 — Flight, R3 — Wings, R4 — Sky and R5 — Web are complete. R6 — Compat is in progress.** R6 starts with deterministic compatibility-evidence tooling and will add measured WPT, real-Web, profile, WebDriver/BiDi and Windows real-machine evidence incrementally. The current R6 tooling foundation is not itself a compatibility claim. Rarog remains experimental and does not claim browser readiness, AppContainer isolation or Chromium-equivalent sandbox maturity.
+**R0 — Ember through R5 — Web are complete. R6 — Compat is in progress.** The historical evidence covers a five-file WPT selection and one live document. Current work fixes measured engine behavior and develops an end-to-end embedding path for Technical Preview. See the [release criteria](docs/ROADMAP.md#engine-release-acceptance) and [active backlog](docs/R6-BACKLOG.md) for scope and verification. Rarog remains experimental and has no published release.
 
 Created by **Stanley Lloyd**. Contributions are welcome; see `CONTRIBUTING.md`.

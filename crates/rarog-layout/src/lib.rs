@@ -1,5 +1,6 @@
 mod flex;
 mod grid;
+mod whitespace;
 
 pub use flex::{
     FlexContentAlignment, FlexCrossAlignment, FlexCrossSizeMetadata, FlexLayoutError,
@@ -26,9 +27,9 @@ use grid::{
 };
 
 use rarog_css::{
-    AlignContent, AlignItems, AlignSelf, ComputedStyle, FlexDirection, FlexWrap,
+    AlignContent, AlignItems, AlignSelf, ComputedStyle, EdgeSizes, FlexDirection, FlexWrap,
     GridTrackSize as CssGridTrackSize, JustifyContent, JustifyItems, JustifySelf, StyleSet,
-    VerticalAlign, computed_style_with_parent,
+    VerticalAlign, WhiteSpace, computed_style_with_parent,
 };
 use rarog_dom::{Document, NodeId, NodeKind};
 use rarog_types::{Point, Rect, Size};
@@ -1132,6 +1133,40 @@ impl LineBreaker for UnicodeLineBreaker {
     }
 }
 
+fn trim_line_spaces(
+    mut range: TextRange,
+    run: &TextRun,
+    characters: &[char],
+    starts_line: bool,
+    ends_line: bool,
+) -> TextRange {
+    if starts_line {
+        while range.start < range.end
+            && characters[range.start] == ' '
+            && run
+                .shaped
+                .clusters
+                .binary_search_by_key(&(range.start + 1), |cluster| cluster.source.end)
+                .is_ok()
+        {
+            range.start += 1;
+        }
+    }
+    if ends_line {
+        while range.end > range.start
+            && characters[range.end - 1] == ' '
+            && run
+                .shaped
+                .clusters
+                .binary_search_by_key(&(range.end - 1), |cluster| cluster.source.start)
+                .is_ok()
+        {
+            range.end -= 1;
+        }
+    }
+    range
+}
+
 pub type FixedAdvanceLineBreaker = UnicodeLineBreaker;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1156,6 +1191,26 @@ pub struct LayoutNode {
     pub intrinsic: IntrinsicSizes,
     pub children: Vec<LayoutNode>,
     margin_collapse_boundary: bool,
+    source_text_ranges: Option<Vec<TextRange>>,
+}
+
+impl LayoutNode {
+    fn source_range(&self, range: TextRange) -> TextRange {
+        let Some(ranges) = &self.source_text_ranges else {
+            return range;
+        };
+        let start = ranges
+            .get(range.start)
+            .map(|range| range.start)
+            .or_else(|| ranges.last().map(|range| range.end))
+            .unwrap_or_default();
+        let end = if range.is_empty() {
+            start
+        } else {
+            ranges[range.end - 1].end
+        };
+        TextRange::new(start, end)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1279,10 +1334,23 @@ pub fn layout_document(doc: &Document, viewport: Size) -> LayoutOutput {
 }
 
 pub fn build_layout_tree(doc: &Document, styles: &StyleSet) -> LayoutTree {
-    let mut tree_builder = LayoutTreeBuilder::new(styles);
-    let root = tree_builder
+    build_layout_tree_with_images(doc, styles, &|_| None)
+}
+
+pub fn build_layout_tree_with_images(
+    doc: &Document,
+    styles: &StyleSet,
+    image_size: &dyn Fn(NodeId) -> Option<Size>,
+) -> LayoutTree {
+    let mut tree_builder = LayoutTreeBuilder {
+        next_id: 0,
+        styles,
+        image_size,
+    };
+    let mut root = tree_builder
         .build_node(doc, doc.root(), None)
         .expect("document root always creates a layout root");
+    whitespace::normalize(&mut root, doc);
     LayoutTree { root }
 }
 
@@ -1302,10 +1370,24 @@ pub fn relayout_tree(tree: &LayoutTree, viewport: Size) -> FragmentTree {
 }
 
 pub fn refresh_text_node(tree: &mut LayoutTree, document: &Document, dom_node: NodeId) -> bool {
-    let Some(NodeKind::Text(text)) = document.node(dom_node).map(|node| &node.kind) else {
-        return false;
-    };
-    refresh_text_node_recursive(&mut tree.root, dom_node, text)
+    refresh_text_nodes(tree, document, [dom_node])
+}
+
+pub fn refresh_text_nodes(
+    tree: &mut LayoutTree,
+    document: &Document,
+    nodes: impl IntoIterator<Item = NodeId>,
+) -> bool {
+    for dom_node in nodes {
+        let Some(NodeKind::Text(text)) = document.node(dom_node).map(|node| &node.kind) else {
+            return false;
+        };
+        if !refresh_text_node_recursive(&mut tree.root, dom_node, text) {
+            return false;
+        }
+    }
+    whitespace::normalize(&mut tree.root, document);
+    true
 }
 
 fn refresh_text_node_recursive(node: &mut LayoutNode, dom_node: NodeId, text: &str) -> bool {
@@ -1314,6 +1396,7 @@ fn refresh_text_node_recursive(node: &mut LayoutNode, dom_node: NodeId, text: &s
             return false;
         }
         node.kind = LayoutNodeKind::Text(TextRun::new(text.to_owned()));
+        node.source_text_ranges = None;
         node.intrinsic = intrinsic_sizes_for_node(&node.kind, node.style, &node.children);
         return true;
     }
@@ -1363,6 +1446,7 @@ pub fn refresh_layout_subtrees(
             return false;
         }
     }
+    whitespace::normalize(&mut tree.root, document);
     true
 }
 
@@ -1379,6 +1463,7 @@ fn refresh_layout_subtree_recursive(
         let mut builder = LayoutTreeBuilder {
             next_id: *next_id,
             styles,
+            image_size: &|_| None,
         };
         let Some(mut replacement) = builder.build_node(document, dom_node, parent_style) else {
             return false;
@@ -1472,21 +1557,29 @@ pub fn fragment_flow_start_index(
     fragments: &FragmentTree,
     dirty_nodes: &[NodeId],
 ) -> Option<usize> {
-    if dirty_nodes.is_empty() || tree.root.children.len() != fragments.root.children.len() {
+    let children = &tree.root.children;
+    if dirty_nodes.is_empty()
+        || children.len() != fragments.root.children.len()
+        || children
+            .iter()
+            .zip(&fragments.root.children)
+            .any(|(node, fragment)| node.id != fragment.layout_node)
+    {
         return None;
     }
 
-    tree.root
-        .children
-        .iter()
-        .enumerate()
-        .filter(|(_, child)| {
-            dirty_nodes
-                .iter()
-                .any(|dirty| layout_node_contains(child, *dirty))
-        })
-        .map(|(index, _)| index)
-        .min()
+    let mut start = children.iter().position(|child| {
+        dirty_nodes
+            .iter()
+            .any(|dirty| layout_node_contains(child, *dirty))
+    })?;
+    // Whitespace and wrapping can change the preceding part of the same line.
+    if is_inline_flow_node(&children[start]) {
+        while start > 0 && is_inline_flow_node(&children[start - 1]) {
+            start -= 1;
+        }
+    }
+    Some(start)
 }
 
 pub fn relayout_fragment_flow(
@@ -1546,6 +1639,22 @@ struct FragmentingInlineTextLeaf<'a> {
 struct FragmentingInlineTextStream<'a> {
     root: &'a LayoutNode,
     leaves: Vec<FragmentingInlineTextLeaf<'a>>,
+}
+
+impl FragmentingInlineTextStream<'_> {
+    fn is_empty(&self) -> bool {
+        let has_edges = |node: &LayoutNode| {
+            let style = node.style;
+            style.margin != EdgeSizes::ZERO
+                || style.border_width != EdgeSizes::ZERO
+                || style.padding != EdgeSizes::ZERO
+        };
+        !has_edges(self.root)
+            && self
+                .leaves
+                .iter()
+                .all(|leaf| leaf.run.text.is_empty() && !leaf.boxes.iter().copied().any(has_edges))
+    }
 }
 
 fn fragmenting_inline_box_is_supported(node: &LayoutNode, nested: bool) -> bool {
@@ -1888,13 +1997,10 @@ fn relayout_fragment_child(
 struct LayoutTreeBuilder<'a> {
     next_id: usize,
     styles: &'a StyleSet,
+    image_size: &'a dyn Fn(NodeId) -> Option<Size>,
 }
 
 impl<'a> LayoutTreeBuilder<'a> {
-    fn new(styles: &'a StyleSet) -> Self {
-        Self { next_id: 0, styles }
-    }
-
     fn build_node(
         &mut self,
         doc: &Document,
@@ -1909,9 +2015,33 @@ impl<'a> LayoutTreeBuilder<'a> {
                 computed_style_with_parent(doc, node, self.styles, parent_style),
             ),
             NodeKind::Element(_) => {
-                let style = computed_style_with_parent(doc, node, self.styles, parent_style);
+                let mut style = computed_style_with_parent(doc, node, self.styles, parent_style);
                 if style.display_none {
                     return None;
+                }
+                if let Some(size) = (self.image_size)(node).filter(|size| {
+                    size.width.is_finite()
+                        && size.width > 0.0
+                        && size.height.is_finite()
+                        && size.height > 0.0
+                }) {
+                    let scaled = |length: f32, from: f32, to: f32| {
+                        (f64::from(length) * f64::from(to) / f64::from(from))
+                            .min(f64::from(f32::MAX)) as f32
+                    };
+                    match (style.width, style.height) {
+                        (None, None) => {
+                            style.width = Some(size.width);
+                            style.height = Some(size.height);
+                        }
+                        (Some(width), None) => {
+                            style.height = Some(scaled(width, size.width, size.height));
+                        }
+                        (None, Some(height)) => {
+                            style.width = Some(scaled(height, size.height, size.width));
+                        }
+                        (Some(_), Some(_)) => {}
+                    }
                 }
                 (LayoutNodeKind::Box, style)
             }
@@ -1944,6 +2074,7 @@ impl<'a> LayoutTreeBuilder<'a> {
             intrinsic,
             children,
             margin_collapse_boundary,
+            source_text_ranges: None,
         })
     }
 
@@ -2236,8 +2367,14 @@ impl FragmentBuilder {
         let mut line = InlineLineState::new(containing_block);
 
         for node in nodes {
+            if matches!(&node.kind, LayoutNodeKind::Text(run) if run.text.is_empty()) {
+                continue;
+            }
             if matches!(&node.kind, LayoutNodeKind::Box) {
                 if let Some(stream) = fragmenting_inline_text_stream(node) {
+                    if stream.is_empty() {
+                        continue;
+                    }
                     suppress_leading_margin = false;
                     if !line.active {
                         *cursor_y += pending_margin.resolved();
@@ -2421,7 +2558,9 @@ impl FragmentBuilder {
                     0.0
                 };
 
-            if line.active
+            let white_space = leaf.text_node.style.white_space;
+            if white_space != WhiteSpace::Pre
+                && line.active
                 && leaf.run.shaped.clusters.first().is_some_and(|cluster| {
                     cluster.advance + first_piece_start_edge > line.remaining_width()
                 })
@@ -2433,13 +2572,20 @@ impl FragmentBuilder {
                 }
             }
 
-            let first_width = (line.remaining_width() - first_piece_start_edge).max(0.0);
+            let (first_width, following_width) = if white_space == WhiteSpace::Pre {
+                (f32::INFINITY, f32::INFINITY)
+            } else {
+                (
+                    (line.remaining_width() - first_piece_start_edge).max(0.0),
+                    full_width,
+                )
+            };
             let terminal_reserve =
                 nested_right_edge + if is_last_leaf { root_right_edge } else { 0.0 };
             let ranges = UnicodeLineBreaker.break_text_with_widths_and_terminal_reserve(
                 leaf.run,
                 first_width,
-                full_width,
+                following_width,
                 terminal_reserve,
             );
             let characters = leaf.run.text.chars().collect::<Vec<_>>();
@@ -2449,6 +2595,17 @@ impl FragmentBuilder {
                 let is_first_leaf_piece = leaf_ordinal == 0;
                 let is_last_leaf_piece = leaf_ordinal + 1 == range_count;
                 let is_final_stream_piece = is_last_leaf && is_last_leaf_piece;
+                let text_range = if white_space == WhiteSpace::Normal {
+                    trim_line_spaces(
+                        text_range,
+                        leaf.run,
+                        &characters,
+                        !line.active,
+                        !is_last_leaf_piece,
+                    )
+                } else {
+                    text_range
+                };
 
                 let root_index = if let Some(index) = current_root_index {
                     index
@@ -2514,10 +2671,12 @@ impl FragmentBuilder {
                     - nested_terminal_reserve
                     - root_terminal_reserve)
                     .max(0.0);
-                let content_width = leaf
-                    .run
-                    .advance_for_range(text_range)
-                    .min(available_content);
+                let advance = leaf.run.advance_for_range(text_range);
+                let content_width = if white_space == WhiteSpace::Pre {
+                    advance
+                } else {
+                    advance.min(available_content)
+                };
                 let piece = InlineStreamPiece {
                     leaf,
                     owner_spans: &owner_spans,
@@ -2580,6 +2739,7 @@ impl FragmentBuilder {
                 piece.content_width,
                 piece.leaf.run.line_height,
             );
+            let source_range = piece.leaf.text_node.source_range(piece.text_range);
             parent.children.push(Fragment {
                 id: self.allocate_id(),
                 ordinal: FragmentOrdinal(piece.leaf_ordinal),
@@ -2588,11 +2748,11 @@ impl FragmentBuilder {
                 kind: FragmentKind::Text,
                 boxes: BoxModel::single(rect),
                 style: piece.leaf.text_node.style,
-                text_range: Some(piece.text_range),
+                text_range: Some(source_range),
                 line_box: Some(LineBox {
                     ordinal: piece.leaf_ordinal,
                     rect,
-                    text_range: piece.text_range,
+                    text_range: source_range,
                 }),
                 children: Vec::new(),
             });
@@ -2679,7 +2839,9 @@ impl FragmentBuilder {
         fragments: &mut Vec<Fragment>,
     ) {
         let full_width = containing_block.available.width.max(0.0);
-        if line.active
+        let white_space = node.style.white_space;
+        if white_space != WhiteSpace::Pre
+            && line.active
             && run
                 .shaped
                 .clusters
@@ -2689,23 +2851,42 @@ impl FragmentBuilder {
             self.flush_inline_line(line, fragments, cursor_y);
         }
 
-        let first_width = if line.active {
-            line.remaining_width()
+        let (first_width, following_width) = if white_space == WhiteSpace::Pre {
+            (f32::INFINITY, f32::INFINITY)
+        } else if line.active {
+            (line.remaining_width(), full_width)
         } else {
-            full_width
+            (full_width, full_width)
         };
-        let ranges = UnicodeLineBreaker.break_text_with_widths(run, first_width, full_width);
+        let ranges = UnicodeLineBreaker.break_text_with_widths(run, first_width, following_width);
         let characters = run.text.chars().collect::<Vec<_>>();
         let range_count = ranges.len();
 
         for (ordinal, text_range) in ranges.into_iter().enumerate() {
-            let available_width = line.remaining_width();
-            let width = run.advance_for_range(text_range).min(available_width);
+            let ends_line = ordinal + 1 < range_count;
+            let text_range = if white_space == WhiteSpace::Normal {
+                trim_line_spaces(text_range, run, &characters, !line.active, ends_line)
+            } else {
+                text_range
+            };
+            if white_space == WhiteSpace::Normal && text_range.is_empty() {
+                if ends_line {
+                    self.flush_inline_line(line, fragments, cursor_y);
+                }
+                continue;
+            }
+            let advance = run.advance_for_range(text_range);
+            let width = if white_space == WhiteSpace::Pre {
+                advance
+            } else {
+                advance.min(line.remaining_width())
+            };
             let rect = Rect::new(line.x, *cursor_y, width, run.line_height);
+            let source_range = node.source_range(text_range);
             let line_box = LineBox {
                 ordinal: ordinal as u32,
                 rect,
-                text_range,
+                text_range: source_range,
             };
             let fragment_index = fragments.len();
             fragments.push(Fragment {
@@ -2716,7 +2897,7 @@ impl FragmentBuilder {
                 kind: FragmentKind::Text,
                 boxes: BoxModel::single(rect),
                 style: node.style,
-                text_range: Some(text_range),
+                text_range: Some(source_range),
                 line_box: Some(line_box),
                 children: Vec::new(),
             });
@@ -2733,7 +2914,7 @@ impl FragmentBuilder {
                 .and_then(|index| characters.get(index))
                 .copied()
                 .is_some_and(is_mandatory_break);
-            if mandatory || ordinal + 1 < range_count {
+            if mandatory || ends_line {
                 self.flush_inline_line(line, fragments, cursor_y);
             }
         }
@@ -2746,7 +2927,14 @@ impl FragmentBuilder {
         containing_block: ContainingBlock,
         cursor_y: &mut f32,
     ) -> Vec<Fragment> {
-        let available_width = containing_block.available.width.max(0.0);
+        if run.text.is_empty() {
+            return Vec::new();
+        }
+        let available_width = if node.style.white_space == WhiteSpace::Pre {
+            f32::INFINITY
+        } else {
+            containing_block.available.width.max(0.0)
+        };
         let line_breaker = UnicodeLineBreaker;
         let ranges = line_breaker.break_text(run, available_width);
         let mut fragments = Vec::with_capacity(ranges.len());
@@ -2754,6 +2942,7 @@ impl FragmentBuilder {
             let width = run.advance_for_range(text_range).min(available_width);
             let rect = Rect::new(containing_block.origin.x, *cursor_y, width, run.line_height);
             *cursor_y += run.line_height;
+            let text_range = node.source_range(text_range);
             let line_box = LineBox {
                 ordinal: ordinal as u32,
                 rect,
