@@ -246,6 +246,7 @@ pub struct ComputedStyle {
     pub column_gap: f32,
     pub establishes_bfc: bool,
     pub vertical_align: VerticalAlign,
+    pub white_space: WhiteSpace,
 }
 
 impl Default for ComputedStyle {
@@ -287,6 +288,7 @@ impl Default for ComputedStyle {
             column_gap: 0.0,
             establishes_bfc: false,
             vertical_align: VerticalAlign::Baseline,
+            white_space: WhiteSpace::Normal,
         }
     }
 }
@@ -491,6 +493,15 @@ pub enum PropertyId {
     RowGap,
     ColumnGap,
     VerticalAlign,
+    WhiteSpace,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WhiteSpace {
+    #[default]
+    Normal,
+    Pre,
+    PreWrap,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -532,6 +543,7 @@ pub enum PropertyValue {
     FlexWrap(FlexWrap),
     FlexDirection(FlexDirection),
     VerticalAlign(VerticalAlign),
+    WhiteSpace(WhiteSpace),
     CssWide(CssWideKeyword),
 }
 
@@ -598,7 +610,10 @@ impl StyleSet {
             StyleSource::user_agent(),
             "body { margin: 8px; background-color: white; }
              area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp,
-             script, style, template, title { display: none; }",
+             script, style, template, title { display: none; }
+             span { display: inline; }
+             pre { white-space: pre; }
+             textarea { white-space: pre-wrap; }",
         ));
 
         let mut author_sources = Vec::new();
@@ -800,6 +815,7 @@ fn inherited_style(parent_style: Option<ComputedStyle>) -> ComputedStyle {
     let mut style = ComputedStyle::default();
     if let Some(parent) = parent_style {
         style.color = parent.color;
+        style.white_space = parent.white_space;
     }
     style
 }
@@ -894,7 +910,7 @@ fn apply_css_wide(
 }
 
 fn is_inherited_property(property: PropertyId) -> bool {
-    property == PropertyId::Color
+    matches!(property, PropertyId::Color | PropertyId::WhiteSpace)
 }
 
 fn copy_property_from_parent(
@@ -964,6 +980,7 @@ fn copy_property_from_style(
         PropertyId::RowGap => style.row_gap = source.row_gap,
         PropertyId::ColumnGap => style.column_gap = source.column_gap,
         PropertyId::VerticalAlign => style.vertical_align = source.vertical_align,
+        PropertyId::WhiteSpace => style.white_space = source.white_space,
     }
 }
 
@@ -1066,6 +1083,7 @@ fn apply_property_value(style: &mut ComputedStyle, property: PropertyId, value: 
         (PropertyId::VerticalAlign, PropertyValue::VerticalAlign(value)) => {
             style.vertical_align = value
         }
+        (PropertyId::WhiteSpace, PropertyValue::WhiteSpace(value)) => style.white_space = value,
         (_, PropertyValue::CssWide(_)) | (_, _) => {}
     }
 }
@@ -1474,6 +1492,19 @@ fn append_property(output: &mut Vec<Declaration>, name: &str, value: &str, impor
                 });
             }
         }
+        "white-space" => {
+            let value = match value.trim().to_ascii_lowercase().as_str() {
+                "normal" => WhiteSpace::Normal,
+                "pre" => WhiteSpace::Pre,
+                "pre-wrap" => WhiteSpace::PreWrap,
+                _ => return,
+            };
+            output.push(Declaration {
+                property: PropertyId::WhiteSpace,
+                value: PropertyValue::WhiteSpace(value),
+                important,
+            });
+        }
         "vertical-align" => {
             let value = value.trim();
             let value = if value.eq_ignore_ascii_case("baseline") {
@@ -1581,6 +1612,7 @@ fn push_css_wide(
         "column-gap" => &[PropertyId::ColumnGap],
         "gap" => &[PropertyId::RowGap, PropertyId::ColumnGap],
         "vertical-align" => &[PropertyId::VerticalAlign],
+        "white-space" => &[PropertyId::WhiteSpace],
         _ => return,
     };
     for property in properties {

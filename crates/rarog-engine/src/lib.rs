@@ -14,7 +14,7 @@ use rarog_dom::{Document, MutationError, MutationKind, NodeId, NodeKind};
 use rarog_layout::{
     Fragment, LayoutNode, LayoutOutput, build_layout_tree, fragment_flow_start_index,
     fragment_for_dom, fragments_for_dom, layout_document_with_styles, refresh_layout_subtrees,
-    refresh_text_node, relayout_fragment_flow, relayout_fragment_subtree, relayout_tree,
+    refresh_text_nodes, relayout_fragment_flow, relayout_fragment_subtree, relayout_tree,
 };
 use rarog_paint::{
     DamageRegion, DisplayCommand, DisplayList, DisplayListError, Framebuffer, FramebufferError,
@@ -977,15 +977,17 @@ impl RenderSession {
             }
         }
 
-        if !requires_full_rebuild {
-            for node in &text_relayout_nodes {
-                if !refresh_text_node(&mut layout.tree, &self.document, *node) {
-                    requires_full_rebuild = true;
-                    break;
-                }
+        if !requires_full_rebuild && !text_relayout_nodes.is_empty() {
+            if refresh_text_nodes(
+                &mut layout.tree,
+                &self.document,
+                text_relayout_nodes.iter().copied(),
+            ) {
                 geometry_changed = true;
                 subtree_relayout_safe = false;
-                flow_relayout_nodes.insert(*node);
+                flow_relayout_nodes.extend(text_relayout_nodes.iter().copied());
+            } else {
+                requires_full_rebuild = true;
             }
         }
 
@@ -1435,6 +1437,7 @@ fn formatting_boundary_changed(before: ComputedStyle, after: ComputedStyle) -> b
         || before.display_flex != after.display_flex
         || before.display_grid != after.display_grid
         || before.establishes_bfc != after.establishes_bfc
+        || before.white_space != after.white_space
 }
 
 fn retained_structural_parent(
@@ -3655,10 +3658,10 @@ mod tests {
             first.framebuffer.stable_hash64(),
             18_007_819_523_596_154_863
         );
-        // The UA stylesheet hides the parsed head, changing style and layout snapshots.
+        // The UA inline and whitespace defaults change the stylesheet snapshot.
         assert_eq!(
             first.deterministic_signature_hash(),
-            2_536_585_354_823_290_754
+            7_004_041_769_385_280_219
         );
     }
 }

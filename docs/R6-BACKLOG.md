@@ -11,7 +11,7 @@ R6 converts compatibility claims into reproducible evidence. It must not improve
 ## Product work in execution order
 
 - Fix the measured selected CSS failures and rerun the same five-file WPT denominator. The first slice covers HTML directionality, selector negation, named colors and suppression of document metadata in paint.
-- Use the remaining `dir-style-01a.html` mismatch to qualify normal whitespace and nested inline layout. Keep the three HTML testharness results explicit until a real DOM/script integration can execute them.
+- Qualify normal whitespace and nested inline layout through the pinned directionality reftests. Both match their references in the Linux cloud renderer. Keep the three HTML testharness results explicit until a real DOM/script integration can execute them.
 - Drive the existing `Engine`/`View` and Host transport through a reproducible HTTP(S) navigation and subresource scenario. Start with one external stylesheet and one image plus observable rendering, origin enforcement, cancellation and budget behavior. Extend the same scenario to links, form input and basic DOM script effects as those features become available.
 - Expand the live corpus and WPT selection around observable compatibility failures. Preserve historical evidence and distinguish real Windows hardware from hosted CI.
 

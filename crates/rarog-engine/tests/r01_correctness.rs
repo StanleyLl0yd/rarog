@@ -155,6 +155,81 @@ fn document_metadata_stays_in_dom_and_out_of_paint() {
 }
 
 #[test]
+fn normal_whitespace_collapses_across_inline_boundaries_without_rewriting_dom() {
+    let source = "<div> \n <span id=word>  A \t </span><span> \n <span>B</span></span> \n</div>
+        <div><span> \t </span></div>\n<div>C&nbsp; D</div>";
+    let reference = "<div>A B</div><div></div><div>C&nbsp; D</div>";
+    let session = RenderSession::new(source, options()).unwrap();
+    assert_matches_fresh(&session, reference);
+    let word = element_with_id(session.document(), "word");
+    let text = session.document().children(word).unwrap()[0];
+    assert_eq!(
+        session.document().node(text).unwrap().kind,
+        NodeKind::Text("  A \t ".into())
+    );
+    let fragments = rarog_layout::fragments_for_dom(&session.layout().fragments, text);
+    assert_eq!(fragments.len(), 1);
+    assert_eq!(
+        fragments[0].text_range,
+        Some(rarog_layout::TextRange::new(2, 4))
+    );
+}
+
+#[test]
+fn incremental_whitespace_updates_rebuild_the_affected_inline_flow() {
+    let source = "<div id=target><span id=first>A </span><span> \t B</span></div>";
+    let mut session = RenderSession::new(source, options()).unwrap();
+    let first = element_with_id(session.document(), "first");
+    let text = session.document().children(first).unwrap()[0];
+    session.document_mut().set_text(text, "").unwrap();
+    let report = session.update().unwrap();
+    assert_eq!(report.mode, IncrementalMode::FlowRelayout);
+    assert_matches_fresh(&session, "<div><span></span><span>B</span></div>");
+
+    let target = element_with_id(session.document(), "target");
+    session
+        .document_mut()
+        .set_attribute(target, "style", "white-space:pre")
+        .unwrap();
+    session.update().unwrap();
+    assert_matches_fresh(
+        &session,
+        "<div style='white-space:pre'><span></span><span> \t B</span></div>",
+    );
+}
+
+#[test]
+fn preformatted_text_keeps_spaces_and_hard_breaks_with_soft_wrapping_disabled() {
+    let source = "<pre id=pre style='width:16px'>A  B\nC</pre>";
+    let session = RenderSession::new(source, options()).unwrap();
+    let pre = element_with_id(session.document(), "pre");
+    let text = session.document().children(pre).unwrap()[0];
+    let fragments = rarog_layout::fragments_for_dom(&session.layout().fragments, text);
+    assert_eq!(fragments.len(), 2);
+    assert!(fragments[0].boxes.content_box.size.width > 16.0);
+    assert_eq!(
+        fragments[0].text_range,
+        Some(rarog_layout::TextRange::new(0, 5))
+    );
+}
+
+#[test]
+fn collapsing_whitespace_matches_fresh_render_when_update_falls_back() {
+    let source = "<div><span id=first>A </span><span>  B</span></div>
+        <div id=hidden style='display:none'>Old</div>";
+    let mut session = RenderSession::new(source, options()).unwrap();
+    let first = element_with_id(session.document(), "first");
+    let first = session.document().children(first).unwrap()[0];
+    let hidden = element_with_id(session.document(), "hidden");
+    let hidden = session.document().children(hidden).unwrap()[0];
+    session.document_mut().set_text(first, "").unwrap();
+    session.document_mut().set_text(hidden, "New").unwrap();
+    let report = session.update().unwrap();
+    assert_eq!(report.mode, IncrementalMode::FullRebuild);
+    assert_matches_fresh(&session, "<div><span>B</span></div>");
+}
+
+#[test]
 fn html_directionality_handles_inheritance_auto_and_form_defaults() {
     let session = RenderSession::new(
         "<div dir=RTL><p id=inherited dir=bad>Latin</p>
