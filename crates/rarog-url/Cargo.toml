@@ -7,7 +7,7 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-psl = "=2.1.226"
+psl = "=2.1.268"
 url = "=2.5.9"
 
 [lints]
