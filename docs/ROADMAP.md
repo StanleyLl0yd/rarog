@@ -6,6 +6,19 @@ The first production target for both **Rarog Web Engine** and **Zorya Browser** 
 
 The engine core remains portable by design. Linux is kept as an early portability/CI target, while macOS becomes an active target later. Platform-specific APIs stay behind adapters so Windows-first delivery does not turn into Windows-coupled Web semantics.
 
+## Engine release acceptance
+
+The stages below qualify the engine independently of the reference browser. The [development strategy](DEVELOPMENT_STRATEGY.md) governs sequencing. Each release requires reproducible evidence for its declared scope and the applicable repository, security and platform gates.
+
+| Stage | Release blockers | Work that can follow |
+| --- | --- | --- |
+| Technical Preview | Reproducible locked build and hosted Windows/Linux checks. A host-neutral embedding scenario loads a bounded HTTP(S) document and its stylesheets, images and basic scripts. Links, form submission, keyboard, pointer, wheel and text input produce observable DOM, navigation and render results. A pinned WPT selection and a small live corpus record every outcome. The preview documents its threat model and unsupported features. | Stable C ABI, extra platform bindings, wider CSS and Web API coverage, and broad WebDriver/BiDi qualification. |
+| Alpha | Interactive pages and basic apps pass declared scenarios for asynchronous resources, DOM/JS, cookies, storage, forms and authentication. Windows executes the supported workload behind enforced process and capability boundaries, recovers from child loss, and exercises hardware-accelerated presentation. Verify on physical Windows 10 and 11. Expand WPT and live-Web coverage and verify embedding lifecycle. | Larger framework coverage, additional media formats, and long-duration qualification. |
+| Beta | Documented framework and app scenarios exercise the supported media, Canvas, WebGL, Workers, Storage, networking and accessibility scope. The required multiprocess, fuzz, stress and crash-recovery runs pass. Publish reproducible memory and performance results against declared budgets. Verify release candidates through the existing security gates with a stable supported embedding surface. | Additional APIs, bindings and platform targets outside the declared compatibility profile. |
+| Release | Verify the declared profile and security boundaries independently, resolve all release-blocking correctness and security findings, qualify sustained real workloads against resource budgets, and publish reproducible artifacts and a signed profile through the reviewed release process. Document supported APIs, platforms and security updates. | Broader profiles and platform qualification beyond the release contract. |
+
+The current critical path to Technical Preview runs through an ordinary document that reaches pixels with its subresources, then navigation, scripting and input through that same embedding path. Today the renderer accepts inline HTML/CSS and the HTTP(S) navigation transaction accepts bounded UTF-8 responses through the Host transport seam. A complete document/subresource/script/input scenario remains open. Existing compatibility evidence covers five selected WPT files and one live document.
+
 ## R0 — Ember — complete
 
 Goal: deterministic `HTML → DOM → style/cascade → Layout Tree → Fragment Tree → display list/damage → pixels` path plus the first stateful invalidation/reuse and host/embedder boundaries.
@@ -124,6 +137,8 @@ R6 begins from the fully verified post-R5 baseline and converts compatibility cl
 - high-priority Web app scenarios and measured fixes to existing WPT failures, with comparable before/after evidence;
 - WebDriver + BiDi;
 - Windows 10/11 real-machine compatibility runs.
+
+Use the [R6 backlog](R6-BACKLOG.md) for executable priorities and the [R6 exit gate](R6-EXIT.md) for mandatory qualification. Product slices may proceed alongside evidence collection when the affected trust boundaries and gates are satisfied.
 
 ## R7 — View
 
