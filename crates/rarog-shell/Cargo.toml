@@ -7,13 +7,21 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+png = "=0.18.1"
 rarog-engine = { path = "../rarog-engine" }
+rarog-fetch = { path = "../rarog-fetch" }
+rarog-host = { path = "../rarog-host" }
+rarog-resources = { path = "../rarog-resources" }
+rarog-types = { path = "../rarog-types" }
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls", "platform-verifier"] }
+
+[dev-dependencies]
+rarog-url = { path = "../rarog-url" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 pollster = { version = "=0.4.0", default-features = false }
 rarog-compositor = { path = "../rarog-compositor" }
 rarog-platform-windows = { path = "../rarog-platform-windows" }
-rarog-types = { path = "../rarog-types" }
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 
 [lints]

@@ -159,6 +159,14 @@ The first reference browser, **Zorya Browser**, is also planned for Windows firs
 
 See `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, the milestone backlog/exit documents under `docs/`, and `docs/adr/`.
 
+## Render a network document
+
+```sh
+cargo run --locked -p rarog-shell -- --url https://example.com/ rarog.ppm
+```
+
+The CLI accepts UTF-8 HTML declared by the server, eligible same-origin stylesheets and static PNG images. It reports how many discovered subresources rendered. HTTPS uses the platform trust store. The shell surfaces redirects and uses a bounded response reader and decoder.
+
 ## Development checks
 
 The same core checks used by CI include:
