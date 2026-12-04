@@ -43,9 +43,9 @@ The committed `verification.json` is reproduced byte-for-byte by the independent
 
 `sha256:adc16fa371c260b49b8f9fc476e91fdd304c1a1ef3ceb10712963bdb41731c66`
 
-The digest is **not a signature**, a common measured engine version or an aggregate compatibility score. Signing remains a separate, later step.
+The digest is **not a signature**, a common measured engine version or an aggregate compatibility score. Production signing remains a separate public-release preparation step.
 
-## Offline signing (R6.10 in progress)
+## Offline signing (tooling implemented; production publication deferred)
 
 `scripts/compat_profile_signature.py` accepts **only** the exact independently verified compact profile payload from ADR-0147 and signs it with Ed25519 via local OpenSSL 3. It neither generates keys nor signs unverified evidence.
 
@@ -68,7 +68,7 @@ python3 scripts/compat_profile_signature.py verify \
   --signature compatibility/profile.sig.json
 ```
 
-Neither a production trust root nor a real signature has been provisioned/published by R6.10 tooling development. Ephemeral CI keys and fixtures only test signing/verification behavior. Do not infer a trusted signature or an engine compatibility claim from those tests. See ADR-0148 for trust provenance, key rotation and revocation.
+Neither a production trust root nor a real signature has been provisioned/published. Production signing is tracked in #349 for public-release preparation; it does not block R6 compatibility development or exit. Ephemeral CI keys and fixtures only test signing/verification behavior. Do not infer a trusted signature or an engine compatibility claim from those tests. See ADR-0148 for trust provenance, key rotation and revocation.
 
 ## Interpretation rules
 
@@ -78,4 +78,4 @@ Neither a production trust root nor a real signature has been provisioned/publis
 - Evidence measured on different Rarog commits is never relabeled as one common-current measurement.
 - No aggregate percentage, score, rank or cross-kind status is produced.
 - Profile revision identifies the profile schema/content lineage, not an engine measurement revision.
-- Signing is deliberately a later R6 slice after profile reproduction/content identity is established.
+- Signing tooling is implemented; production signing is a public-release preparation task, not a compatibility measurement or R6 exit requirement.

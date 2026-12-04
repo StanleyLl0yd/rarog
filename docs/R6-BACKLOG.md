@@ -25,9 +25,13 @@ R6 converts compatibility claims into reproducible evidence. It must not improve
 
 - [x] Define the canonical compatibility profile payload from already-versioned evidence.
 - [x] Make profile generation reproducible and content-addressed.
-- [ ] Add signing only after canonical payload reproduction is verified independently.
+- [x] Implement and verify offline signing/verification tooling after independent profile reproduction (#353).
+
+Production signing and publication are deferred to public-release preparation (#349); they are not an R6 exit prerequisite. Retain the signing tests and trust/provenance requirements. Until provisioned and independently verified, profiles remain explicitly unsigned.
 
 ## D. High-priority Web app scenarios
+
+Prioritize observed engine failures and useful end-to-end scenarios over additional evidence infrastructure. Start with the existing selected WPT failures and preserve the historical baseline. Add focused standards-correct fixes, regression tests and fresh comparable measurements. Do not count unsupported testharness cases as passing.
 
 - [ ] Select high-priority scenarios using explicit user-visible outcomes and bounded scope.
 - [ ] Record deterministic setup, actions, expected observations and failure classification.

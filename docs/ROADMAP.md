@@ -120,8 +120,8 @@ R6 begins from the fully verified post-R5 baseline and converts compatibility cl
 
 - WPT dashboard and versioned selected-run evidence;
 - real-Web corpus;
-- signed compatibility profiles;
-- high-priority Web app scenarios;
+- reproducible, independently verified compatibility profiles; offline signing tooling is implemented (#353), with production signing deferred to public-release preparation (#349);
+- high-priority Web app scenarios and measured fixes to existing WPT failures, with comparable before/after evidence;
 - WebDriver + BiDi;
 - Windows 10/11 real-machine compatibility runs.
 
