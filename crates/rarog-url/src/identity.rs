@@ -267,4 +267,38 @@ mod tests {
             .unwrap();
         assert_eq!(origin.ascii_serialization(), "https://example.com");
     }
+
+    #[test]
+    fn nested_blob_urls_have_fresh_opaque_origin_and_site_identities() {
+        let url = WebUrl::parse("blob:blob:https://example.com/id").unwrap();
+        let tuple = WebUrl::parse("https://example.com/")
+            .unwrap()
+            .origin()
+            .unwrap();
+        let first = url.origin().unwrap();
+        let second = url.origin().unwrap();
+        assert!(first.is_opaque());
+        assert_eq!(first.ascii_serialization(), "null");
+        assert_ne!(first, second);
+        assert!(!first.same_origin(&tuple));
+        assert!(!first.site().same_site(&tuple.site()));
+        assert!(url.site_identity().unwrap().is_opaque());
+    }
+
+    #[test]
+    fn deeply_nested_blob_urls_do_not_recurse_in_origin_resolution() {
+        let input = format!("{}https://example.com/id", "blob:".repeat(10_000));
+        let url = WebUrl::parse(&input).unwrap();
+        assert!(url.origin().unwrap().is_opaque());
+        assert!(url.site_identity().unwrap().is_opaque());
+    }
+
+    #[test]
+    fn blob_urls_with_non_http_inner_schemes_remain_opaque() {
+        for input in ["blob:ws://example.com/id", "blob:ftp://example.com/id"] {
+            let url = WebUrl::parse(input).unwrap();
+            assert!(url.origin().unwrap().is_opaque());
+            assert!(url.site_identity().unwrap().is_opaque());
+        }
+    }
 }
