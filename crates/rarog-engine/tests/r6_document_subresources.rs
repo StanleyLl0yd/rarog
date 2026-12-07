@@ -1,7 +1,7 @@
 use rarog_engine::{
-    DocumentSubresourceError, Engine, EngineError, HostPolicy, NavigationCompletion, NavigationId,
-    NavigationRequest, NavigationStartOutcome, RequestDestination, ResourceBudget, ResourceRequest,
-    View, ViewId, ViewOptions,
+    DocumentSubresourceError, Engine, EngineError, FormInputOutcome, HostPolicy,
+    NavigationCompletion, NavigationId, NavigationRequest, NavigationStartOutcome,
+    RequestDestination, ResourceBudget, ResourceRequest, View, ViewId, ViewOptions,
 };
 use rarog_fetch::{
     CredentialsMode, FetchError, FetchResponse, HeaderList, NetworkCapability, NetworkPoll,
@@ -9,6 +9,10 @@ use rarog_fetch::{
 };
 use rarog_host::{HostControlPlane, HostLimits, NavigationContextCapability};
 use rarog_paint::DisplayCommand;
+use rarog_platform::{
+    KeyState, KeyValue, KeyboardInputEvent, ModifierState, PhysicalKey, PlatformInputEvent,
+    TextInputEvent,
+};
 use rarog_resources::{DecodedImage, ImageResourceLimits};
 use rarog_script::{DocumentScriptRuntime, ScriptError, ScriptSource};
 use rarog_types::{Color, Point, Size};
@@ -439,6 +443,160 @@ fn painted_get_form_declines_unsupported_fields_targets_and_enforcing_csp() {
             .unwrap(),
         None
     );
+}
+
+const EDITABLE_FORM_STYLE: &str = "<!doctype html><style>body{margin:0}input{display:block;width:80px;height:20px;background:silver}button{display:block;width:80px;height:24px;background:red}</style>";
+const TEXT_INPUT_POINT: Point = Point { x: 10.0, y: 8.0 };
+
+fn enter_key() -> KeyboardInputEvent {
+    KeyboardInputEvent {
+        state: KeyState::Pressed,
+        physical_key: PhysicalKey::code("Enter").unwrap(),
+        key: KeyValue::named("Enter").unwrap(),
+        repeat: false,
+        modifiers: ModifierState::default(),
+    }
+}
+
+#[test]
+fn focused_get_form_retains_committed_text_and_submits_with_enter() {
+    let mut view = new_view(ResourceBudget::default());
+    let html = format!(
+        "{EDITABLE_FORM_STYLE}<form action=/results><input id=term name=q value='seed:'><button name=go value=first>Find</button><button name=go value=second>Next</button></form>"
+    );
+    commit_fixture(&mut view, &html);
+    let enter = PlatformInputEvent::Keyboard(enter_key());
+    assert_eq!(
+        view.handle_form_input(&enter).unwrap(),
+        FormInputOutcome::Ignored
+    );
+    assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
+    assert_eq!(view.focused_form_text_value(), Some("seed:"));
+    assert_eq!(
+        view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::CompositionStart))
+            .unwrap(),
+        FormInputOutcome::Ignored
+    );
+    assert_eq!(
+        view.handle_form_input(&PlatformInputEvent::Text(
+            TextInputEvent::CompositionUpdate {
+                text: "雪".into(),
+                selection: None
+            }
+        ))
+        .unwrap(),
+        FormInputOutcome::Ignored
+    );
+    assert_eq!(
+        view.handle_form_input(&enter).unwrap(),
+        FormInputOutcome::Ignored
+    );
+    assert_eq!(
+        view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::CompositionEnd {
+            text: "雪".into()
+        }))
+        .unwrap(),
+        FormInputOutcome::Ignored
+    );
+    assert_eq!(view.focused_form_text_value(), Some("seed:"));
+
+    for text in ["雪", " &\r\n café"] {
+        assert_eq!(
+            view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+                text: text.into()
+            }))
+            .unwrap(),
+            FormInputOutcome::ValueChanged
+        );
+    }
+    assert_eq!(view.focused_form_text_value(), Some("seed:雪 & café"));
+    assert_eq!(
+        view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+            text: "x".repeat(1024)
+        }))
+        .unwrap(),
+        FormInputOutcome::TextLimitExceeded
+    );
+    assert_eq!(view.focused_form_text_value(), Some("seed:雪 & café"));
+    view.render(VIEWPORT).unwrap();
+    assert!(!view.focus_form_text_input_at(Point { x: 110.0, y: 90.0 }));
+    assert_eq!(view.focused_form_text_value(), None);
+    assert_eq!(
+        view.handle_form_input(&enter).unwrap(),
+        FormInputOutcome::Ignored
+    );
+    assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
+    assert_eq!(view.focused_form_text_value(), Some("seed:雪 & café"));
+    for key in [
+        KeyboardInputEvent {
+            state: KeyState::Released,
+            ..enter_key()
+        },
+        KeyboardInputEvent {
+            repeat: true,
+            ..enter_key()
+        },
+        KeyboardInputEvent {
+            modifiers: ModifierState {
+                control: true,
+                ..ModifierState::default()
+            },
+            ..enter_key()
+        },
+    ] {
+        assert_eq!(
+            view.handle_form_input(&PlatformInputEvent::Keyboard(key))
+                .unwrap(),
+            FormInputOutcome::Ignored
+        );
+    }
+    assert_eq!(view.pending_navigation(), None);
+    let FormInputOutcome::Submission(NavigationStartOutcome::Started(start)) =
+        view.handle_form_input(&enter).unwrap()
+    else {
+        panic!("expected implicit form navigation");
+    };
+    let request = start.transport().request();
+    assert_eq!(
+        request.url().as_str(),
+        "https://app.example.test/results?q=seed%3A%E9%9B%AA+%26+caf%C3%A9&go=first"
+    );
+    assert_eq!(view.focused_form_text_value(), Some("seed:雪 & café"));
+    assert!(matches!(
+        view.complete_navigation(
+            start.transport().navigation(),
+            response(
+                request.url().as_str(),
+                "text/html; charset=utf-8",
+                html.as_bytes()
+            )
+        ),
+        NavigationCompletion::Committed(_)
+    ));
+    assert_eq!(view.focused_form_text_value(), None);
+    assert_eq!(
+        view.handle_form_input(&enter).unwrap(),
+        FormInputOutcome::Ignored
+    );
+    view.render(VIEWPORT).unwrap();
+    assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
+    assert_eq!(view.focused_form_text_value(), Some("seed:"));
+}
+
+#[test]
+fn implicit_get_form_submission_does_not_skip_a_disabled_default_button() {
+    let mut view = new_view(ResourceBudget::default());
+    let html = format!(
+        "{EDITABLE_FORM_STYLE}<form><input name=q value=search><button disabled>Disabled</button><button>Other</button></form>"
+    );
+    commit_fixture(&mut view, &html);
+    assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
+    assert_eq!(
+        view.handle_form_input(&PlatformInputEvent::Keyboard(enter_key()))
+            .unwrap(),
+        FormInputOutcome::Ignored
+    );
+    assert_eq!(view.pending_navigation(), None);
 }
 
 fn exchange(

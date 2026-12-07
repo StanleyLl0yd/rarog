@@ -173,6 +173,8 @@ Pass `--click X Y` to select the same-origin link owning the topmost painted pix
 
 For a simple same-origin GET form, pass `--submit FIELD_ID TEXT X Y`. The engine uses `TEXT` for the text input with that HTML `id` and activates the painted submit button at viewport coordinates `X Y`. The output is the result page's frame.
 
+Use `--enter TEXT X Y` to focus the painted text input at `X Y`, append `TEXT` to its current value and submit the same-origin GET form with Enter.
+
 ## Development checks
 
 The same core checks used by CI include:

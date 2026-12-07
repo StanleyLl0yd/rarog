@@ -1,12 +1,16 @@
 use rarog_engine::{
-    DEFAULT_MAX_DOCUMENT_SOURCE_BYTES, Engine, NavigationCompletion, NavigationId,
-    NavigationRequest, NavigationStartOutcome, RenderOptions, View, ViewOptions,
+    DEFAULT_MAX_DOCUMENT_SOURCE_BYTES, Engine, FormInputOutcome, NavigationCompletion,
+    NavigationId, NavigationRequest, NavigationStartOutcome, RenderOptions, View, ViewOptions,
 };
 use rarog_fetch::{
     CredentialsMode, DEFAULT_MAX_HEADER_BYTES, FetchError, FetchErrorKind, FetchResponse,
     HeaderList, NetworkCapability, NetworkPoll, NetworkRequest, NetworkTicket,
 };
 use rarog_host::{HostControlPlane, HostLimits, NavigationContextCapability};
+use rarog_platform::{
+    KeyState, KeyValue, KeyboardInputEvent, ModifierState, PhysicalKey, PlatformInputEvent,
+    TextInputEvent,
+};
 use rarog_resources::{DecodedImage, ImageResourceLimits};
 use rarog_types::{Color, Point};
 use std::error::Error;
@@ -23,6 +27,10 @@ pub(super) enum PageAction {
     ClickLink(Point),
     SubmitGetForm {
         field_id: String,
+        text: String,
+        point: Point,
+    },
+    EnterText {
         text: String,
         point: Point,
     },
@@ -251,29 +259,51 @@ fn render_document(
         &mut view, &mut host, capability, navigation, request, network,
     )?;
     let (loaded, discovered) = if let Some(selection) = selection {
+        if !matches!(&selection, PageAction::FollowLink(_)) {
+            view.render(RenderOptions::default().viewport)?;
+        }
         let (outcome, missing, blocked) = match selection {
             PageAction::FollowLink(element_id) => (
                 view.begin_named_link_navigation(&element_id)?,
                 "no eligible same-origin link with that HTML id",
                 "link navigation was blocked",
             ),
-            PageAction::ClickLink(point) => {
-                view.render(RenderOptions::default().viewport)?;
-                (
-                    view.begin_painted_link_navigation(point)?,
-                    "no eligible same-origin painted link at those coordinates",
-                    "link navigation was blocked",
-                )
-            }
+            PageAction::ClickLink(point) => (
+                view.begin_painted_link_navigation(point)?,
+                "no eligible same-origin painted link at those coordinates",
+                "link navigation was blocked",
+            ),
             PageAction::SubmitGetForm {
                 field_id,
                 text,
                 point,
-            } => {
-                view.render(RenderOptions::default().viewport)?;
+            } => (
+                view.begin_painted_get_form_navigation(point, &field_id, &text)?,
+                "no eligible same-origin GET form for that field and submit point",
+                "form navigation was blocked",
+            ),
+            PageAction::EnterText { text, point } => {
+                if !view.focus_form_text_input_at(point) {
+                    return Err("no eligible painted text input at those coordinates".into());
+                }
+                let commit = PlatformInputEvent::Text(TextInputEvent::Commit { text });
+                if view.handle_form_input(&commit)? == FormInputOutcome::TextLimitExceeded {
+                    return Err("text input limit exceeded".into());
+                }
+                let enter = PlatformInputEvent::Keyboard(KeyboardInputEvent {
+                    state: KeyState::Pressed,
+                    physical_key: PhysicalKey::code("Enter")?,
+                    key: KeyValue::named("Enter")?,
+                    repeat: false,
+                    modifiers: ModifierState::default(),
+                });
+                let outcome = match view.handle_form_input(&enter)? {
+                    FormInputOutcome::Submission(outcome) => Some(outcome),
+                    _ => None,
+                };
                 (
-                    view.begin_painted_get_form_navigation(point, &field_id, &text)?,
-                    "no eligible same-origin GET form for that field and submit point",
+                    outcome,
+                    "the focused text input has no eligible same-origin GET submission",
                     "form navigation was blocked",
                 )
             }
@@ -660,6 +690,50 @@ mod tests {
                 field_id: "term".into(),
                 text: "A B+café&?~%\r\n!".into(),
                 point: Point { x: 30.0, y: 29.0 },
+            }),
+            &mut HttpNetwork::new(agent(None)),
+        )
+        .unwrap();
+        assert_eq!((page.loaded, page.discovered), (1, 1));
+        let pixels = page.ppm.splitn(4, |&byte| byte == b'\n').nth(3).unwrap();
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 255, 0]));
+        assert!(!pixels.chunks_exact(3).any(|pixel| pixel == [255, 0, 0]));
+        assert_eq!(server.join().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn loopback_enter_submits_the_focused_text_value() {
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/index.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=form.css><form action=results><input name=q value='find ' required><button type=reset>Reset</button><button name=go value=search>Find</button></form>",
+            },
+            Reply {
+                path: "/form.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"body{margin:0} input{display:block;width:80px;height:20px;background:silver} button{display:block;width:80px;height:24px;background:red}",
+            },
+            Reply {
+                path: "/results?q=find+snow+%26+%E9%9B%AA&go=search",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=results.css><p>Results</p>",
+            },
+            Reply {
+                path: "/results.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p{width:24px;height:24px;background:lime}",
+            },
+        ]);
+        let page = render_document(
+            &format!("{url}/index.html"),
+            Some(PageAction::EnterText {
+                text: "snow & 雪".into(),
+                point: Point { x: 10.0, y: 8.0 },
             }),
             &mut HttpNetwork::new(agent(None)),
         )

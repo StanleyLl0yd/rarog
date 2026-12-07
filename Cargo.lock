@@ -2553,6 +2553,7 @@ dependencies = [
  "rarog-engine",
  "rarog-fetch",
  "rarog-host",
+ "rarog-platform",
  "rarog-platform-windows",
  "rarog-resources",
  "rarog-script-spidermonkey",

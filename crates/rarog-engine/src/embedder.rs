@@ -33,6 +33,7 @@ use std::sync::{
 
 mod forms;
 mod subresources;
+pub use forms::FormInputOutcome;
 pub use subresources::{DocumentSubresource, DocumentSubresourceError, DocumentSubresourceId};
 
 pub const DEFAULT_MAX_DOCUMENT_SOURCE_BYTES: usize = 16 * 1024 * 1024;
@@ -573,6 +574,7 @@ impl Engine {
             next_navigation_id: 1,
             pending_navigation: None,
             document_subresources: subresources::DocumentSubresources::default(),
+            form_text_input: None,
             viewport: None,
             session: None,
             scroll_tree: None,
@@ -618,6 +620,7 @@ pub struct View {
     next_navigation_id: u64,
     pending_navigation: Option<PendingNavigation>,
     document_subresources: subresources::DocumentSubresources,
+    form_text_input: Option<forms::FormTextInput>,
     viewport: Option<Size>,
     session: Option<RenderSession>,
     scroll_tree: Option<ScrollTree>,
@@ -1227,6 +1230,7 @@ impl View {
         self.viewport = None;
         self.session = None;
         self.document_subresources = subresources::DocumentSubresources::default();
+        self.form_text_input = None;
         self.scroll_tree = None;
         self.pending_scroll_damage = DamageRegion::default();
         self.frame_scheduler = FrameScheduler::new();

@@ -14,6 +14,7 @@ png = "=0.18.1"
 rarog-engine = { path = "../rarog-engine" }
 rarog-fetch = { path = "../rarog-fetch" }
 rarog-host = { path = "../rarog-host" }
+rarog-platform = { path = "../rarog-platform" }
 rarog-resources = { path = "../rarog-resources" }
 rarog-script-spidermonkey = { path = "../rarog-script-spidermonkey", features = ["spidermonkey"], optional = true }
 rarog-types = { path = "../rarog-types" }

@@ -2,7 +2,9 @@ use super::{
     NavigationError, NavigationStartOutcome, View, document_base_url, has_meta_csp,
     html_ancestor_path, html_elements_from, is_same_origin_http, targets_current_context,
 };
-use rarog_dom::{Document, NodeId};
+use rarog_dom::{Document, ElementData, NodeId};
+use rarog_layout::fragment_for_dom;
+use rarog_platform::{KeyState, KeyValue, PlatformInputEvent, TextInputEvent};
 use rarog_types::Point;
 use rarog_url::WebUrl;
 
@@ -11,7 +13,144 @@ const MAX_FORM_DATA_BYTES: usize = 4096;
 const MAX_FORM_ENTRIES: usize = 16;
 const MAX_FORM_URL_BYTES: usize = 16 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormInputOutcome {
+    Ignored,
+    ValueChanged,
+    TextLimitExceeded,
+    Submission(NavigationStartOutcome),
+}
+
+pub(super) struct FormTextInput {
+    node: NodeId,
+    value: String,
+    focused: bool,
+    composing: bool,
+}
+
 impl View {
+    /// Focus the painted text input at this viewport point for the current network document.
+    /// One input value is retained per document, including when the same input is refocused.
+    pub fn focus_form_text_input_at(&mut self, point: Point) -> bool {
+        let target = self.form_text_focus_target(point);
+        match (&mut self.form_text_input, target) {
+            (Some(current), Some((node, _))) if current.node == node => {
+                current.focused = true;
+                true
+            }
+            (None, Some((node, value))) => {
+                self.form_text_input = Some(FormTextInput {
+                    node,
+                    value,
+                    focused: true,
+                    composing: false,
+                });
+                true
+            }
+            (Some(current), _) => {
+                current.focused = false;
+                current.composing = false;
+                false
+            }
+            (None, None) => false,
+        }
+    }
+
+    /// Return the focused control's live value, separate from its HTML value attribute.
+    pub fn focused_form_text_value(&self) -> Option<&str> {
+        Some(&self.focused_form_input()?.value)
+    }
+
+    /// Apply committed text or submit the focused simple GET form on an unmodified Enter press.
+    pub fn handle_form_input(
+        &mut self,
+        event: &PlatformInputEvent,
+    ) -> Result<FormInputOutcome, NavigationError> {
+        use FormInputOutcome as Outcome;
+        let Some(input) = self.focused_form_input() else {
+            return Ok(Outcome::Ignored);
+        };
+        match event {
+            PlatformInputEvent::Keyboard(key)
+                if key.state == KeyState::Pressed
+                    && matches!(&key.key, KeyValue::Named(name) if name == "Enter")
+                    && !key.repeat
+                    && !key.modifiers.shift
+                    && !key.modifiers.control
+                    && !key.modifiers.alt
+                    && !key.modifiers.meta
+                    && !input.composing =>
+            {
+                let url = self.implicit_form_target(input.node, &input.value);
+                Ok(self
+                    .begin_user_navigation(url)?
+                    .map_or(Outcome::Ignored, Outcome::Submission))
+            }
+            PlatformInputEvent::Text(event) => {
+                let Some(input) = &mut self.form_text_input else {
+                    return Ok(Outcome::Ignored);
+                };
+                Ok(input.apply_text_event(event))
+            }
+            _ => Ok(Outcome::Ignored),
+        }
+    }
+
+    fn form_text_focus_target(&self, point: Point) -> Option<(NodeId, String)> {
+        self.document_url()?;
+        let document = self.session.as_ref()?.document();
+        let (node, element) = self.painted_activation_path(point)?.next()?;
+        if !is_editable_text_input(document, node, element)
+            || !html_ancestor_path(document, node)
+                .any(|(_, ancestor)| ancestor.tag_name.as_str() == "form")
+        {
+            return None;
+        }
+        let default = element.attributes.get("value").map_or("", String::as_str);
+        let value = sanitize_text_input(default)?;
+        Some((node, value))
+    }
+
+    fn focused_form_input(&self) -> Option<&FormTextInput> {
+        let input = self
+            .form_text_input
+            .as_ref()
+            .filter(|input| input.focused)?;
+        let session = self.session.as_ref()?;
+        let document = session.document();
+        let (node, element) = html_ancestor_path(document, input.node).next()?;
+        if node != input.node
+            || !is_editable_text_input(document, node, element)
+            || session.dirty.through_generation() != document.generation()
+            || self.document_subresources.presentation_pending
+            || fragment_for_dom(&session.layout().fragments, node).is_none()
+        {
+            return None;
+        }
+        Some(input)
+    }
+
+    fn implicit_form_target(&self, field: NodeId, text: &str) -> Option<WebUrl> {
+        let document = self.session.as_ref()?.document();
+        let form = html_ancestor_path(document, field)
+            .find(|(_, element)| element.tag_name.as_str() == "form")?;
+        let button = form_elements(document, form.0)
+            .skip(1)
+            .find(|(_, element)| {
+                let kind = element.attributes.get("type").map(String::as_str);
+                match element.tag_name.as_str() {
+                    "button" => kind.is_none_or(|kind| {
+                        !kind.eq_ignore_ascii_case("reset") && !kind.eq_ignore_ascii_case("button")
+                    }),
+                    "input" => kind.is_some_and(|kind| {
+                        kind.eq_ignore_ascii_case("submit") || kind.eq_ignore_ascii_case("image")
+                    }),
+                    _ => false,
+                }
+            })?;
+        self.get_form_target(form, button, field, text)
+    }
+
     /// Submit a simple same-origin GET form by activating a painted button. The
     /// supplied text replaces the selected input's value for this submission.
     /// An unsupported submission leaves pending navigation intact.
@@ -21,19 +160,17 @@ impl View {
         field_id: &str,
         text: &str,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
-        self.begin_user_navigation(self.get_form_target(submit_point, field_id, text))
+        self.begin_user_navigation(self.painted_form_target(submit_point, field_id, text))
     }
 
-    fn get_form_target(&self, submit_point: Point, field_id: &str, text: &str) -> Option<WebUrl> {
-        let loaded = self.loaded.as_ref()?;
-        let document_url = loaded.document_url.as_ref()?;
-        let origin = self.document_origin.as_ref()?;
+    fn painted_form_target(
+        &self,
+        submit_point: Point,
+        field_id: &str,
+        text: &str,
+    ) -> Option<WebUrl> {
         let document = self.session.as_ref()?.document();
-        if field_id.is_empty()
-            || text.len() > MAX_FORM_TEXT_BYTES
-            || loaded.has_enforcing_csp_header
-            || has_meta_csp(document)
-        {
+        if field_id.is_empty() {
             return None;
         }
 
@@ -46,13 +183,42 @@ impl View {
         }) {
             return None;
         }
-        let (button_id, button) = path.find(|(_, element)| {
+        let button = path.find(|(_, element)| {
             matches!(
                 element.tag_name.as_str(),
                 "a" | "input" | "button" | "textarea" | "form"
             )
         })?;
-        let (form_id, form) = path.find(|(_, element)| element.tag_name.as_str() == "form")?;
+        if button.1.tag_name.as_str() != "button" {
+            return None;
+        }
+        let form = path.find(|(_, element)| element.tag_name.as_str() == "form")?;
+        let field = form_elements(document, form.0)
+            .find(|(node, element)| {
+                element.attributes.get("id").map(String::as_str) == Some(field_id)
+                    && is_editable_text_input(document, *node, element)
+            })?
+            .0;
+        self.get_form_target(form, button, field, text)
+    }
+
+    fn get_form_target(
+        &self,
+        (form_id, form): (NodeId, &ElementData),
+        (button_id, button): (NodeId, &ElementData),
+        field: NodeId,
+        text: &str,
+    ) -> Option<WebUrl> {
+        let loaded = self.loaded.as_ref()?;
+        let document_url = loaded.document_url.as_ref()?;
+        let origin = self.document_origin.as_ref()?;
+        let document = self.session.as_ref()?.document();
+        if text.len() > MAX_FORM_TEXT_BYTES
+            || loaded.has_enforcing_csp_header
+            || has_meta_csp(document)
+        {
+            return None;
+        }
         if button.tag_name.as_str() != "button"
             || button
                 .attributes
@@ -80,6 +246,12 @@ impl View {
                 .get("accept-charset")
                 .is_some_and(|value| !value.eq_ignore_ascii_case("utf-8"))
             || !targets_current_context(document, form)
+            || html_ancestor_path(document, button_id).any(|(_, element)| {
+                matches!(
+                    element.tag_name.as_str(),
+                    "fieldset" | "datalist" | "select"
+                ) || element.attributes.contains_key("inert")
+            })
         {
             return None;
         }
@@ -109,10 +281,64 @@ impl View {
         }
         let validate = !form.attributes.contains_key("novalidate")
             && !button.attributes.contains_key("formnovalidate");
-        let entries = get_form_entries(document, form_id, button_id, field_id, text, validate)?;
+        let entries = get_form_entries(document, form_id, button_id, field, text, validate)?;
         let url = action.with_form_query(entries);
         (url.as_str().len() <= MAX_FORM_URL_BYTES).then_some(url)
     }
+}
+
+impl FormTextInput {
+    fn apply_text_event(&mut self, event: &TextInputEvent) -> FormInputOutcome {
+        use FormInputOutcome as Outcome;
+        match event {
+            TextInputEvent::CompositionStart => self.composing = true,
+            TextInputEvent::CompositionEnd { .. } => self.composing = false,
+            TextInputEvent::Commit { text } => {
+                let Some(text) = sanitize_text_input(text) else {
+                    return Outcome::TextLimitExceeded;
+                };
+                if self.value.len() + text.len() > MAX_FORM_TEXT_BYTES {
+                    return Outcome::TextLimitExceeded;
+                }
+                if !text.is_empty() {
+                    self.value.push_str(&text);
+                    return Outcome::ValueChanged;
+                }
+            }
+            TextInputEvent::CompositionUpdate { .. } => {}
+        }
+        Outcome::Ignored
+    }
+}
+
+fn sanitize_text_input(text: &str) -> Option<String> {
+    (text.len() <= MAX_FORM_TEXT_BYTES).then(|| text.replace(['\r', '\n'], ""))
+}
+
+fn is_editable_text_input(document: &Document, node: NodeId, element: &ElementData) -> bool {
+    let attrs = &element.attributes;
+    element.tag_name.as_str() == "input"
+        && attrs
+            .get("type")
+            .is_none_or(|kind| kind.is_empty() || kind.eq_ignore_ascii_case("text"))
+        && attrs.get("name").is_some_and(|name| !name.is_empty())
+        && [
+            "disabled",
+            "form",
+            "readonly",
+            "pattern",
+            "minlength",
+            "maxlength",
+            "dirname",
+        ]
+        .iter()
+        .all(|attribute| !attrs.contains_key(*attribute))
+        && !html_ancestor_path(document, node).any(|(_, element)| {
+            matches!(
+                element.tag_name.as_str(),
+                "fieldset" | "datalist" | "select"
+            ) || element.attributes.contains_key("inert")
+        })
 }
 
 fn form_elements(
@@ -126,14 +352,14 @@ fn get_form_entries(
     document: &Document,
     form: NodeId,
     submitter: NodeId,
-    field_id: &str,
+    field: NodeId,
     text: &str,
     validate: bool,
 ) -> Option<Vec<(String, String)>> {
     let mut entries = Vec::new();
     let mut remaining = MAX_FORM_DATA_BYTES;
     let mut edited = false;
-    let text = text.replace(['\r', '\n'], "");
+    let text = sanitize_text_input(text)?;
     for (id, element) in form_elements(document, form).skip(1) {
         let attrs = &element.attributes;
         let tag = element.tag_name.as_str();
@@ -159,19 +385,10 @@ fn get_form_entries(
                     } else {
                         default_value()
                     }
-                } else if kind.eq_ignore_ascii_case("text") || kind.is_empty() {
-                    if edited
-                        || name.is_none()
-                        || attrs.get("id").map(String::as_str) != Some(field_id)
-                        || ["readonly", "pattern", "minlength", "maxlength", "dirname"]
-                            .iter()
-                            .any(|attribute| attrs.contains_key(*attribute))
-                        || (validate && text.is_empty() && attrs.contains_key("required"))
-                        || html_ancestor_path(document, id)
-                            .any(|(_, element)| element.attributes.contains_key("inert"))
-                    {
-                        return None;
-                    }
+                } else if id == field
+                    && is_editable_text_input(document, id, element)
+                    && !(validate && text.is_empty() && attrs.contains_key("required"))
+                {
                     edited = true;
                     &text
                 } else {
