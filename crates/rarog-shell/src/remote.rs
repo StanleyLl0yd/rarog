@@ -1,7 +1,8 @@
 use rarog_engine::{
     DEFAULT_MAX_DOCUMENT_SOURCE_BYTES, DocumentSubresource, DocumentSubresourceId, Engine,
     FormInputOutcome, NavigationCompletion, NavigationId, NavigationRequest, NavigationStart,
-    NavigationStartOutcome, NavigationTransportRequest, RenderOptions, View, ViewOptions,
+    NavigationStartOutcome, NavigationTransportRequest, RenderOptions, RequestDestination, View,
+    ViewOptions,
 };
 use rarog_fetch::{
     CredentialsMode, DEFAULT_MAX_HEADER_BYTES, FetchError, FetchErrorKind, FetchResponse,
@@ -14,6 +15,8 @@ use rarog_platform::{
     TextInputEvent,
 };
 use rarog_resources::{DecodedImage, ImageResourceLimits};
+#[cfg(feature = "spidermonkey-qualification")]
+use rarog_script_spidermonkey::SpiderMonkeyEngine;
 use rarog_types::{Color, Point, Size};
 use std::collections::VecDeque;
 use std::error::Error;
@@ -243,7 +246,11 @@ pub enum NetworkJob {
 
 pub enum NetworkReply {
     Document(NavigationId, Result<FetchResponse, String>),
-    Subresource(DocumentSubresourceId, Result<FetchResponse, String>),
+    Subresource(
+        DocumentSubresourceId,
+        RequestDestination,
+        Result<FetchResponse, String>,
+    ),
 }
 
 /// Host-authorized HTTP transport for one shell view.
@@ -283,9 +290,10 @@ impl NetworkTransport {
                 NetworkReply::Document(id, response)
             }
             NetworkJob::Subresource(resource) => {
+                let destination = resource.destination();
                 let (id, request) = resource.into_parts();
                 let response = self.exchange(request).map_err(|error| error.to_string());
-                NetworkReply::Subresource(id, response)
+                NetworkReply::Subresource(id, destination, response)
             }
         }
     }
@@ -350,9 +358,24 @@ pub struct DocumentLoad {
     remaining: VecDeque<DocumentSubresource>,
     loaded: usize,
     discovered: usize,
+    #[cfg(feature = "spidermonkey-qualification")]
+    script_engine: Option<SpiderMonkeyEngine>,
 }
 
 impl DocumentLoad {
+    /// Opt in to one bounded deferred document script on the View's owning thread.
+    pub fn with_deferred_script() -> Result<Self, Box<dyn Error>> {
+        #[cfg(feature = "spidermonkey-qualification")]
+        {
+            Ok(Self {
+                script_engine: Some(SpiderMonkeyEngine::initialize()?),
+                ..Self::default()
+            })
+        }
+        #[cfg(not(feature = "spidermonkey-qualification"))]
+        Err("--deferred-script requires a build with --features spidermonkey-qualification".into())
+    }
+
     pub fn complete(
         &mut self,
         view: &mut View,
@@ -372,14 +395,14 @@ impl DocumentLoad {
                     }
                 }
                 view.render(viewport)?;
-                self.remaining = view.begin_document_subresources()?.into();
+                self.remaining = self.discover_subresources(view)?.into();
                 self.discovered = self.remaining.len();
                 self.loaded = 0;
             }
-            NetworkReply::Subresource(id, response) => {
+            NetworkReply::Subresource(id, destination, response) => {
                 let index = self.discovered - self.remaining.len();
                 let result = response.and_then(|response| {
-                    view.complete_document_subresource(id, response, decode_png)
+                    self.complete_subresource(view, id, destination, response)
                         .map_err(|error| error.to_string())
                 });
                 match result {
@@ -393,6 +416,35 @@ impl DocumentLoad {
             }
         }
         Ok(self.remaining.pop_front().map(NetworkJob::Subresource))
+    }
+
+    fn discover_subresources(
+        &self,
+        view: &mut View,
+    ) -> Result<Vec<DocumentSubresource>, rarog_engine::EngineError> {
+        #[cfg(feature = "spidermonkey-qualification")]
+        if self.script_engine.is_some() {
+            return view.begin_document_subresources_with_deferred_script();
+        }
+        view.begin_document_subresources()
+    }
+
+    fn complete_subresource(
+        &self,
+        view: &mut View,
+        id: DocumentSubresourceId,
+        destination: RequestDestination,
+        response: FetchResponse,
+    ) -> Result<bool, Box<dyn Error>> {
+        if destination == RequestDestination::Script {
+            #[cfg(feature = "spidermonkey-qualification")]
+            if let Some(engine) = &self.script_engine {
+                let mut runtime = engine.create_runtime()?;
+                return Ok(view.complete_deferred_document_script(id, response, &mut runtime)?);
+            }
+            return Err("deferred document script was not enabled".into());
+        }
+        Ok(view.complete_document_subresource(id, response, decode_png)?)
     }
 }
 
@@ -1275,98 +1327,112 @@ mod tests {
 
     #[test]
     #[cfg(feature = "spidermonkey-qualification")]
-    fn loopback_deferred_document_script_updates_dom_and_frame() {
-        use super::host_exchange;
+    fn window_worker_runs_a_valid_deferred_script_only_when_enabled() {
+        use super::{DocumentLoad, NetworkJob, NetworkReply, spawn_worker};
         use rarog_engine::{
-            Engine, NavigationCompletion, NavigationRequest, NavigationStartOutcome, RenderOptions,
-            RequestDestination, ViewOptions,
+            Engine, NavigationRequest, NavigationStartOutcome, RenderOptions, RequestDestination,
+            ViewOptions,
         };
-        use rarog_host::{HostControlPlane, HostLimits};
-        use rarog_script_spidermonkey::SpiderMonkeyEngine;
+        use std::sync::mpsc::channel;
 
-        let (url, server) = serve(vec![
-            Reply {
-                path: "/index.html",
+        let cases = [
+            ("/default.html", None, "initial"),
+            ("/invalid.html", Some("Content-Type: text/plain"), "initial"),
+            (
+                "/enabled.html",
+                Some("Content-Type: text/javascript; charset=utf-8"),
+                "ready",
+            ),
+        ];
+        let mut replies = Vec::new();
+        for (path, script_headers, _) in cases {
+            replies.push(Reply {
+                path,
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8\r\nSet-Cookie: fixture=public-probe",
                 body: b"<!doctype html><html class=initial><head><script defer src=main.js></script><link rel=stylesheet href=style.css></head><body><p>Catalog</p></body></html>",
-            },
-            Reply {
+            });
+            replies.push(Reply {
                 path: "/style.css",
                 status: "200 OK",
                 headers: "Content-Type: text/css",
                 body: b"p { width:20px; height:20px } html.initial p { background:red } html.ready p { background:lime }",
-            },
-            Reply {
-                path: "/main.js",
-                status: "200 OK",
-                headers: "Content-Type: text/javascript; charset=utf-8",
-                body: b"const root = document.documentElement; if (root.className !== 'initial') throw Error('initial class'); root.className = 'rea' + 'dy'; if (root.className !== 'ready') throw Error('written class');",
-            },
-        ]);
+            });
+            if let Some(headers) = script_headers {
+                replies.push(Reply {
+                    path: "/main.js",
+                    status: "200 OK",
+                    headers,
+                    body: b"const root = document.documentElement; if (root.className !== 'initial') throw Error('initial class'); root.className = 'rea' + 'dy'; if (root.className !== 'ready') throw Error('written class');",
+                });
+            }
+        }
+        let (url, server) = serve(replies);
+        let (deliver, receiver) = channel();
+        let jobs = spawn_worker(
+            || NetworkTransport::with_agent(agent(None)),
+            move |reply| deliver.send(reply).is_ok(),
+        )
+        .unwrap();
+        let exchange = |job| {
+            jobs.try_send(job).unwrap();
+            receiver
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap()
+                .unwrap()
+        };
         let engine = Engine::builder().build().unwrap();
         let mut view = engine.create_view(ViewOptions::default()).unwrap();
-        let NavigationStartOutcome::Started(start) = view
-            .begin_navigation(NavigationRequest::new(format!("{url}/index.html")))
-            .unwrap()
-        else {
-            panic!("expected document request");
-        };
-        let (navigation, request) = start.into_parts().0.into_parts();
-        let mut host = HostControlPlane::try_new(HostLimits::default()).unwrap();
-        let context = host.open_navigation_context(request.url()).unwrap();
-        let capability = host
-            .grant_navigation_context_network_capability(context.context())
-            .unwrap();
-        let mut network = HttpNetwork::new(agent(None));
-        let response = host_exchange(&mut host, capability, request, &mut network).unwrap();
-        assert!(matches!(
-            view.complete_navigation(navigation, response),
-            NavigationCompletion::Committed(_)
-        ));
         let viewport = RenderOptions::default().viewport;
-        view.render(viewport).unwrap();
-        let mut resources = view
-            .begin_document_subresources_with_deferred_script()
-            .unwrap()
-            .into_iter();
-        let style = resources.next().unwrap();
-        let script = resources.next().unwrap();
-        assert_eq!(style.destination(), RequestDestination::Style);
-        assert_eq!(script.destination(), RequestDestination::Script);
-        assert!(resources.next().is_none());
-        let (id, request) = style.into_parts();
-        let response = host_exchange(&mut host, capability, request, &mut network).unwrap();
-        assert!(
-            view.complete_document_subresource(id, response, decode_png)
+        let mut disabled = DocumentLoad::default();
+        let mut enabled = DocumentLoad::with_deferred_script().unwrap();
+        let has_color =
+            |rgba: &[u8], color: [u8; 4]| rgba.chunks_exact(4).any(|pixel| pixel == color);
+        for (path, script_headers, expected_class) in cases {
+            let load = if script_headers.is_some() {
+                &mut enabled
+            } else {
+                &mut disabled
+            };
+            let NavigationStartOutcome::Started(start) = view
+                .begin_navigation(NavigationRequest::new(format!("{url}{path}")))
                 .unwrap()
-        );
-        let before = view.render(viewport).unwrap().framebuffer.to_ppm();
-        let contains = |ppm: &[u8], color: [u8; 3]| {
-            ppm.splitn(4, |&byte| byte == b'\n')
-                .nth(3)
-                .unwrap()
-                .chunks_exact(3)
-                .any(|pixel| pixel == color)
-        };
-        assert!(contains(&before, [255, 0, 0]));
-        assert!(!contains(&before, [0, 255, 0]));
-        assert_eq!(view.document_element_class(), Some("initial"));
-        let (id, request) = script.into_parts();
-        assert_eq!(request.credentials(), CredentialsMode::Omit);
-        let response = host_exchange(&mut host, capability, request, &mut network).unwrap();
-        let js = SpiderMonkeyEngine::initialize().unwrap();
-        let mut runtime = js.create_runtime().unwrap();
-        assert!(
-            view.complete_deferred_document_script(id, response, &mut runtime)
-                .unwrap()
-        );
-        assert_eq!(view.document_element_class(), Some("ready"));
-        let after = view.render(viewport).unwrap().framebuffer.to_ppm();
-        assert!(contains(&after, [0, 255, 0]));
-        assert!(!contains(&after, [255, 0, 0]));
+            else {
+                panic!("expected document request");
+            };
+            let reply = exchange(NetworkJob::Document(start.into_parts().0));
+            let style = load.complete(&mut view, reply, viewport).unwrap().unwrap();
+            assert!(
+                matches!(&style, NetworkJob::Subresource(resource) if resource.destination() == RequestDestination::Style)
+            );
+            let script = load.complete(&mut view, exchange(style), viewport).unwrap();
+            assert_eq!(view.document_element_class(), Some("initial"));
+
+            assert_eq!(script.is_some(), script_headers.is_some());
+            if let Some(script) = script {
+                assert!(
+                    matches!(&script, NetworkJob::Subresource(resource) if resource.destination() == RequestDestination::Script)
+                );
+                let reply = exchange(script);
+                assert!(matches!(
+                    &reply,
+                    NetworkReply::Subresource(_, RequestDestination::Script, Ok(_))
+                ));
+                assert!(load.complete(&mut view, reply, viewport).unwrap().is_none());
+            }
+            assert_eq!(view.document_element_class(), Some(expected_class));
+            let frame = view.render(viewport).unwrap().framebuffer.to_rgba8();
+            let ran = expected_class == "ready";
+            assert_eq!(has_color(&frame, [0, 255, 0, 255]), ran, "{path}");
+            assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran, "{path}");
+        }
         let requests = server.join().unwrap();
-        assert!(!requests[2].to_ascii_lowercase().contains("\r\ncookie:"));
+        assert_eq!(requests.len(), 8);
+        for request in [&requests[4], &requests[7]] {
+            let request = request.to_ascii_lowercase();
+            assert!(!request.contains("\r\ncookie:"));
+            assert!(!request.contains("\r\nauthorization:"));
+        }
     }
 
     #[test]

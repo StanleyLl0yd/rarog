@@ -2,8 +2,42 @@
 #[path = "rarog-window/input.rs"]
 mod input;
 
+#[cfg(any(target_os = "windows", test))]
+enum WindowSource {
+    File(String),
+    Network { url: String, deferred_script: bool },
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl WindowSource {
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, &'static str> {
+        const USAGE: &str = "usage: rarog-window [FILE | --url URL [--deferred-script]]";
+        let input = args.next().unwrap_or_else(|| "examples/hello.html".into());
+        if input == "--url" {
+            let url = args
+                .next()
+                .filter(|url| !url.starts_with("--"))
+                .ok_or(USAGE)?;
+            let deferred_script = match args.next().as_deref() {
+                None => false,
+                Some("--deferred-script") if args.next().is_none() => true,
+                Some(_) => return Err(USAGE),
+            };
+            Ok(Self::Network {
+                url,
+                deferred_script,
+            })
+        } else if input == "--deferred-script" || args.next().is_some() {
+            Err(USAGE)
+        } else {
+            Ok(Self::File(input))
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows {
+    use super::WindowSource;
     use super::input::WindowInput;
     use pollster::block_on;
     use rarog_compositor::{
@@ -33,38 +67,36 @@ mod windows {
     use winit::window::{Icon, Window, WindowId};
 
     pub fn run() -> Result<(), Box<dyn Error>> {
-        let mut args = std::env::args().skip(1);
-        let input = args.next().unwrap_or_else(|| "examples/hello.html".into());
-        let url = if input == "--url" {
-            Some(
-                args.next()
-                    .ok_or("usage: rarog-window [FILE | --url URL]")?,
-            )
-        } else {
-            None
+        let source = WindowSource::parse(std::env::args().skip(1))?;
+        let document_load = match &source {
+            WindowSource::Network {
+                deferred_script: true,
+                ..
+            } => DocumentLoad::with_deferred_script()?,
+            _ => DocumentLoad::default(),
         };
-        if args.next().is_some() {
-            return Err("usage: rarog-window [FILE | --url URL]".into());
-        }
         let platform = Arc::new(WindowsPlatformHost::try_new()?);
         let engine = Engine::builder()
             .platform_host_arc(platform.clone())
             .build()?;
         let mut view = engine.create_view(ViewOptions::default())?;
         let event_loop = EventLoop::<WindowEventMessage>::with_user_event().build()?;
-        let (input, network, loading) = if let Some(url) = url {
-            let NavigationStartOutcome::Started(start) =
-                view.begin_navigation(NavigationRequest::new(url.as_str()))?
-            else {
-                return Err("navigation was blocked".into());
-            };
-            let proxy = event_loop.create_proxy();
-            let network = start_network_worker(move |reply| proxy.send_event(reply).is_ok())?;
-            network.try_send(NetworkJob::Document(start.into_parts().0))?;
-            (url, Some(network), true)
-        } else {
-            view.load_html(fs::read_to_string(&input)?, BaseUrl::about_blank())?;
-            (input, None, false)
+        let (input, network, loading) = match source {
+            WindowSource::Network { url, .. } => {
+                let NavigationStartOutcome::Started(start) =
+                    view.begin_navigation(NavigationRequest::new(url.as_str()))?
+                else {
+                    return Err("navigation was blocked".into());
+                };
+                let proxy = event_loop.create_proxy();
+                let network = start_network_worker(move |reply| proxy.send_event(reply).is_ok())?;
+                network.try_send(NetworkJob::Document(start.into_parts().0))?;
+                (url, Some(network), true)
+            }
+            WindowSource::File(input) => {
+                view.load_html(fs::read_to_string(&input)?, BaseUrl::about_blank())?;
+                (input, None, false)
+            }
         };
 
         let surface_id = SurfaceId::new(1).expect("non-zero bootstrap surface id");
@@ -77,7 +109,7 @@ mod windows {
             planner: FramePlanner::new(surface_id),
             input_events: WindowInput::default(),
             network,
-            document_load: DocumentLoad::default(),
+            document_load,
             loading,
             presented: false,
             fatal_error: None,
@@ -456,4 +488,50 @@ fn main() -> std::process::ExitCode {
 fn main() -> std::process::ExitCode {
     eprintln!("rarog-window is available only on Windows");
     std::process::ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::WindowSource;
+
+    #[test]
+    fn deferred_script_requires_an_explicit_network_option() {
+        let parse = |args: &[&str]| WindowSource::parse(args.iter().map(|arg| (*arg).into()));
+        assert!(
+            matches!(parse(&[]), Ok(WindowSource::File(path)) if path == "examples/hello.html")
+        );
+        assert!(matches!(
+            parse(&["--url", "http://example.test/"]),
+            Ok(WindowSource::Network { url, deferred_script: false }) if url == "http://example.test/"
+        ));
+        assert!(matches!(
+            parse(&["--url", "http://example.test/", "--deferred-script"]),
+            Ok(WindowSource::Network {
+                deferred_script: true,
+                ..
+            })
+        ));
+        for args in [
+            &["page.html", "--deferred-script"][..],
+            &["--deferred-script"],
+            &["--url", "--deferred-script"],
+            &[
+                "--url",
+                "http://example.test/",
+                "--deferred-script",
+                "--deferred-script",
+            ],
+        ] {
+            assert!(parse(args).is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "spidermonkey-qualification"))]
+    fn a_build_without_spidermonkey_rejects_the_opt_in() {
+        let error = rarog_shell::remote::DocumentLoad::with_deferred_script()
+            .err()
+            .expect("an unavailable runtime must fail explicitly");
+        assert!(error.to_string().contains("spidermonkey-qualification"));
+    }
 }
