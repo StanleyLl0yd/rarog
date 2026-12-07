@@ -11,6 +11,7 @@ use rarog_host::{HostControlPlane, HostLimits, NavigationContextCapability};
 use rarog_paint::DisplayCommand;
 use rarog_platform::{
     KeyState, KeyValue, KeyboardInputEvent, ModifierState, PhysicalKey, PlatformInputEvent,
+    PlatformPoint, PointerAction, PointerButton, PointerButtons, PointerInputEvent, PointerKind,
     TextInputEvent,
 };
 use rarog_resources::{DecodedImage, ImageResourceLimits};
@@ -583,6 +584,81 @@ fn highlighted_graphemes_are_replaced_or_deleted_before_submission() {
     assert_ne!(edited.framebuffer.stable_hash64(), selected_hash);
     let FormInputOutcome::Submission(NavigationStartOutcome::Started(start)) =
         press(&mut view, "Enter", false)
+    else {
+        panic!("expected edited GET submission");
+    };
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/results?q=A%E9%9B%AA+%26%C3%A9Z"
+    );
+}
+
+#[test]
+fn mouse_drag_uses_the_current_scrolled_frame_and_submits_its_replacement() {
+    use FormInputOutcome::{CaretMoved, Ignored, SelectionChanged, ValueChanged};
+
+    let mut view = new_view(ResourceBudget::default());
+    let html = format!(
+        "{EDITABLE_FORM_STYLE}<div style='height:140px'></div><form action=/results><input name=q value='Ae\u{301}Z'><button>Find</button></form><div style='height:140px'></div>"
+    );
+    commit_fixture(&mut view, &html);
+    let mouse = |view: &mut View, action, pointer_id, x| {
+        view.handle_form_input(&PlatformInputEvent::Pointer(PointerInputEvent {
+            action,
+            kind: PointerKind::Mouse,
+            pointer_id,
+            position: PlatformPoint { x, y: 8.0 },
+            button: matches!(action, PointerAction::Down | PointerAction::Up)
+                .then_some(PointerButton::Primary),
+            buttons: PointerButtons::from_bits(
+                if matches!(action, PointerAction::Down | PointerAction::Move) {
+                    PointerButtons::PRIMARY
+                } else {
+                    0
+                },
+            ),
+            pressure: None,
+            modifiers: ModifierState::default(),
+        }))
+        .unwrap()
+    };
+    view.scroll_root_to(Point { x: 0.0, y: 140.0 }).unwrap();
+    assert_eq!(mouse(&mut view, PointerAction::Down, 1, 9.0), Ignored);
+    view.render(VIEWPORT).unwrap();
+    assert_eq!(mouse(&mut view, PointerAction::Down, 1, 9.0), CaretMoved);
+    let caret = view.render(VIEWPORT).unwrap().framebuffer.stable_hash64();
+    assert_eq!(mouse(&mut view, PointerAction::Move, 2, 20.0), Ignored);
+    assert_eq!(
+        mouse(&mut view, PointerAction::Move, 1, 20.0),
+        SelectionChanged
+    );
+    let selection = view.render(VIEWPORT).unwrap();
+    assert_ne!(selection.framebuffer.stable_hash64(), caret);
+    assert!(
+        selection
+            .framebuffer
+            .to_rgba8()
+            .chunks_exact(4)
+            .any(|pixel| pixel == [35, 89, 158, 255])
+    );
+    assert_eq!(mouse(&mut view, PointerAction::Up, 1, 20.0), Ignored);
+    assert_eq!(mouse(&mut view, PointerAction::Move, 1, 25.0), Ignored);
+    assert_eq!(
+        view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+            text: "雪 &é".into(),
+        }))
+        .unwrap(),
+        ValueChanged
+    );
+    assert_eq!(view.focused_form_text_value(), Some("A雪 &éZ"));
+    assert_eq!(mouse(&mut view, PointerAction::Down, 1, 0.0), Ignored);
+    view.render(VIEWPORT).unwrap();
+    assert_eq!(mouse(&mut view, PointerAction::Down, 1, 0.0), CaretMoved);
+    assert_eq!(mouse(&mut view, PointerAction::Cancel, 1, 0.0), Ignored);
+    assert_eq!(mouse(&mut view, PointerAction::Move, 1, 25.0), Ignored);
+    let FormInputOutcome::Submission(NavigationStartOutcome::Started(start)) = view
+        .handle_form_input(&PlatformInputEvent::Keyboard(enter_key()))
+        .unwrap()
     else {
         panic!("expected edited GET submission");
     };

@@ -357,6 +357,7 @@ pub(crate) struct FormTextPaint {
     node: NodeId,
     value: String,
     selection: Option<ControlTextSelection>,
+    horizontal_offset: Option<i32>,
 }
 
 pub struct RenderSession {
@@ -648,11 +649,12 @@ impl RenderSession {
                 }
             };
             match rasterizer
-                .rasterize_with_selection(
+                .rasterize_in_view(
                     control.boxes.content_box,
                     control.style.color,
                     &text.value,
                     text.selection,
+                    text.horizontal_offset,
                 )
                 .map_err(ImageDecodeQueueError::from)?
             {

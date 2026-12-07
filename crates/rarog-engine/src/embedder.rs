@@ -884,15 +884,8 @@ impl View {
         &self,
         point: Point,
     ) -> Option<impl Iterator<Item = (NodeId, &ElementData)> + Clone> {
-        let session = self.session.as_ref()?;
+        let session = self.painted_session()?;
         let document = session.document();
-        if self.document_subresources.presentation_pending
-            || !self.pending_scroll_damage.rects.is_empty()
-            || session.dirty.through_generation() != document.generation()
-            || !session.pending_image_refreshes.is_empty()
-        {
-            return None;
-        }
         let item = session.framebuffer().painted_item_at(
             session.display_list(),
             session.image_resources(),
@@ -908,6 +901,15 @@ impl View {
             return None;
         }
         Some(path)
+    }
+
+    fn painted_session(&self) -> Option<&RenderSession> {
+        let session = self.session.as_ref()?;
+        (!self.document_subresources.presentation_pending
+            && self.pending_scroll_damage.rects.is_empty()
+            && session.dirty.through_generation() == session.document().generation()
+            && session.pending_image_refreshes.is_empty())
+        .then_some(session)
     }
 
     fn link_target(&self, document: &Document, element: &ElementData) -> Option<WebUrl> {

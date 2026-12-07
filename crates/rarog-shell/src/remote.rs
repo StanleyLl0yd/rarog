@@ -9,6 +9,7 @@ use rarog_fetch::{
 use rarog_host::{HostControlPlane, HostLimits, NavigationContextCapability};
 use rarog_platform::{
     KeyState, KeyValue, KeyboardInputEvent, ModifierState, PhysicalKey, PlatformInputEvent,
+    PlatformPoint, PointerAction, PointerButton, PointerButtons, PointerInputEvent, PointerKind,
     TextInputEvent,
 };
 use rarog_resources::{DecodedImage, ImageResourceLimits};
@@ -33,9 +34,14 @@ pub(super) enum PageAction {
     EditText {
         text: String,
         point: Point,
-        edits: Vec<PlatformInputEvent>,
+        edits: Vec<FormEdit>,
         submit: bool,
     },
+}
+
+pub(super) enum FormEdit {
+    Input(PlatformInputEvent),
+    Mouse { start: Point, end: Option<Point> },
 }
 
 pub(super) fn render_url(
@@ -294,9 +300,26 @@ fn render_document(
                     return Err("no eligible painted text input at those coordinates".into());
                 }
                 let commit = PlatformInputEvent::Text(TextInputEvent::Commit { text });
-                for event in std::iter::once(commit).chain(edits) {
-                    if view.handle_form_input(&event)? == FormInputOutcome::TextLimitExceeded {
-                        return Err("text input limit exceeded".into());
+                for edit in std::iter::once(FormEdit::Input(commit)).chain(edits) {
+                    match edit {
+                        FormEdit::Input(event) => {
+                            if view.handle_form_input(&event)?
+                                == FormInputOutcome::TextLimitExceeded
+                            {
+                                return Err("text input limit exceeded".into());
+                            }
+                        }
+                        FormEdit::Mouse { start, end } => {
+                            view.render(RenderOptions::default().viewport)?;
+                            view.handle_form_input(&mouse_event(PointerAction::Down, start))?;
+                            if let Some(end) = end {
+                                view.handle_form_input(&mouse_event(PointerAction::Move, end))?;
+                            }
+                            view.handle_form_input(&mouse_event(
+                                PointerAction::Up,
+                                end.unwrap_or(start),
+                            ))?;
+                        }
                     }
                 }
                 if !submit {
@@ -330,20 +353,60 @@ fn render_document(
     render_page(&mut view, (loaded, discovered))
 }
 
-pub(super) fn edit_event(edit: &str) -> Option<PlatformInputEvent> {
+pub(super) fn form_edit(edit: &str) -> Option<FormEdit> {
+    for (prefix, is_drag) in [("Click=", false), ("Drag=", true)] {
+        if let Some(positions) = edit.strip_prefix(prefix) {
+            let mut coordinates = positions.split(',');
+            let mut point = || {
+                Some(Point {
+                    x: super::viewport_coordinate(coordinates.next()?)?,
+                    y: super::viewport_coordinate(coordinates.next()?)?,
+                })
+            };
+            let start = point()?;
+            let end = if is_drag { Some(point()?) } else { None };
+            return coordinates
+                .next()
+                .is_none()
+                .then_some(FormEdit::Mouse { start, end });
+        }
+    }
+
     if let Some(text) = edit.strip_prefix("Text=") {
-        return Some(PlatformInputEvent::Text(TextInputEvent::Commit {
-            text: text.into(),
-        }));
+        return Some(FormEdit::Input(PlatformInputEvent::Text(
+            TextInputEvent::Commit { text: text.into() },
+        )));
     }
     let (name, shift) = edit
         .strip_prefix("Shift+")
         .map_or((edit, false), |name| (name, true));
-    match name {
+    let event = match name {
         "ArrowLeft" | "ArrowRight" => keyboard_press(name, shift).ok(),
         "Backspace" if !shift => keyboard_press(name, false).ok(),
         _ => None,
-    }
+    }?;
+    Some(FormEdit::Input(event))
+}
+
+fn mouse_event(action: PointerAction, point: Point) -> PlatformInputEvent {
+    PlatformInputEvent::Pointer(PointerInputEvent {
+        action,
+        kind: PointerKind::Mouse,
+        pointer_id: 1,
+        position: PlatformPoint {
+            x: point.x,
+            y: point.y,
+        },
+        button: matches!(action, PointerAction::Down | PointerAction::Up)
+            .then_some(PointerButton::Primary),
+        buttons: PointerButtons::from_bits(if action == PointerAction::Up {
+            0
+        } else {
+            PointerButtons::PRIMARY
+        }),
+        pressure: None,
+        modifiers: ModifierState::default(),
+    })
 }
 
 fn keyboard_press(name: &str, shift: bool) -> Result<PlatformInputEvent, Box<dyn Error>> {
@@ -467,7 +530,7 @@ fn decode_png(kind: &str, input: &[u8], limits: ImageResourceLimits) -> Option<D
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpNetwork, PageAction, agent, decode_png, edit_event, render_document};
+    use super::{HttpNetwork, PageAction, agent, decode_png, form_edit, render_document};
     use rarog_fetch::{
         CredentialsMode, FetchErrorKind, FetchLimits, FetchRequest, NetworkCapability, NetworkPoll,
     };
@@ -756,7 +819,7 @@ mod tests {
             Some(PageAction::EditText {
                 text: "Edit".into(),
                 point: Point { x: 10.0, y: 8.0 },
-                edits: vec![edit_event("ArrowLeft").unwrap()],
+                edits: vec![form_edit("ArrowLeft").unwrap()],
                 submit: false,
             }),
             &mut HttpNetwork::new(agent(None)),
@@ -831,7 +894,7 @@ mod tests {
                 text: "snow & e\u{301}!".into(),
                 point: Point { x: 10.0, y: 8.0 },
                 edits: ["ArrowLeft", "Shift+ArrowLeft", "Text=雪"]
-                    .map(|edit| edit_event(edit).unwrap())
+                    .map(|edit| form_edit(edit).unwrap())
                     .into(),
                 submit: true,
             }),

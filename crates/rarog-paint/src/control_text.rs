@@ -25,6 +25,13 @@ pub struct ControlTextRasterizer {
     font: FontRef<'static>,
 }
 
+struct ControlTextLine {
+    width: i32,
+    offset: i32,
+    caret: i32,
+    anchor: i32,
+}
+
 impl ControlTextRasterizer {
     pub fn new() -> Result<Self, &'static str> {
         let font = FontRef::new(FONT).map_err(|_| "invalid OpenType data")?;
@@ -68,11 +75,21 @@ impl ControlTextRasterizer {
         value: &str,
         selection: Option<ControlTextSelection>,
     ) -> Result<Option<(DecodedImage, Rect)>, ImageResourceError> {
+        self.rasterize_in_view(content, color, value, selection, None)
+    }
+
+    /// Paint using a previous horizontal offset when the active edge remains visible.
+    pub fn rasterize_in_view(
+        &self,
+        content: Rect,
+        color: Color,
+        value: &str,
+        selection: Option<ControlTextSelection>,
+        horizontal_offset: Option<i32>,
+    ) -> Result<Option<(DecodedImage, Rect)>, ImageResourceError> {
         let height = (content.size.height as i32).min(LINE_HEIGHT);
-        let field_width = (content.size.width as i32).min(MAX_BITMAP_WIDTH);
         let has_selection = selection.is_some_and(|range| range.anchor != range.caret);
         if height <= 0
-            || field_width <= 0
             || (color.a == 0 && !has_selection)
             || (value.is_empty() && selection.is_none())
             || !(content.origin.x + content.size.width).is_finite()
@@ -81,43 +98,25 @@ impl ControlTextRasterizer {
             return Ok(None);
         }
 
+        let Some(ControlTextLine {
+            width,
+            offset,
+            caret,
+            anchor,
+        }) = self.line(content.size.width, value, selection, horizontal_offset)
+        else {
+            return Ok(None);
+        };
+        let selection_columns = if has_selection {
+            let start = anchor.min(caret) - offset;
+            let end = anchor.max(caret) - offset;
+            start.clamp(0, width) as usize..end.max(start + 1).clamp(0, width) as usize
+        } else {
+            0..0
+        };
         let size = Size::new(FONT_SIZE);
         let location = LocationRef::default();
         let metrics = self.font.glyph_metrics(size, location);
-        let charmap = self.font.charmap();
-        let glyphs = || {
-            value
-                .char_indices()
-                .take(MAX_TEXT_SCALARS)
-                .map(|(index, character)| {
-                    let id = charmap.map(character).unwrap_or(GlyphId::NOTDEF);
-                    let advance = metrics.advance_width(id).unwrap_or_default();
-                    (index + character.len_utf8(), id, advance)
-                })
-        };
-        let mut line_advance = 0.0_f32;
-        let mut caret_advance = 0.0_f32;
-        let mut anchor_advance = 0.0_f32;
-        let (anchor, caret) = selection.map_or((0, 0), |range| (range.anchor, range.caret));
-        for (byte_end, _, advance) in glyphs() {
-            line_advance += advance;
-            if byte_end <= caret {
-                caret_advance = line_advance;
-            }
-            if byte_end <= anchor {
-                anchor_advance = line_advance;
-            }
-        }
-        let end = line_advance.ceil() as i32;
-        let width = field_width.min((end + i32::from(selection.is_some())).max(1));
-        let caret_x = selection.map(|_| caret_advance.ceil() as i32);
-        let offset = caret_x.map_or(0, |x| (x - width / 2).clamp(0, end + 1 - width));
-        let selection_columns = caret_x.filter(|_| has_selection).map_or(0..0, |x| {
-            let anchor_x = anchor_advance.ceil() as i32;
-            let start = anchor_x.min(x) - offset;
-            let end = anchor_x.max(x) - offset;
-            start.clamp(0, width) as usize..end.max(start + 1).clamp(0, width) as usize
-        });
         let baseline =
             self.font.metrics(size, location).ascent.round() - ((LINE_HEIGHT - height) / 2) as f32;
 
@@ -128,7 +127,7 @@ impl ControlTextRasterizer {
             baseline,
         };
         let mut pen = 0.0_f32;
-        for (_, id, advance) in glyphs() {
+        for (_, id, advance) in self.glyphs(value) {
             path.x = pen.round() - offset as f32;
             pen += advance;
             let Some(bounds) = metrics.bounds(id) else {
@@ -171,8 +170,8 @@ impl ControlTextRasterizer {
                 }
             })
             .collect();
-        if let Some(caret_x) = caret_x.filter(|_| !has_selection) {
-            let column = (caret_x - offset) as usize;
+        if selection.is_some() && !has_selection {
+            let column = (caret - offset) as usize;
             for row in pixels.chunks_exact_mut(width as usize) {
                 row[column] = color;
             }
@@ -188,6 +187,87 @@ impl ControlTextRasterizer {
             DecodedImage::try_new(width as u32, height as u32, pixels)?,
             rect,
         )))
+    }
+
+    /// Resolve a content-relative x to a sorted UTF-8 caret boundary and the visible line offset.
+    pub fn caret_at_x(
+        &self,
+        width: f32,
+        value: &str,
+        presented_selection: Option<ControlTextSelection>,
+        presented_offset: Option<i32>,
+        boundaries: &[usize],
+        x: f32,
+    ) -> Option<(usize, i32)> {
+        if !x.is_finite() {
+            return None;
+        }
+        let line = self.line(width, value, presented_selection, presented_offset)?;
+        let x = x.clamp(0.0, line.width as f32) + line.offset as f32;
+        let mut advance = 0.0_f32;
+        std::iter::once((0, 0.0))
+            .chain(self.glyphs(value).map(|(byte_end, _, step)| {
+                advance += step;
+                (byte_end, advance.ceil())
+            }))
+            .filter(|(byte, _)| boundaries.binary_search(byte).is_ok())
+            .min_by(|(_, a), (_, b)| (x - a).abs().total_cmp(&(x - b).abs()))
+            .map(|(byte, _)| (byte, line.offset))
+    }
+
+    fn line(
+        &self,
+        width: f32,
+        value: &str,
+        selection: Option<ControlTextSelection>,
+        horizontal_offset: Option<i32>,
+    ) -> Option<ControlTextLine> {
+        let field_width = (width as i32).min(MAX_BITMAP_WIDTH);
+        if !width.is_finite() || field_width <= 0 {
+            return None;
+        }
+        let mut line_advance = 0.0_f32;
+        let mut caret_advance = 0.0_f32;
+        let mut anchor_advance = 0.0_f32;
+        let (anchor, caret) = selection.map_or((0, 0), |range| (range.anchor, range.caret));
+        for (byte_end, _, advance) in self.glyphs(value) {
+            line_advance += advance;
+            if byte_end <= caret {
+                caret_advance = line_advance;
+            }
+            if byte_end <= anchor {
+                anchor_advance = line_advance;
+            }
+        }
+        let end = line_advance.ceil() as i32;
+        let width = field_width.min((end + i32::from(selection.is_some())).max(1));
+        let caret = caret_advance.ceil() as i32;
+        let max_offset = end + 1 - width;
+        let offset = horizontal_offset.map_or_else(
+            || (caret - width / 2).clamp(0, max_offset),
+            |offset| offset.clamp((caret + 1 - width).max(0), caret.min(max_offset)),
+        );
+        Some(ControlTextLine {
+            width,
+            offset,
+            caret,
+            anchor: anchor_advance.ceil() as i32,
+        })
+    }
+
+    fn glyphs<'a>(&'a self, value: &'a str) -> impl Iterator<Item = (usize, GlyphId, f32)> + 'a {
+        let metrics = self
+            .font
+            .glyph_metrics(Size::new(FONT_SIZE), LocationRef::default());
+        let charmap = self.font.charmap();
+        value
+            .char_indices()
+            .take(MAX_TEXT_SCALARS)
+            .map(move |(index, character)| {
+                let id = charmap.map(character).unwrap_or(GlyphId::NOTDEF);
+                let advance = metrics.advance_width(id).unwrap_or_default();
+                (index + character.len_utf8(), id, advance)
+            })
     }
 }
 
@@ -336,5 +416,67 @@ mod tests {
         let (clipped, rect) = draw(narrow, selection);
         assert_eq!(rect, narrow);
         assert_eq!(clipped.pixel(0, 0), Some(SELECTION_BACKGROUND));
+    }
+
+    #[test]
+    fn caret_hit_uses_the_painted_scroll_offset_and_skips_non_grapheme_boundaries() {
+        let rasterizer = ControlTextRasterizer::new().unwrap();
+        let value = "Ae\u{301}Babcdefgh";
+        let content = Rect::new(0.0, 0.0, 24.0, 17.0);
+        let caret = "Ae\u{301}Babc".len();
+        let selection = ControlTextSelection {
+            anchor: caret,
+            caret,
+        };
+        let (image, _) = rasterizer
+            .rasterize_with_selection(content, Color::BLACK, value, Some(selection))
+            .unwrap()
+            .unwrap();
+        let column = (0..image.width())
+            .find(|&x| (0..image.height()).all(|y| image.pixel(x, y) == Some(Color::BLACK)))
+            .unwrap();
+        let boundaries = [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        let (hit, offset) = rasterizer
+            .caret_at_x(
+                content.size.width,
+                value,
+                Some(selection),
+                None,
+                &boundaries,
+                column as f32,
+            )
+            .unwrap();
+        assert_eq!(hit, caret);
+        assert!(offset > 0);
+        assert_eq!(
+            rasterizer.caret_at_x(content.size.width, value, None, None, &boundaries, 18.0),
+            Some(("Ae\u{301}".len(), 0))
+        );
+        let (clicked, offset) = rasterizer
+            .caret_at_x(
+                content.size.width,
+                value,
+                Some(selection),
+                None,
+                &boundaries,
+                3.0,
+            )
+            .unwrap();
+        let (clicked_frame, _) = rasterizer
+            .rasterize_in_view(
+                content,
+                Color::BLACK,
+                value,
+                Some(ControlTextSelection {
+                    anchor: clicked,
+                    caret: clicked,
+                }),
+                Some(offset),
+            )
+            .unwrap()
+            .unwrap();
+        assert!((0..8).any(|x| {
+            (0..clicked_frame.height()).all(|y| clicked_frame.pixel(x, y) == Some(Color::BLACK))
+        }));
     }
 }

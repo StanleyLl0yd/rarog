@@ -6,8 +6,11 @@ use crate::FormTextPaint;
 use rarog_compositor::FrameCause;
 use rarog_dom::{Document, ElementData, NodeId};
 use rarog_layout::fragment_for_dom;
-use rarog_paint::ControlTextSelection;
-use rarog_platform::{KeyState, KeyValue, PlatformInputEvent, TextInputEvent};
+use rarog_paint::{ControlTextRasterizer, ControlTextSelection};
+use rarog_platform::{
+    KeyState, KeyValue, PlatformInputEvent, PointerAction, PointerButton, PointerButtons,
+    PointerInputEvent, PointerKind, TextInputEvent,
+};
 use rarog_types::Point;
 use rarog_url::WebUrl;
 use std::ops::Range;
@@ -35,6 +38,13 @@ pub(super) struct FormTextInput {
     anchor: usize,
     focused: bool,
     composing: bool,
+    drag: Option<TextDrag>,
+    pointer_view_offset: Option<i32>,
+}
+
+struct TextDrag {
+    pointer_id: u64,
+    last_x: f32,
 }
 
 impl View {
@@ -42,6 +52,10 @@ impl View {
     /// One input value is retained per document, including when the same input is refocused.
     pub fn focus_form_text_input_at(&mut self, point: Point) -> bool {
         let target = self.form_text_focus_target(point);
+        self.set_form_text_focus(target)
+    }
+
+    fn set_form_text_focus(&mut self, target: Option<(NodeId, String)>) -> bool {
         let was_focused = self
             .form_text_input
             .as_ref()
@@ -59,12 +73,15 @@ impl View {
                     value,
                     focused: true,
                     composing: false,
+                    drag: None,
+                    pointer_view_offset: None,
                 });
                 true
             }
             (Some(current), _) => {
                 current.focused = false;
                 current.composing = false;
+                current.drag = None;
                 false
             }
             (None, None) => false,
@@ -80,12 +97,19 @@ impl View {
         Some(&self.focused_form_input()?.value)
     }
 
-    /// Edit the focused value or submit its simple GET form on an unmodified Enter press.
+    /// Handle text-control pointer and editing events or submit its simple GET form.
     pub fn handle_form_input(
         &mut self,
         event: &PlatformInputEvent,
     ) -> Result<FormInputOutcome, NavigationError> {
         use FormInputOutcome as Outcome;
+        if let PlatformInputEvent::Pointer(event) = event {
+            let outcome = self.handle_form_pointer(event);
+            if matches!(outcome, Outcome::CaretMoved | Outcome::SelectionChanged) {
+                self.request_frame(FrameCause::SceneChange);
+            }
+            return Ok(outcome);
+        }
         let Some(input) = self.focused_form_input() else {
             return Ok(Outcome::Ignored);
         };
@@ -122,9 +146,154 @@ impl View {
             outcome,
             Outcome::ValueChanged | Outcome::CaretMoved | Outcome::SelectionChanged
         ) {
+            if let Some(input) = &mut self.form_text_input {
+                input.drag = None;
+                input.pointer_view_offset = None;
+            }
             self.request_frame(FrameCause::SceneChange);
         }
         Ok(outcome)
+    }
+
+    fn handle_form_pointer(&mut self, event: &PointerInputEvent) -> FormInputOutcome {
+        use FormInputOutcome as Outcome;
+        if event.kind != PointerKind::Mouse || event.validate().is_err() {
+            return Outcome::Ignored;
+        }
+        let action = event.action;
+        let primary = event.button == Some(PointerButton::Primary);
+        let held = event.buttons.contains(PointerButtons::PRIMARY);
+        let x = event.position.x;
+
+        if action == PointerAction::Down && primary && held {
+            if let Some(input) = &mut self.form_text_input {
+                if input
+                    .drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.pointer_id != event.pointer_id)
+                {
+                    return Outcome::Ignored;
+                }
+                input.drag = None;
+            }
+            if event.modifiers.shift
+                || event.modifiers.control
+                || event.modifiers.alt
+                || event.modifiers.meta
+            {
+                return Outcome::Ignored;
+            }
+            let point = Point {
+                x,
+                y: event.position.y,
+            };
+            let Some((node, default)) = self.form_text_focus_target(point) else {
+                return Outcome::Ignored;
+            };
+            let current = self.form_text_input.as_ref();
+            if current.is_some_and(|input| input.node != node || input.composing) {
+                return Outcome::Ignored;
+            }
+            let value = current.map_or(default.as_str(), |input| input.value.as_str());
+            let Some((caret, offset)) = self.painted_form_caret(node, value, x) else {
+                return Outcome::Ignored;
+            };
+            self.set_form_text_focus(Some((node, default)));
+            let Some(input) = self.form_text_input.as_mut() else {
+                return Outcome::Ignored;
+            };
+            input.drag = Some(TextDrag {
+                pointer_id: event.pointer_id,
+                last_x: x,
+            });
+            let outcome = if input.anchor != input.caret {
+                Outcome::SelectionChanged
+            } else if input.caret != caret {
+                Outcome::CaretMoved
+            } else {
+                Outcome::Ignored
+            };
+            input.anchor = caret;
+            input.caret = caret;
+            input.pointer_view_offset = Some(offset);
+            return outcome;
+        }
+
+        let Some(input) = self.form_text_input.as_ref() else {
+            return Outcome::Ignored;
+        };
+        let Some(drag) = input
+            .drag
+            .as_ref()
+            .filter(|drag| drag.pointer_id == event.pointer_id)
+        else {
+            return Outcome::Ignored;
+        };
+        let releasing = action == PointerAction::Up && primary;
+        let moving = action == PointerAction::Move && held;
+        let cancelled = matches!(action, PointerAction::Cancel | PointerAction::Leave)
+            || (action == PointerAction::Move && !held);
+        let caret = if (moving || releasing) && x != drag.last_x && !input.composing {
+            self.focused_form_input()
+                .and_then(|input| self.painted_form_caret(input.node, &input.value, x))
+        } else {
+            None
+        };
+        let Some(input) = self.form_text_input.as_mut() else {
+            return Outcome::Ignored;
+        };
+        if releasing || cancelled {
+            input.drag = None;
+        } else if let (Some(_), Some(drag)) = (caret, input.drag.as_mut()) {
+            drag.last_x = x;
+        }
+        if let Some((caret, offset)) = caret.filter(|(caret, _)| *caret != input.caret) {
+            input.caret = caret;
+            input.pointer_view_offset = Some(offset);
+            Outcome::SelectionChanged
+        } else {
+            Outcome::Ignored
+        }
+    }
+
+    fn painted_form_caret(&self, node: NodeId, value: &str, x: f32) -> Option<(usize, i32)> {
+        let session = self.painted_session()?;
+        let (selection, horizontal_offset) = if let Some(paint) = &session.form_text_paint {
+            if paint.node != node || paint.value != value {
+                return None;
+            }
+            (paint.selection, paint.horizontal_offset)
+        } else {
+            let document = session.document();
+            let (_, element) = html_ancestor_path(document, node).next()?;
+            let default = element.attributes.get("value").map_or("", String::as_str);
+            if sanitize_text_input(default).as_deref() != Some(value) {
+                return None;
+            }
+            (None, None)
+        };
+        let content = fragment_for_dom(&session.layout().fragments, node)?
+            .boxes
+            .content_box;
+        if content.size.height < 1.0 {
+            return None;
+        }
+        let fallback;
+        let rasterizer = if let Some(rasterizer) = &session.form_text_rasterizer {
+            rasterizer
+        } else {
+            fallback = ControlTextRasterizer::new().ok()?;
+            &fallback
+        };
+        let boundaries: Vec<_> = grapheme_offsets(value).collect();
+        rasterizer.caret_at_x(
+            content.size.width,
+            value,
+            selection,
+            horizontal_offset,
+            &boundaries,
+            x - session.viewport_translation().x - content.origin.x,
+        )
     }
 
     fn form_text_focus_target(&self, point: Point) -> Option<(NodeId, String)> {
@@ -165,6 +334,11 @@ impl View {
                 anchor: input.anchor,
                 caret: input.caret,
             }),
+            horizontal_offset: if input.focused {
+                input.pointer_view_offset
+            } else {
+                None
+            },
         })
     }
 
@@ -399,7 +573,10 @@ impl FormTextInput {
     fn apply_text_event(&mut self, event: &TextInputEvent) -> FormInputOutcome {
         use FormInputOutcome as Outcome;
         match event {
-            TextInputEvent::CompositionStart => self.composing = true,
+            TextInputEvent::CompositionStart => {
+                self.composing = true;
+                self.drag = None;
+            }
             TextInputEvent::CompositionEnd { .. } => self.composing = false,
             TextInputEvent::Commit { text } => {
                 let Some(text) = sanitize_text_input(text) else {

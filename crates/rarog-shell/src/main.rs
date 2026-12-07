@@ -19,7 +19,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let input = args.next().unwrap_or_else(|| "examples/hello.html".into());
     if input == "--url" {
-        const USAGE: &str = "usage: rarog-shell --url URL [output.ppm] [--follow LINK_ID | --click X Y | --submit FIELD_ID TEXT X Y | --edit TEXT X Y [EDIT ...] | --enter TEXT X Y [EDIT ...]]\nEDIT is ArrowLeft, ArrowRight, Shift+ArrowLeft, Shift+ArrowRight, Backspace or Text=TEXT";
+        const USAGE: &str = "usage: rarog-shell --url URL [output.ppm] [--follow LINK_ID | --click X Y | --submit FIELD_ID TEXT X Y | --edit TEXT X Y [EDIT ...] | --enter TEXT X Y [EDIT ...]]\nEDIT is ArrowLeft, ArrowRight, Shift+ArrowLeft, Shift+ArrowRight, Backspace, Text=TEXT, Click=X,Y or Drag=X1,Y1,X2,Y2";
         let url = args.next().ok_or(USAGE)?;
         let mut args = args.peekable();
         let output = if args.peek().is_some_and(|arg| {
@@ -49,7 +49,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 point: viewport_point(&mut args).ok_or(USAGE)?,
                 edits: args
                     .by_ref()
-                    .map(|edit| remote::edit_event(&edit))
+                    .map(|edit| remote::form_edit(&edit))
                     .collect::<Option<Vec<_>>>()
                     .ok_or(USAGE)?,
                 submit: action == "--enter",
@@ -72,14 +72,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn viewport_point(args: &mut impl Iterator<Item = String>) -> Option<Point> {
-    let mut coordinate = || {
-        args.next()?
-            .parse::<f32>()
-            .ok()
-            .filter(|value| value.is_finite() && *value >= 0.0)
-    };
     Some(Point {
-        x: coordinate()?,
-        y: coordinate()?,
+        x: viewport_coordinate(&args.next()?)?,
+        y: viewport_coordinate(&args.next()?)?,
     })
+}
+
+fn viewport_coordinate(value: &str) -> Option<f32> {
+    value
+        .parse()
+        .ok()
+        .filter(|value: &f32| value.is_finite() && *value >= 0.0)
 }

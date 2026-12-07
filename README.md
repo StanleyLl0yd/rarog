@@ -177,6 +177,8 @@ Use `--edit TEXT X Y` to focus the painted text input at `X Y`, append `TEXT` to
 
 Both modes accept editing steps after the coordinates. Use `ArrowLeft` and `ArrowRight` to move the caret, `Shift+ArrowLeft` and `Shift+ArrowRight` to extend the highlight, `Backspace` to delete, and `Text=TEXT` to commit more text. For example, `--edit 'abc' 10 8 ArrowLeft Shift+ArrowLeft Text=x` selects `b` and replaces it with `x`.
 
+Use `Click=X,Y` to place the caret and `Drag=X1,Y1,X2,Y2` to select text using viewport coordinates from the field's rendered frame.
+
 ## Development checks
 
 The same core checks used by CI include:
