@@ -1039,7 +1039,7 @@ mod tests {
     }
 
     #[test]
-    fn window_worker_keeps_edited_source_on_failed_submit_then_follows_a_link() {
+    fn window_worker_retries_with_the_clicked_submitter_then_follows_a_link() {
         use super::{DocumentLoad, NetworkJob, keyboard_press, mouse_event, spawn_worker};
         use rarog_engine::{
             Engine, NavigationRequest, NavigationStartOutcome, RenderOptions, View, ViewOptions,
@@ -1048,12 +1048,13 @@ mod tests {
         use std::sync::mpsc::channel;
 
         const QUERY: &str = "/results?q=%C3%A9+%26+snow";
+        const CLICK_QUERY: &str = "/results?q=%C3%A9+%26+snow&view=details";
         let (url, server) = serve(vec![
             Reply {
                 path: "/index",
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8",
-                body: b"<!doctype html><link rel=stylesheet href=/source.css><form action=/results><a href=/unexpected><input name=q></a><button>Find</button></form>",
+                body: b"<!doctype html><link rel=stylesheet href=/source.css><form action=/results><a href=/unexpected><input name=q></a><button>Find</button><button name=view value=details>Find details</button></form>",
             },
             Reply {
                 path: "/source.css",
@@ -1068,7 +1069,7 @@ mod tests {
                 body: b"",
             },
             Reply {
-                path: QUERY,
+                path: CLICK_QUERY,
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8",
                 body: b"<!doctype html><link rel=stylesheet href=/destination.css><p>Results</p><a href=details>Next</a>",
@@ -1139,24 +1140,31 @@ mod tests {
         let edited = view.render(viewport).unwrap().framebuffer.stable_hash64();
         assert_ne!(edited, source);
         let enter = keyboard_press("Enter", false).unwrap();
-        for succeeds in [false, true] {
-            let Some(NavigationStartOutcome::Started(start)) =
-                view.handle_document_input(&enter).unwrap()
-            else {
-                panic!("expected form submission");
-            };
-            assert_eq!(
-                drive(&mut view, NetworkJob::Document(start.into_parts().0)).is_ok(),
-                succeeds
-            );
-            if !succeeds {
-                assert_eq!(view.focused_form_text_value(), Some("é & snow"));
-                assert_eq!(
-                    view.render(viewport).unwrap().framebuffer.stable_hash64(),
-                    edited
-                );
-            }
-        }
+        let Some(NavigationStartOutcome::Started(start)) =
+            view.handle_document_input(&enter).unwrap()
+        else {
+            panic!("expected Enter submission");
+        };
+        assert!(drive(&mut view, NetworkJob::Document(start.into_parts().0)).is_err());
+        assert_eq!(view.focused_form_text_value(), Some("é & snow"));
+        assert_eq!(
+            view.render(viewport).unwrap().framebuffer.stable_hash64(),
+            edited
+        );
+
+        let button = Point { x: 8.0, y: 52.0 };
+        assert_eq!(
+            view.handle_document_input(&mouse_event(PointerAction::Down, button))
+                .unwrap(),
+            None
+        );
+        let Some(NavigationStartOutcome::Started(start)) = view
+            .handle_document_input(&mouse_event(PointerAction::Up, button))
+            .unwrap()
+        else {
+            panic!("expected a submission from the selected button");
+        };
+        drive(&mut view, NetworkJob::Document(start.into_parts().0)).unwrap();
         let final_frame = view.render(viewport).unwrap();
         let rgba = final_frame.framebuffer.to_rgba8();
         assert!(rgba.chunks_exact(4).any(|pixel| pixel == [0, 255, 0, 255]));

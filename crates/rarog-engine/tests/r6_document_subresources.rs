@@ -429,6 +429,76 @@ const FORM_FIELD: &str = "<input id=term name=q required>";
 const SUBMIT_POINT: Point = Point { x: 10.0, y: 12.0 };
 
 #[test]
+fn document_button_click_submits_its_own_form_and_requires_a_complete_gesture() {
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(
+        &mut view,
+        "<!doctype html><style>
+            body{margin:0} input,button{display:block;width:100px;height:20px;background:silver}
+         </style><form action=/private><input name=other value=old></form>
+         <form action=/search><input name=q value='default query' required>
+         <button disabled name=mode value=disabled>Disabled</button>
+         <button name=mode value=search>Search</button></form>",
+    );
+    let send = |view: &mut View, action: PointerAction, y| {
+        view.handle_document_input(&PlatformInputEvent::Pointer(PointerInputEvent {
+            action,
+            kind: PointerKind::Mouse,
+            pointer_id: 1,
+            position: PlatformPoint { x: 8.0, y },
+            button: matches!(action, PointerAction::Down | PointerAction::Up)
+                .then_some(PointerButton::Primary),
+            buttons: PointerButtons::from_bits(if action == PointerAction::Down {
+                PointerButtons::PRIMARY
+            } else {
+                0
+            }),
+            pressure: None,
+            modifiers: ModifierState::default(),
+        }))
+        .unwrap()
+    };
+    use PointerAction::{Cancel, Down, Up};
+    for (action, y) in [(Down, 8.0), (Up, 8.0)] {
+        assert_eq!(send(&mut view, action, y), None);
+    }
+    view.handle_document_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+        text: "private edit".into(),
+    }))
+    .unwrap();
+    assert!(
+        view.focused_form_text_value()
+            .unwrap()
+            .contains("private edit")
+    );
+    view.render(VIEWPORT).unwrap();
+
+    const DISABLED: f32 = 48.0;
+    const SEARCH: f32 = 68.0;
+    for (action, y) in [
+        (Up, SEARCH),
+        (Down, DISABLED),
+        (Up, DISABLED),
+        (Down, SEARCH),
+        (Up, DISABLED),
+        (Down, SEARCH),
+        (Cancel, SEARCH),
+        (Up, SEARCH),
+    ] {
+        assert_eq!(send(&mut view, action, y), None);
+        assert!(view.pending_navigation().is_none());
+    }
+    assert_eq!(send(&mut view, Down, SEARCH), None);
+    let Some(NavigationStartOutcome::Started(start)) = send(&mut view, Up, SEARCH) else {
+        panic!("expected a GET from the painted submitter");
+    };
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/search?q=default+query&mode=search"
+    );
+}
+
+#[test]
 fn painted_get_form_uses_current_document_for_empty_action_and_applies_host_policy() {
     let mut view = new_view(ResourceBudget::default());
     let html = format!(

@@ -144,7 +144,7 @@ mod windows {
 
         fn resize(&mut self) {
             self.presented = false;
-            self.view.cancel_link_press();
+            self.view.cancel_pointer_activation();
             self.view.request_frame(FrameCause::Resize);
         }
 
@@ -201,7 +201,7 @@ mod windows {
                 return Ok(());
             }
             if matches!(&event, PlatformInputEvent::Pointer(_)) && !self.presented {
-                self.view.cancel_link_press();
+                self.view.cancel_pointer_activation();
                 return Ok(());
             }
             let outcome = self.view.handle_document_input(&event)?;
@@ -288,7 +288,7 @@ mod windows {
                 }
                 Ok(PresentationStatus::Deferred) => {
                     self.presented = false;
-                    self.view.cancel_link_press();
+                    self.view.cancel_pointer_activation();
                     self.view.discard_frame_request(request_id)?;
                     // This render already consumed its damage. Retry the full frame.
                     self.view.request_frame(FrameCause::Initial);

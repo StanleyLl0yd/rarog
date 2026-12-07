@@ -31,8 +31,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+mod activation;
 mod forms;
-mod links;
 mod subresources;
 pub use forms::FormInputOutcome;
 pub use subresources::{DocumentSubresource, DocumentSubresourceError, DocumentSubresourceId};
@@ -576,7 +576,7 @@ impl Engine {
             pending_navigation: None,
             document_subresources: subresources::DocumentSubresources::default(),
             form_text_input: None,
-            link_press: None,
+            activation_press: None,
             viewport: None,
             session: None,
             scroll_tree: None,
@@ -623,7 +623,7 @@ pub struct View {
     pending_navigation: Option<PendingNavigation>,
     document_subresources: subresources::DocumentSubresources,
     form_text_input: Option<forms::FormTextInput>,
-    link_press: Option<links::LinkPress>,
+    activation_press: Option<activation::ActivationPress>,
     viewport: Option<Size>,
     session: Option<RenderSession>,
     scroll_tree: Option<ScrollTree>,
@@ -724,7 +724,7 @@ impl View {
         if !delta.changed() {
             return Ok(());
         }
-        self.cancel_link_press();
+        self.cancel_pointer_activation();
         let session = self
             .session
             .as_mut()
@@ -853,7 +853,7 @@ impl View {
         &mut self,
         point: Point,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
-        self.begin_user_navigation(self.painted_link_at(point).map(|link| link.url))
+        self.begin_user_navigation(self.painted_link_target(point))
     }
 
     fn begin_user_navigation(
@@ -993,7 +993,7 @@ impl View {
         fetch_request.set_destination(FetchRequestDestination::Document);
 
         let navigation = self.allocate_navigation_id()?;
-        self.cancel_link_press();
+        self.cancel_pointer_activation();
         let superseded = self
             .pending_navigation
             .replace(PendingNavigation {
@@ -1231,7 +1231,7 @@ impl View {
         self.session = None;
         self.document_subresources = subresources::DocumentSubresources::default();
         self.form_text_input = None;
-        self.link_press = None;
+        self.cancel_pointer_activation();
         self.scroll_tree = None;
         self.pending_scroll_damage = DamageRegion::default();
         self.frame_scheduler = FrameScheduler::new();
@@ -1275,7 +1275,7 @@ impl View {
             return Err(EngineError::NoDocumentLoaded);
         }
         if self.viewport != Some(viewport) {
-            self.cancel_link_press();
+            self.cancel_pointer_activation();
         }
 
         let form_text = self.form_text_paint();

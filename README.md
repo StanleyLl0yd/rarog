@@ -179,7 +179,7 @@ Both modes accept editing steps after the coordinates. Use `ArrowLeft` and `Arro
 
 Use `Click=X,Y` to place the caret and `Drag=X1,Y1,X2,Y2` to select text using viewport coordinates from the field's rendered frame.
 
-On Windows, open a network document in the GPU window with `cargo run --locked -p rarog-shell --bin rarog-window -- --url URL`. Click a supported same-origin link to display its destination. In a supported same-origin GET form, click the painted text field, edit the value, and press Enter to display the result. The window also accepts a local HTML file path.
+On Windows, open a network document in the GPU window with `cargo run --locked -p rarog-shell --bin rarog-window -- --url URL`. Click a supported same-origin link to display its destination. In a supported same-origin GET form, click the painted text field, edit the value, and click a submit button or press Enter to display the result. The window also accepts a local HTML file path.
 
 ## Development checks
 

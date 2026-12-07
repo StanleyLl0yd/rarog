@@ -97,7 +97,7 @@ impl View {
         Some(&self.focused_form_input()?.value)
     }
 
-    /// Route form editing, Enter submission, and primary mouse link clicks.
+    /// Route form editing, Enter submission, and primary mouse activation.
     pub fn handle_document_input(
         &mut self,
         event: &PlatformInputEvent,
@@ -111,10 +111,10 @@ impl View {
         let outcome = self.handle_form_input(event)?;
         if let PlatformInputEvent::Pointer(pointer) = event {
             if was_dragging || form_dragging(self) {
-                self.cancel_link_press();
+                self.cancel_pointer_activation();
                 return Ok(None);
             }
-            return self.handle_link_pointer(pointer);
+            return self.handle_activation_pointer(pointer);
         }
         Ok(match outcome {
             FormInputOutcome::Submission(navigation) => Some(navigation),
@@ -392,6 +392,26 @@ impl View {
                     _ => false,
                 }
             })?;
+        self.get_form_target(form, button, field, text)
+    }
+
+    pub(super) fn live_form_target(
+        &self,
+        form: (NodeId, &ElementData),
+        button: (NodeId, &ElementData),
+    ) -> Option<WebUrl> {
+        let document = self.session.as_ref()?.document();
+        let (field, element) = form_elements(document, form.0)
+            .skip(1)
+            .find(|(node, element)| is_editable_text_input(document, *node, element))?;
+        let input = self
+            .current_form_text_input()
+            .filter(|input| input.node == field);
+        if input.is_some_and(|input| input.composing) {
+            return None;
+        }
+        let default = element.attributes.get("value").map_or("", String::as_str);
+        let text = input.map_or(default, |input| input.value.as_str());
         self.get_form_target(form, button, field, text)
     }
 
