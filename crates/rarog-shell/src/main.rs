@@ -1,8 +1,6 @@
-mod remote;
-
 use rarog_engine::{RenderOptions, render_html};
+use rarog_shell::remote::{self, PageAction, viewport_coordinate};
 use rarog_types::Point;
-use remote::PageAction;
 use std::{env, fs, process::ExitCode};
 
 fn main() -> ExitCode {
@@ -76,11 +74,4 @@ fn viewport_point(args: &mut impl Iterator<Item = String>) -> Option<Point> {
         x: viewport_coordinate(&args.next()?)?,
         y: viewport_coordinate(&args.next()?)?,
     })
-}
-
-fn viewport_coordinate(value: &str) -> Option<f32> {
-    value
-        .parse()
-        .ok()
-        .filter(|value: &f32| value.is_finite() && *value >= 0.0)
 }

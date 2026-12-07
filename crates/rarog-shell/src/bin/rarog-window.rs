@@ -1,19 +1,30 @@
 #[cfg(target_os = "windows")]
+#[path = "rarog-window/input.rs"]
+mod input;
+
+#[cfg(target_os = "windows")]
 mod windows {
+    use super::input::WindowInput;
     use pollster::block_on;
     use rarog_compositor::{
         FrameCause, FrameDecision, FrameId, FramePlanner, FrameSubmission, OwnedFrameSubmission,
         PresentationStatus, PresentingCompositorWorker, SurfaceId, SurfaceSize,
     };
-    use rarog_engine::{BaseUrl, Engine, View, ViewOptions};
+    use rarog_engine::{
+        BaseUrl, Engine, FormInputOutcome, NavigationRequest, NavigationStartOutcome,
+        RenderOptions, View, ViewOptions,
+    };
+    use rarog_platform::PlatformInputEvent;
     use rarog_platform_windows::{
         WindowsGpuError, WindowsPlatformHost, WindowsPresentingCompositor,
     };
+    use rarog_shell::remote::{DocumentLoad, NetworkJob, NetworkReply, start_network_worker};
     use rarog_types::{Point, Size};
     use std::error::Error;
     use std::fs;
     use std::io;
     use std::sync::Arc;
+    use std::sync::mpsc::SyncSender;
     use winit::application::ApplicationHandler;
     use winit::dpi::LogicalSize;
     use winit::event::{MouseScrollDelta, WindowEvent};
@@ -22,16 +33,39 @@ mod windows {
     use winit::window::{Icon, Window, WindowId};
 
     pub fn run() -> Result<(), Box<dyn Error>> {
-        let input = std::env::args()
-            .nth(1)
-            .unwrap_or_else(|| "examples/hello.html".into());
-        let source = fs::read_to_string(&input)?;
+        let mut args = std::env::args().skip(1);
+        let input = args.next().unwrap_or_else(|| "examples/hello.html".into());
+        let url = if input == "--url" {
+            Some(
+                args.next()
+                    .ok_or("usage: rarog-window [FILE | --url URL]")?,
+            )
+        } else {
+            None
+        };
+        if args.next().is_some() {
+            return Err("usage: rarog-window [FILE | --url URL]".into());
+        }
         let platform = Arc::new(WindowsPlatformHost::try_new()?);
         let engine = Engine::builder()
             .platform_host_arc(platform.clone())
             .build()?;
         let mut view = engine.create_view(ViewOptions::default())?;
-        view.load_html(source, BaseUrl::about_blank())?;
+        let event_loop = EventLoop::<WindowEventMessage>::with_user_event().build()?;
+        let (input, network, loading) = if let Some(url) = url {
+            let NavigationStartOutcome::Started(start) =
+                view.begin_navigation(NavigationRequest::new(url.as_str()))?
+            else {
+                return Err("navigation was blocked".into());
+            };
+            let proxy = event_loop.create_proxy();
+            let network = start_network_worker(move |reply| proxy.send_event(reply).is_ok())?;
+            network.try_send(NetworkJob::Document(start.into_parts().0))?;
+            (url, Some(network), true)
+        } else {
+            view.load_html(fs::read_to_string(&input)?, BaseUrl::about_blank())?;
+            (input, None, false)
+        };
 
         let surface_id = SurfaceId::new(1).expect("non-zero bootstrap surface id");
         let mut app = WindowApp {
@@ -41,11 +75,19 @@ mod windows {
             window: None,
             compositor: None,
             planner: FramePlanner::new(surface_id),
+            input_events: WindowInput::default(),
+            network,
+            document_load: DocumentLoad::default(),
+            loading,
+            presented: false,
+            fatal_error: None,
         };
-        let event_loop = EventLoop::new()?;
         event_loop.run_app(&mut app)?;
-        Ok(())
+        app.fatal_error
+            .map_or(Ok(()), |error| Err(io::Error::other(error).into()))
     }
+
+    type WindowEventMessage = Result<NetworkReply, String>;
 
     struct WindowApp {
         input: String,
@@ -54,6 +96,12 @@ mod windows {
         window: Option<Arc<Window>>,
         compositor: Option<PresentingCompositorWorker<WindowsGpuError>>,
         planner: FramePlanner,
+        input_events: WindowInput,
+        network: Option<SyncSender<NetworkJob>>,
+        document_load: DocumentLoad,
+        loading: bool,
+        presented: bool,
+        fatal_error: Option<String>,
     }
 
     impl WindowApp {
@@ -69,10 +117,11 @@ mod windows {
                 24,
             )?;
             let attributes = Window::default_attributes()
-                .with_title(format!("Rarog GPU — {}", self.input))
+                .with_title(self.title())
                 .with_window_icon(Some(icon))
                 .with_inner_size(LogicalSize::new(1024.0, 768.0));
             let window = Arc::new(event_loop.create_window(attributes)?);
+            window.set_ime_allowed(self.network.is_some());
             let window_handle = window.window_handle()?;
             let hwnd = match window_handle.as_raw() {
                 RawWindowHandle::Win32(handle) => handle.hwnd,
@@ -94,7 +143,76 @@ mod windows {
         }
 
         fn resize(&mut self) {
+            self.presented = false;
             self.view.request_frame(FrameCause::Resize);
+        }
+
+        fn title(&self) -> String {
+            if self.loading {
+                "Rarog GPU — Loading".into()
+            } else {
+                format!("Rarog GPU — {}", self.input)
+            }
+        }
+
+        fn finish_network_reply(&mut self, reply: NetworkReply) -> Result<(), Box<dyn Error>> {
+            if !self.loading {
+                return Ok(());
+            }
+            let viewport = self
+                .window
+                .as_ref()
+                .map(|window| window.inner_size())
+                .filter(|size| size.width > 0 && size.height > 0)
+                .map_or(RenderOptions::default().viewport, |size| Size {
+                    width: size.width as f32,
+                    height: size.height as f32,
+                });
+            match self.document_load.complete(&mut self.view, reply, viewport) {
+                Ok(Some(job)) => {
+                    self.network
+                        .as_ref()
+                        .ok_or("network worker is unavailable")?
+                        .try_send(job)?;
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(error) if self.view.document_url().is_some() => {
+                    eprintln!("rarog-window: {error}");
+                }
+                Err(error) => return Err(error),
+            }
+            self.loading = false;
+            self.presented = false;
+            self.view.request_frame(FrameCause::SceneChange);
+            if let Some(window) = &self.window {
+                window.set_title(&self.title());
+                window.request_redraw();
+            }
+            Ok(())
+        }
+
+        fn handle_input(&mut self, event: PlatformInputEvent) -> Result<(), Box<dyn Error>> {
+            let Some(network) = &self.network else {
+                return Ok(());
+            };
+            if self.loading || (matches!(&event, PlatformInputEvent::Pointer(_)) && !self.presented)
+            {
+                return Ok(());
+            }
+            let outcome = self.view.handle_form_input(&event)?;
+            if let FormInputOutcome::Submission(NavigationStartOutcome::Started(start)) = outcome {
+                network.try_send(NetworkJob::Document(start.into_parts().0))?;
+                self.loading = true;
+                if let Some(window) = &self.window {
+                    window.set_title(&self.title());
+                }
+            } else if !self.view.pending_frame_reasons().is_empty() {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            Ok(())
         }
 
         fn present_retained(&mut self) -> Result<PresentationStatus, Box<dyn Error>> {
@@ -140,6 +258,9 @@ mod windows {
         }
 
         fn render(&mut self) -> Result<(), Box<dyn Error>> {
+            if self.loading {
+                return Ok(());
+            }
             let Some(window) = self.window.as_ref() else {
                 return Ok(());
             };
@@ -149,7 +270,7 @@ mod windows {
             }
 
             let Some(request) = self.view.begin_frame_request()? else {
-                self.present_retained()?;
+                self.presented = self.present_retained()? == PresentationStatus::Presented;
                 return Ok(());
             };
             let request_id = request.id();
@@ -157,11 +278,15 @@ mod windows {
 
             match outcome {
                 Ok(PresentationStatus::Presented) => {
+                    self.presented = true;
                     self.view.complete_frame_request(request_id)?;
                     Ok(())
                 }
                 Ok(PresentationStatus::Deferred) => {
+                    self.presented = false;
                     self.view.discard_frame_request(request_id)?;
+                    // This render already consumed its damage. Retry the full frame.
+                    self.view.request_frame(FrameCause::Initial);
                     Ok(())
                 }
                 Err(error) => {
@@ -218,7 +343,7 @@ mod windows {
         }
 
         fn scroll(&mut self, delta: MouseScrollDelta) -> Result<(), Box<dyn Error>> {
-            if self.view.root_scroll_node().is_none() {
+            if self.loading || self.view.root_scroll_node().is_none() {
                 return Ok(());
             }
 
@@ -234,6 +359,7 @@ mod windows {
             };
             let changed = self.view.scroll_root_by(delta)?;
             if changed.changed() {
+                self.presented = false;
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -241,8 +367,8 @@ mod windows {
             Ok(())
         }
 
-        fn fail(&self, event_loop: &ActiveEventLoop, error: &dyn std::fmt::Display) {
-            eprintln!("rarog-window: {error}");
+        fn fail(&mut self, event_loop: &ActiveEventLoop, error: &dyn std::fmt::Display) {
+            self.fatal_error = Some(error.to_string());
             event_loop.exit();
         }
     }
@@ -253,9 +379,19 @@ mod windows {
         ))
     }
 
-    impl ApplicationHandler for WindowApp {
+    impl ApplicationHandler<WindowEventMessage> for WindowApp {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             if let Err(error) = self.initialize(event_loop) {
+                self.fail(event_loop, error.as_ref());
+            }
+        }
+
+        fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEventMessage) {
+            let result = match event {
+                Ok(reply) => self.finish_network_reply(reply),
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = result {
                 self.fail(event_loop, error.as_ref());
             }
         }
@@ -270,6 +406,12 @@ mod windows {
                 return;
             }
 
+            for input in self.input_events.translate(&event).into_iter().flatten() {
+                if let Err(error) = self.handle_input(input) {
+                    self.fail(event_loop, error.as_ref());
+                    return;
+                }
+            }
             match event {
                 WindowEvent::CloseRequested => event_loop.exit(),
                 WindowEvent::Resized(_) => {

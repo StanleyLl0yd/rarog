@@ -1,6 +1,7 @@
 use rarog_engine::{
-    DEFAULT_MAX_DOCUMENT_SOURCE_BYTES, Engine, FormInputOutcome, NavigationCompletion,
-    NavigationId, NavigationRequest, NavigationStartOutcome, RenderOptions, View, ViewOptions,
+    DEFAULT_MAX_DOCUMENT_SOURCE_BYTES, DocumentSubresource, DocumentSubresourceId, Engine,
+    FormInputOutcome, NavigationCompletion, NavigationId, NavigationRequest, NavigationStart,
+    NavigationStartOutcome, NavigationTransportRequest, RenderOptions, View, ViewOptions,
 };
 use rarog_fetch::{
     CredentialsMode, DEFAULT_MAX_HEADER_BYTES, FetchError, FetchErrorKind, FetchResponse,
@@ -13,17 +14,19 @@ use rarog_platform::{
     TextInputEvent,
 };
 use rarog_resources::{DecodedImage, ImageResourceLimits};
-use rarog_types::{Color, Point};
+use rarog_types::{Color, Point, Size};
+use std::collections::VecDeque;
 use std::error::Error;
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read};
 use std::num::NonZeroU64;
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 use ureq::tls::{RootCerts, TlsConfig};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) enum PageAction {
+pub enum PageAction {
     FollowLink(String),
     ClickLink(Point),
     SubmitGetForm {
@@ -39,21 +42,17 @@ pub(super) enum PageAction {
     },
 }
 
-pub(super) enum FormEdit {
+pub enum FormEdit {
     Input(PlatformInputEvent),
     Mouse { start: Point, end: Option<Point> },
 }
 
-pub(super) fn render_url(
+pub fn render_url(
     url: &str,
     output: &str,
     selection: Option<PageAction>,
 ) -> Result<(), Box<dyn Error>> {
-    let page = render_document(
-        url,
-        selection,
-        &mut HttpNetwork::new(agent(ureq::Proxy::try_from_env())),
-    )?;
+    let page = render_document(url, selection, &mut NetworkTransport::new()?)?;
     std::fs::write(output, page.ppm)?;
     println!("Rarog rendered network document -> {output}");
     println!("display commands: {}", page.display_commands);
@@ -237,6 +236,166 @@ fn host_exchange(
     }
 }
 
+pub enum NetworkJob {
+    Document(NavigationTransportRequest),
+    Subresource(DocumentSubresource),
+}
+
+pub enum NetworkReply {
+    Document(NavigationId, Result<FetchResponse, String>),
+    Subresource(DocumentSubresourceId, Result<FetchResponse, String>),
+}
+
+/// Host-authorized HTTP transport for one shell view.
+struct NetworkTransport {
+    host: HostControlPlane,
+    capability: Option<NavigationContextCapability>,
+    network: HttpNetwork,
+}
+
+impl NetworkTransport {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        Self::with_agent(agent(ureq::Proxy::try_from_env()))
+    }
+
+    fn with_agent(agent: ureq::Agent) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            host: HostControlPlane::try_new(HostLimits {
+                max_network_operations: 1,
+                ..HostLimits::default()
+            })?,
+            capability: None,
+            network: HttpNetwork::new(agent),
+        })
+    }
+
+    fn restart_navigation_budget(&mut self) {
+        self.network.deadline = Instant::now() + RENDER_TIMEOUT;
+    }
+
+    fn fetch(&mut self, job: NetworkJob) -> NetworkReply {
+        match job {
+            NetworkJob::Document(document) => {
+                let (id, request) = document.into_parts();
+                let response = self
+                    .fetch_document(request)
+                    .map_err(|error| error.to_string());
+                NetworkReply::Document(id, response)
+            }
+            NetworkJob::Subresource(resource) => {
+                let (id, request) = resource.into_parts();
+                let response = self.exchange(request).map_err(|error| error.to_string());
+                NetworkReply::Subresource(id, response)
+            }
+        }
+    }
+
+    fn fetch_document(&mut self, request: NetworkRequest) -> Result<FetchResponse, Box<dyn Error>> {
+        if let Some(capability) = self.capability {
+            self.host
+                .navigate_navigation_context(capability.context(), request.url())?;
+        } else {
+            let context = self.host.open_navigation_context(request.url())?;
+            self.capability = Some(
+                self.host
+                    .grant_navigation_context_network_capability(context.context())?,
+            );
+        }
+        self.exchange(request)
+    }
+
+    fn exchange(&mut self, request: NetworkRequest) -> Result<FetchResponse, Box<dyn Error>> {
+        let capability = self.capability.ok_or("no authorized navigation context")?;
+        host_exchange(&mut self.host, capability, request, &mut self.network)
+    }
+}
+
+/// Run one bounded HTTP exchange at a time away from the window thread.
+pub fn start_network_worker(
+    deliver: impl FnMut(Result<NetworkReply, String>) -> bool + Send + 'static,
+) -> Result<SyncSender<NetworkJob>, io::Error> {
+    spawn_worker(NetworkTransport::new, deliver)
+}
+
+fn spawn_worker(
+    transport: impl FnOnce() -> Result<NetworkTransport, Box<dyn Error>> + Send + 'static,
+    mut deliver: impl FnMut(Result<NetworkReply, String>) -> bool + Send + 'static,
+) -> Result<SyncSender<NetworkJob>, io::Error> {
+    let (sender, receiver) = sync_channel(1);
+    std::thread::Builder::new()
+        .name("rarog-http".into())
+        .spawn(move || {
+            let mut transport = match transport() {
+                Ok(transport) => transport,
+                Err(error) => {
+                    deliver(Err(error.to_string()));
+                    return;
+                }
+            };
+            while let Ok(job) = receiver.recv() {
+                if matches!(&job, NetworkJob::Document(_)) {
+                    transport.restart_navigation_budget();
+                }
+                if !deliver(Ok(transport.fetch(job))) {
+                    break;
+                }
+            }
+        })?;
+    Ok(sender)
+}
+
+/// Applies network replies on the View's owning thread and yields one request at a time.
+#[derive(Default)]
+pub struct DocumentLoad {
+    remaining: VecDeque<DocumentSubresource>,
+    loaded: usize,
+    discovered: usize,
+}
+
+impl DocumentLoad {
+    pub fn complete(
+        &mut self,
+        view: &mut View,
+        reply: NetworkReply,
+        viewport: Size,
+    ) -> Result<Option<NetworkJob>, Box<dyn Error>> {
+        match reply {
+            NetworkReply::Document(navigation, response) => {
+                let response = response.inspect_err(|_| {
+                    view.cancel_navigation(navigation);
+                })?;
+                match view.complete_navigation(navigation, response) {
+                    NavigationCompletion::Committed(_) => {}
+                    NavigationCompletion::Failed(error) => return Err(error.into()),
+                    NavigationCompletion::Stale => {
+                        return Err("navigation response was stale".into());
+                    }
+                }
+                view.render(viewport)?;
+                self.remaining = view.begin_document_subresources()?.into();
+                self.discovered = self.remaining.len();
+                self.loaded = 0;
+            }
+            NetworkReply::Subresource(id, response) => {
+                let index = self.discovered - self.remaining.len();
+                let result = response.and_then(|response| {
+                    view.complete_document_subresource(id, response, decode_png)
+                        .map_err(|error| error.to_string())
+                });
+                match result {
+                    Ok(true) => self.loaded += 1,
+                    Ok(false) => eprintln!("rarog-shell: subresource {index} was discarded"),
+                    Err(error) => {
+                        view.cancel_document_subresource(id);
+                        eprintln!("rarog-shell: subresource {index} failed: {error}");
+                    }
+                }
+            }
+        }
+        Ok(self.remaining.pop_front().map(NetworkJob::Subresource))
+    }
+}
+
 struct RenderedPage {
     ppm: Vec<u8>,
     display_commands: usize,
@@ -247,7 +406,7 @@ struct RenderedPage {
 fn render_document(
     url: &str,
     selection: Option<PageAction>,
-    network: &mut HttpNetwork,
+    network: &mut NetworkTransport,
 ) -> Result<RenderedPage, Box<dyn Error>> {
     let engine = Engine::builder().build()?;
     let mut view = engine.create_view(ViewOptions::default())?;
@@ -256,16 +415,7 @@ fn render_document(
     else {
         return Err("navigation was blocked".into());
     };
-    let (navigation, request) = start.into_parts().0.into_parts();
-    let mut host = HostControlPlane::try_new(HostLimits {
-        max_network_operations: 1,
-        ..HostLimits::default()
-    })?;
-    let context = host.open_navigation_context(request.url())?;
-    let capability = host.grant_navigation_context_network_capability(context.context())?;
-    let initial_resources = load_page(
-        &mut view, &mut host, capability, navigation, request, network,
-    )?;
+    let initial_resources = load_page(&mut view, *start, network)?;
     let (loaded, discovered) = if let Some(selection) = selection {
         if !matches!(&selection, PageAction::FollowLink(_)) {
             view.render(RenderOptions::default().viewport)?;
@@ -342,25 +492,28 @@ fn render_document(
             Some(NavigationStartOutcome::Blocked) => return Err(blocked.into()),
             None => return Err(missing.into()),
         };
-        let (navigation, request) = start.into_parts().0.into_parts();
-        host.navigate_navigation_context(context.context(), request.url())?;
-        load_page(
-            &mut view, &mut host, capability, navigation, request, network,
-        )?
+        load_page(&mut view, *start, network)?
     } else {
         initial_resources
     };
     render_page(&mut view, (loaded, discovered))
 }
 
-pub(super) fn form_edit(edit: &str) -> Option<FormEdit> {
+pub fn viewport_coordinate(value: &str) -> Option<f32> {
+    value
+        .parse()
+        .ok()
+        .filter(|value: &f32| value.is_finite() && *value >= 0.0)
+}
+
+pub fn form_edit(edit: &str) -> Option<FormEdit> {
     for (prefix, is_drag) in [("Click=", false), ("Drag=", true)] {
         if let Some(positions) = edit.strip_prefix(prefix) {
             let mut coordinates = positions.split(',');
             let mut point = || {
                 Some(Point {
-                    x: super::viewport_coordinate(coordinates.next()?)?,
-                    y: super::viewport_coordinate(coordinates.next()?)?,
+                    x: viewport_coordinate(coordinates.next()?)?,
+                    y: viewport_coordinate(coordinates.next()?)?,
                 })
             };
             let start = point()?;
@@ -437,41 +590,16 @@ fn render_page(
 
 fn load_page(
     view: &mut View,
-    host: &mut HostControlPlane,
-    capability: NavigationContextCapability,
-    navigation: NavigationId,
-    request: NetworkRequest,
-    network: &mut HttpNetwork,
+    start: NavigationStart,
+    transport: &mut NetworkTransport,
 ) -> Result<(usize, usize), Box<dyn Error>> {
-    let response = host_exchange(host, capability, request, network)?;
-    match view.complete_navigation(navigation, response) {
-        NavigationCompletion::Committed(_) => {}
-        NavigationCompletion::Failed(error) => return Err(error.into()),
-        NavigationCompletion::Stale => return Err("navigation response was stale".into()),
-    }
-
     let viewport = RenderOptions::default().viewport;
-    view.render(viewport)?;
-    let resources = view.begin_document_subresources()?;
-    let discovered = resources.len();
-    let mut loaded = 0;
-    for (index, resource) in resources.into_iter().enumerate() {
-        let (id, request) = resource.into_parts();
-        let result = host_exchange(host, capability, request, network).and_then(|response| {
-            view.complete_document_subresource(id, response, decode_png)
-                .map_err(Into::into)
-        });
-        match result {
-            Ok(true) => loaded += 1,
-            Ok(false) => eprintln!("rarog-shell: subresource {} was discarded", index + 1),
-            Err(error) => {
-                view.cancel_document_subresource(id);
-                eprintln!("rarog-shell: subresource {} failed: {error}", index + 1);
-            }
-        }
+    let mut load = DocumentLoad::default();
+    let mut next = Some(NetworkJob::Document(start.into_parts().0));
+    while let Some(job) = next {
+        next = load.complete(view, transport.fetch(job), viewport)?;
     }
-
-    Ok((loaded, discovered))
+    Ok((load.loaded, load.discovered))
 }
 
 fn decode_png(kind: &str, input: &[u8], limits: ImageResourceLimits) -> Option<DecodedImage> {
@@ -530,7 +658,9 @@ fn decode_png(kind: &str, input: &[u8], limits: ImageResourceLimits) -> Option<D
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpNetwork, PageAction, agent, decode_png, form_edit, render_document};
+    use super::{
+        HttpNetwork, NetworkTransport, PageAction, agent, decode_png, form_edit, render_document,
+    };
     use rarog_fetch::{
         CredentialsMode, FetchErrorKind, FetchLimits, FetchRequest, NetworkCapability, NetworkPoll,
     };
@@ -652,7 +782,7 @@ mod tests {
         let page = render_document(
             &format!("{url}/index.html"),
             None,
-            &mut HttpNetwork::new(agent(None)),
+            &mut NetworkTransport::with_agent(agent(None)).unwrap(),
         )
         .unwrap();
         assert_eq!((page.loaded, page.discovered), (2, 3));
@@ -709,7 +839,7 @@ mod tests {
         let page = render_document(
             &format!("{url}/catalog/index.html"),
             Some(PageAction::FollowLink("details".into())),
-            &mut HttpNetwork::new(agent(None)),
+            &mut NetworkTransport::with_agent(agent(None)).unwrap(),
         )
         .unwrap();
         assert_eq!((page.loaded, page.discovered), (2, 2));
@@ -751,7 +881,7 @@ mod tests {
         let page = render_document(
             &format!("{url}/index.html"),
             Some(PageAction::ClickLink(Point { x: 82.0, y: 12.0 })),
-            &mut HttpNetwork::new(agent(None)),
+            &mut NetworkTransport::with_agent(agent(None)).unwrap(),
         )
         .unwrap();
         assert_eq!((page.loaded, page.discovered), (1, 1));
@@ -796,7 +926,7 @@ mod tests {
                 text: "A B+café&?~%\r\n!".into(),
                 point: Point { x: 30.0, y: 29.0 },
             }),
-            &mut HttpNetwork::new(agent(None)),
+            &mut NetworkTransport::with_agent(agent(None)).unwrap(),
         )
         .unwrap();
         assert_eq!((page.loaded, page.discovered), (1, 1));
@@ -822,7 +952,7 @@ mod tests {
                 edits: vec![form_edit("ArrowLeft").unwrap()],
                 submit: false,
             }),
-            &mut HttpNetwork::new(agent(None)),
+            &mut NetworkTransport::with_agent(agent(None)).unwrap(),
         )
         .unwrap();
         let mut ppm = page.ppm.splitn(4, |&byte| byte == b'\n');
@@ -898,7 +1028,7 @@ mod tests {
                     .into(),
                 submit: true,
             }),
-            &mut HttpNetwork::new(agent(None)),
+            &mut NetworkTransport::with_agent(agent(None)).unwrap(),
         )
         .unwrap();
         assert_eq!((page.loaded, page.discovered), (1, 1));
@@ -906,6 +1036,119 @@ mod tests {
         assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 255, 0]));
         assert!(!pixels.chunks_exact(3).any(|pixel| pixel == [255, 0, 0]));
         assert_eq!(server.join().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn window_worker_keeps_edited_source_on_failed_submit_and_loads_retry() {
+        use super::{DocumentLoad, NetworkJob, keyboard_press, mouse_event, spawn_worker};
+        use rarog_engine::{
+            Engine, FormInputOutcome, NavigationRequest, NavigationStartOutcome, RenderOptions,
+            View, ViewOptions,
+        };
+        use rarog_platform::{PlatformInputEvent, PointerAction, TextInputEvent};
+        use std::sync::mpsc::channel;
+
+        const QUERY: &str = "/results?q=%C3%A9+%26+snow";
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/index",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=/source.css><form action=/results><input name=q><button>Find</button></form>",
+            },
+            Reply {
+                path: "/source.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"body{margin:0} input{display:block;width:120px;height:20px;background:silver} button{display:block;height:24px;background:red}",
+            },
+            Reply {
+                path: QUERY,
+                status: "302 Found",
+                headers: "Location: /unsupported\r\nContent-Type: text/html; charset=utf-8",
+                body: b"",
+            },
+            Reply {
+                path: QUERY,
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=/destination.css><p>Results</p>",
+            },
+            Reply {
+                path: "/destination.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p{width:24px;height:24px;background:lime}",
+            },
+        ]);
+        let (replies, receiver) = channel();
+        let jobs = spawn_worker(
+            || NetworkTransport::with_agent(agent(None)),
+            move |reply| replies.send(reply).is_ok(),
+        )
+        .unwrap();
+        let viewport = RenderOptions::default().viewport;
+        let mut loader = DocumentLoad::default();
+        let mut drive = |view: &mut View, first: NetworkJob| {
+            let mut next = Some(first);
+            while let Some(job) = next {
+                jobs.try_send(job).unwrap();
+                let reply = receiver
+                    .recv_timeout(Duration::from_secs(8))
+                    .unwrap()
+                    .unwrap();
+                next = loader.complete(view, reply, viewport)?;
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let engine = Engine::builder().build().unwrap();
+        let mut view = engine.create_view(ViewOptions::default()).unwrap();
+        let NavigationStartOutcome::Started(start) = view
+            .begin_navigation(NavigationRequest::new(format!("{url}/index")))
+            .unwrap()
+        else {
+            panic!("expected initial document");
+        };
+        drive(&mut view, NetworkJob::Document(start.into_parts().0)).unwrap();
+        let source = view.render(viewport).unwrap().framebuffer.stable_hash64();
+        let point = Point { x: 8.0, y: 8.0 };
+        view.handle_form_input(&mouse_event(PointerAction::Down, point))
+            .unwrap();
+        view.handle_form_input(&mouse_event(PointerAction::Up, point))
+            .unwrap();
+        assert_eq!(
+            view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+                text: "é & snow".into(),
+            }))
+            .unwrap(),
+            FormInputOutcome::ValueChanged
+        );
+        let edited = view.render(viewport).unwrap().framebuffer.stable_hash64();
+        assert_ne!(edited, source);
+        let enter = keyboard_press("Enter", false).unwrap();
+        for succeeds in [false, true] {
+            let FormInputOutcome::Submission(NavigationStartOutcome::Started(start)) =
+                view.handle_form_input(&enter).unwrap()
+            else {
+                panic!("expected form submission");
+            };
+            assert_eq!(
+                drive(&mut view, NetworkJob::Document(start.into_parts().0)).is_ok(),
+                succeeds
+            );
+            if !succeeds {
+                assert_eq!(view.focused_form_text_value(), Some("é & snow"));
+                assert_eq!(
+                    view.render(viewport).unwrap().framebuffer.stable_hash64(),
+                    edited
+                );
+            }
+        }
+        let final_frame = view.render(viewport).unwrap();
+        let rgba = final_frame.framebuffer.to_rgba8();
+        assert!(rgba.chunks_exact(4).any(|pixel| pixel == [0, 255, 0, 255]));
+        assert!(!rgba.chunks_exact(4).any(|pixel| pixel == [255, 0, 0, 255]));
+        assert_eq!(server.join().unwrap().len(), 5);
     }
 
     #[test]

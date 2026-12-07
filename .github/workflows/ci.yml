@@ -142,7 +142,7 @@ jobs:
       - name: Test adapter
         run: cargo test --locked -p rarog-script-spidermonkey --features spidermonkey
       - name: Qualify deferred document script over HTTP
-        run: cargo test --locked -p rarog-shell --features spidermonkey-qualification --bin rarog-shell
+        run: cargo test --locked -p rarog-shell --features spidermonkey-qualification --lib
 
   spidermonkey-windows:
     name: SpiderMonkey Windows
@@ -167,7 +167,7 @@ jobs:
       - name: Test adapter
         run: cargo test --locked -p rarog-script-spidermonkey --features spidermonkey
       - name: Qualify deferred document script over HTTP
-        run: cargo test --locked -p rarog-shell --features spidermonkey-qualification --bin rarog-shell
+        run: cargo test --locked -p rarog-shell --features spidermonkey-qualification --lib
 
   verify:
     name: Verify

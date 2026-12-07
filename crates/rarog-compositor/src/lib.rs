@@ -413,22 +413,22 @@ impl FramePlanner {
         }
 
         let surface_rect = size.rect();
-        let (update_kind, frame_cause, frame_damage) = match self.presented {
-            None => (
+        let (update_kind, frame_cause, frame_damage) = match (self.presented, cause) {
+            (None, _) | (_, FrameCause::Initial) => (
                 FrameUpdateKind::Full,
                 FrameCause::Initial,
                 vec![surface_rect],
             ),
-            Some(presented) if presented.size != size => (
+            (Some(presented), _) if presented.size != size => (
                 FrameUpdateKind::Full,
                 FrameCause::Resize,
                 vec![surface_rect],
             ),
-            Some(_) if normalized_damage.is_empty() => return Ok(FrameDecision::Noop),
-            Some(_) if normalized_damage.len() == 1 && normalized_damage[0] == surface_rect => {
+            _ if normalized_damage.is_empty() => return Ok(FrameDecision::Noop),
+            _ if normalized_damage.len() == 1 && normalized_damage[0] == surface_rect => {
                 (FrameUpdateKind::Full, cause, normalized_damage)
             }
-            Some(_) => (FrameUpdateKind::Partial, cause, normalized_damage),
+            _ => (FrameUpdateKind::Partial, cause, normalized_damage),
         };
 
         let id = self.allocate_frame_id()?;
@@ -1325,6 +1325,26 @@ mod tests {
                 .unwrap(),
             FrameDecision::Noop
         );
+    }
+
+    #[test]
+    fn new_document_repaints_even_when_its_revision_and_size_match() {
+        let mut planner = FramePlanner::new(surface());
+        let previous = complete_initial(&mut planner);
+        let FrameDecision::Submit(plan) = planner
+            .plan(
+                size(),
+                DisplayListRevision::new(1),
+                &empty_damage(),
+                FrameCause::Initial,
+            )
+            .unwrap()
+        else {
+            panic!("expected full repaint for the replacement document");
+        };
+        assert_ne!(plan.id(), previous);
+        assert_eq!(plan.update_kind(), FrameUpdateKind::Full);
+        assert_eq!(plan.damage(), &[size().rect()]);
     }
 
     #[test]

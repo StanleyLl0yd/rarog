@@ -155,7 +155,7 @@ The first reference browser, **Zorya Browser**, is also planned for Windows firs
 - `rarog-platform-windows` — safe Windows-specific font, input, IME, clipboard, Site/Storage process lifecycle, media and UI Automation accessibility adapters
 - `rarog-platform-windows-native` — isolated low-level Win32 process creation/mitigation/Job Object and native adapter boundary
 - `rarog-engine` — rendering, persistent incremental session, accessibility derivation, event-loop bridge, observability and embedder boundary
-- `rarog-shell` — minimal CLI test shell
+- `rarog-shell` — CLI test shell and Windows GPU window
 
 See `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, the milestone backlog/exit documents under `docs/`, and `docs/adr/`.
 
@@ -178,6 +178,8 @@ Use `--edit TEXT X Y` to focus the painted text input at `X Y`, append `TEXT` to
 Both modes accept editing steps after the coordinates. Use `ArrowLeft` and `ArrowRight` to move the caret, `Shift+ArrowLeft` and `Shift+ArrowRight` to extend the highlight, `Backspace` to delete, and `Text=TEXT` to commit more text. For example, `--edit 'abc' 10 8 ArrowLeft Shift+ArrowLeft Text=x` selects `b` and replaces it with `x`.
 
 Use `Click=X,Y` to place the caret and `Drag=X1,Y1,X2,Y2` to select text using viewport coordinates from the field's rendered frame.
+
+On Windows, open a network document in the GPU window with `cargo run --locked -p rarog-shell --bin rarog-window -- --url URL`. In a supported same-origin GET form, click the painted text field, edit the value, and press Enter to display the result. The window also accepts a local HTML file path.
 
 ## Development checks
 
