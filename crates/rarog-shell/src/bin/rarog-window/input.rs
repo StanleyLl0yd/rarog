@@ -96,6 +96,7 @@ impl WindowInput {
             Key::Named(NamedKey::ArrowRight) => Some("ArrowRight"),
             Key::Named(NamedKey::Backspace) => Some("Backspace"),
             Key::Named(NamedKey::Enter) => Some("Enter"),
+            Key::Named(NamedKey::Tab) => Some("Tab"),
             _ => None,
         };
         if let Some(name) = name {
@@ -163,6 +164,20 @@ fn commit(text: &str) -> Option<PlatformInputEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_preserves_shift_and_ignores_the_translated_tab_character() {
+        let mut input = WindowInput::default();
+        input.modifiers.shift = true;
+        assert!(matches!(
+            input.key(&Key::Named(NamedKey::Tab), ElementState::Pressed, false, Some("\t")),
+            Some(PlatformInputEvent::Keyboard(KeyboardInputEvent {
+                key: KeyValue::Named(name),
+                modifiers: ModifierState { shift: true, .. },
+                ..
+            })) if name == "Tab"
+        ));
+    }
 
     #[test]
     fn editing_keys_and_printable_text_use_distinct_input_events() {

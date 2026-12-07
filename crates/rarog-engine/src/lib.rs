@@ -360,6 +360,30 @@ pub(crate) struct FormTextPaint {
     horizontal_offset: Option<i32>,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct ControlPresentation {
+    form_text: Option<FormTextPaint>,
+    focus: Option<NodeId>,
+}
+
+fn focus_box(fragment: &rarog_layout::Fragment) -> bool {
+    let rect = fragment.boxes.border_box;
+    fragment.kind == rarog_layout::FragmentKind::Box
+        && rect.size.width > 0.0
+        && rect.size.height > 0.0
+        && rect.origin.x + rect.size.width > 0.0
+        && rect.origin.y + rect.size.height > 0.0
+}
+
+fn focused_fragment(
+    tree: &rarog_layout::FragmentTree,
+    node: NodeId,
+) -> Option<&rarog_layout::Fragment> {
+    rarog_layout::fragments_for_dom(tree, node)
+        .into_iter()
+        .find(|fragment| focus_box(fragment))
+}
+
 pub struct RenderSession {
     options: RenderOptions,
     limits: RenderLimits,
@@ -376,7 +400,7 @@ pub struct RenderSession {
     image_decodes: ImageDecodeQueue,
     linked_stylesheets: BTreeMap<NodeId, String>,
     document_images: BTreeMap<NodeId, ImageResourceRef>,
-    form_text_paint: Option<FormTextPaint>,
+    controls: ControlPresentation,
     form_text_rasterizer: Option<ControlTextRasterizer>,
     form_text_image: Option<ImageResourceId>,
     pending_image_refreshes: BTreeMap<ImageResourceId, ImageResourceRef>,
@@ -417,7 +441,7 @@ impl RenderSession {
             image_decodes: ImageDecodeQueue::default(),
             linked_stylesheets: BTreeMap::new(),
             document_images: BTreeMap::new(),
-            form_text_paint: None,
+            controls: ControlPresentation::default(),
             form_text_rasterizer: None,
             form_text_image: None,
             pending_image_refreshes: BTreeMap::new(),
@@ -599,13 +623,13 @@ impl RenderSession {
     }
 
     pub(crate) fn resize_render_state(&mut self, viewport: Size) -> Result<(), RenderError> {
-        self.resize_render_state_with_form_text(viewport, self.form_text_paint.clone())
+        self.resize_render_state_with_controls(viewport, self.controls.clone())
     }
 
-    fn resize_render_state_with_form_text(
+    fn resize_render_state_with_controls(
         &mut self,
         viewport: Size,
-        form_text: Option<FormTextPaint>,
+        controls: ControlPresentation,
     ) -> Result<(), RenderError> {
         validate_viewport_size(viewport)?;
         validate_document_limits(&self.document, self.limits)?;
@@ -638,7 +662,7 @@ impl RenderSession {
         validate_layout_limits(&layout, self.limits)?;
 
         let stage_started = Instant::now();
-        let control_fragment = form_text.as_ref().and_then(|text| {
+        let control_fragment = controls.form_text.as_ref().and_then(|text| {
             fragment_for_dom(&layout.fragments, text.node).map(|fragment| (text, fragment))
         });
         let control_image = if let Some((text, control)) = control_fragment {
@@ -665,7 +689,7 @@ impl RenderSession {
             None
         };
         let frame = (|| {
-            let display_list =
+            let mut display_list =
                 build_display_list_with_positioned_images(&layout.fragments, |fragment| {
                     if let Some((id, image, rect)) = control_image {
                         if id == fragment.id {
@@ -675,6 +699,12 @@ impl RenderSession {
                     let image = *self.document_images.get(&fragment.dom_node?)?;
                     Some((image, fragment.boxes.content_box))
                 });
+            if let Some(fragment) = controls
+                .focus
+                .and_then(|node| focused_fragment(&layout.fragments, node))
+            {
+                display_list.append_focus_ring(fragment);
+            }
             validate_display_list_limits(&display_list, self.limits)?;
             let damage = DamageRegion::between(Some(&self.display_list), &display_list);
             let revision = next_display_list_revision(
@@ -725,7 +755,7 @@ impl RenderSession {
             self.image_resources.remove(id);
         }
         self.form_text_image = control_image.map(|(_, image, _)| image.id());
-        self.form_text_paint = form_text;
+        self.controls = controls;
         self.pending_image_refreshes.clear();
         self.dirty = DirtyState::clean_at(generation);
         self.observability = RenderObservability {
@@ -751,7 +781,7 @@ impl RenderSession {
 
     fn update_render_state(
         &mut self,
-        form_text: Option<FormTextPaint>,
+        controls: ControlPresentation,
     ) -> Result<IncrementalReport, RenderError> {
         validate_document_limits(&self.document, self.limits)?;
         let update_started = Instant::now();
@@ -773,13 +803,14 @@ impl RenderSession {
         let no_document_updates =
             !mutation_history_lost && (mutations.is_empty() || dirty_nodes == 0);
 
-        if self.form_text_paint != form_text
+        if self.controls != controls
             || (!no_document_updates
                 && (!self.linked_stylesheets.is_empty()
                     || !self.document_images.is_empty()
-                    || form_text.is_some()))
+                    || controls.form_text.is_some()
+                    || controls.focus.is_some()))
         {
-            self.resize_render_state_with_form_text(self.options.viewport, form_text)?;
+            self.resize_render_state_with_controls(self.options.viewport, controls)?;
             return Ok(IncrementalReport {
                 mode: IncrementalMode::FullRebuild,
                 from_generation,

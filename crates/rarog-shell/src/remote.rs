@@ -1244,6 +1244,119 @@ mod tests {
     }
 
     #[test]
+    fn window_worker_navigates_a_form_and_link_using_only_the_keyboard() {
+        use super::{DocumentLoad, NetworkJob, keyboard_press, spawn_worker};
+        use rarog_engine::{Engine, NavigationRequest, NavigationStartOutcome, View, ViewOptions};
+        use rarog_platform::{PlatformInputEvent, TextInputEvent};
+        use rarog_types::Size;
+        use std::sync::mpsc::channel;
+
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/index",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><style>body{margin:0} a,input,button{display:block;width:120px;height:20px;background:silver}</style><a href=/info>Details</a><a tabindex=-1 href=/unexpected>Skip</a><a inert href=/unexpected>Inert</a><form action=/results><input name=q required><button disabled>Disabled</button><button name=view value=details>Find</button></form>",
+            },
+            Reply {
+                path: "/results?q=%C3%A9+snow&view=details",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><style>a{display:block;width:120px;height:20px;background:lime}</style><a href=/details>Next</a>",
+            },
+            Reply {
+                path: "/details",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><style>p{width:24px;height:24px;background:fuchsia}</style><p>Details</p>",
+            },
+        ]);
+        let (deliver, receiver) = channel();
+        let jobs = spawn_worker(
+            || NetworkTransport::with_agent(agent(None)),
+            move |reply| deliver.send(reply).is_ok(),
+        )
+        .unwrap();
+        let viewport = Size {
+            width: 140.0,
+            height: 95.0,
+        };
+        let mut loader = DocumentLoad::default();
+        let mut drive = |view: &mut View, first| {
+            let mut next = Some(first);
+            while let Some(job) = next {
+                jobs.try_send(job).unwrap();
+                let reply = receiver
+                    .recv_timeout(Duration::from_secs(8))
+                    .unwrap()
+                    .unwrap();
+                next = loader.complete(view, reply, viewport).unwrap();
+            }
+        };
+        let engine = Engine::builder().build().unwrap();
+        let mut view = engine.create_view(ViewOptions::default()).unwrap();
+        let NavigationStartOutcome::Started(start) = view
+            .begin_navigation(NavigationRequest::new(format!("{url}/index")))
+            .unwrap()
+        else {
+            panic!("expected initial navigation");
+        };
+        drive(&mut view, NetworkJob::Document(start.into_parts().0));
+        let source = view.render(viewport).unwrap().framebuffer.stable_hash64();
+        let tab = keyboard_press("Tab", false).unwrap();
+        let back = keyboard_press("Tab", true).unwrap();
+        let enter = keyboard_press("Enter", false).unwrap();
+        assert_eq!(view.handle_document_input(&tab).unwrap(), None);
+        let focused = view.render(viewport).unwrap().framebuffer.to_rgba8();
+        assert_eq!(&focused[..4], &[0, 0, 0, 255]);
+        assert_eq!(&focused[4 * 141..4 * 142], &[255, 255, 255, 255]);
+        assert_ne!(
+            view.render(viewport).unwrap().framebuffer.stable_hash64(),
+            source
+        );
+        assert_eq!(view.handle_document_input(&back).unwrap(), None);
+        view.render(viewport).unwrap();
+        assert!(view.root_scroll_offset().y > 0.0);
+        assert_eq!(view.handle_document_input(&tab).unwrap(), None);
+        view.render(viewport).unwrap();
+        assert_eq!(view.root_scroll_offset().y, 0.0);
+
+        assert_eq!(view.handle_document_input(&tab).unwrap(), None);
+        assert_eq!(view.focused_form_text_value(), Some(""));
+        view.handle_document_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+            text: "é snow".into(),
+        }))
+        .unwrap();
+        assert_eq!(view.focused_form_text_value(), Some("é snow"));
+        assert_eq!(view.handle_document_input(&tab).unwrap(), None);
+        assert_eq!(view.focused_form_text_value(), None);
+        view.render(viewport).unwrap();
+        assert!(view.root_scroll_offset().y > 0.0);
+        let Some(NavigationStartOutcome::Started(start)) =
+            view.handle_document_input(&enter).unwrap()
+        else {
+            panic!("expected keyboard submission from the enabled button");
+        };
+        drive(&mut view, NetworkJob::Document(start.into_parts().0));
+        view.render(viewport).unwrap();
+        assert_eq!(view.handle_document_input(&enter).unwrap(), None);
+        assert_eq!(view.handle_document_input(&tab).unwrap(), None);
+        let Some(NavigationStartOutcome::Started(start)) =
+            view.handle_document_input(&enter).unwrap()
+        else {
+            panic!("expected keyboard activation of the result link");
+        };
+        drive(&mut view, NetworkJob::Document(start.into_parts().0));
+        let frame = view.render(viewport).unwrap().framebuffer.to_rgba8();
+        assert!(
+            frame
+                .chunks_exact(4)
+                .any(|pixel| pixel == [255, 0, 255, 255])
+        );
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    #[test]
     fn http_transport_omits_explicit_credentials_and_bounds_response_reads() {
         let (url, server) = serve(vec![
             Reply {

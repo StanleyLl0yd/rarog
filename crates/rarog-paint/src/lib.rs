@@ -8,6 +8,7 @@ mod control_text;
 pub use control_text::{ControlTextRasterizer, ControlTextSelection};
 
 pub const MAX_FRAMEBUFFER_PIXELS: u64 = 67_108_864;
+const FOCUS_RING_SLOTS: std::ops::Range<u8> = 6..14;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DisplayItemId {
@@ -227,6 +228,35 @@ impl fmt::Display for DisplayListError {
 impl std::error::Error for DisplayListError {}
 
 impl DisplayList {
+    /// Paint a two-tone focus indicator inside the target's border box.
+    pub fn append_focus_ring(&mut self, fragment: &Fragment) {
+        let rect = fragment.boxes.border_box;
+        let thickness = 1.0_f32
+            .min(rect.size.width / 4.0)
+            .min(rect.size.height / 4.0);
+        let mut slot = FOCUS_RING_SLOTS.start;
+        for (inset, color) in [(0.0, Color::BLACK), (thickness, Color::WHITE)] {
+            let x = rect.origin.x + inset;
+            let y = rect.origin.y + inset;
+            let width = rect.size.width - 2.0 * inset;
+            let height = rect.size.height - 2.0 * inset;
+            for edge in [
+                Rect::new(x, y, width, thickness),
+                Rect::new(x, y + height - thickness, width, thickness),
+                Rect::new(x, y + thickness, thickness, height - 2.0 * thickness),
+                Rect::new(
+                    x + width - thickness,
+                    y + thickness,
+                    thickness,
+                    height - 2.0 * thickness,
+                ),
+            ] {
+                push_fill(self, item_id(fragment, slot), edge, color);
+                slot += 1;
+            }
+        }
+    }
+
     pub fn try_from_parts(
         command_ids: Vec<DisplayItemId>,
         commands: Vec<DisplayCommand>,
@@ -1134,7 +1164,7 @@ impl Framebuffer {
         });
     }
 
-    /// Return the topmost display item that contributed color at this framebuffer point.
+    /// Return the topmost content item that contributed color at this framebuffer point.
     pub fn painted_item_at(
         &self,
         list: &DisplayList,
@@ -1154,6 +1184,9 @@ impl Framebuffer {
         let clip = Rect::new(0.0, 0.0, self.width as f32, self.height as f32);
         let mut hit = None;
         visit_effective_paint(list, translation, Some(clip), |id, item| {
+            if FOCUS_RING_SLOTS.contains(&id.slot) {
+                return;
+            }
             let Some(bounds) = item.bounds else {
                 return;
             };

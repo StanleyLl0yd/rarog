@@ -55,7 +55,7 @@ impl View {
         self.set_form_text_focus(target)
     }
 
-    fn set_form_text_focus(&mut self, target: Option<(NodeId, String)>) -> bool {
+    pub(super) fn set_form_text_focus(&mut self, target: Option<(NodeId, String)>) -> bool {
         let was_focused = self
             .form_text_input
             .as_ref()
@@ -97,17 +97,50 @@ impl View {
         Some(&self.focused_form_input()?.value)
     }
 
-    /// Route form editing, Enter submission, and primary mouse activation.
+    /// Route keyboard focus, form editing, and link or form activation.
     pub fn handle_document_input(
         &mut self,
         event: &PlatformInputEvent,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        if let PlatformInputEvent::Keyboard(key) = event {
+            if key.state == KeyState::Pressed
+                && !key.modifiers.control
+                && !key.modifiers.alt
+                && !key.modifiers.meta
+            {
+                if matches!(&key.key, KeyValue::Named(name) if name == "Tab") {
+                    self.move_keyboard_focus(key.modifiers.shift);
+                    return Ok(None);
+                }
+                if matches!(&key.key, KeyValue::Named(name) if name == "Enter")
+                    && !key.repeat
+                    && !key.modifiers.shift
+                    && self.keyboard_focus.is_some()
+                    && self.focused_form_input().is_none()
+                {
+                    return self.activate_keyboard_focus();
+                }
+            }
+        }
         let form_dragging = |view: &Self| {
             view.form_text_input
                 .as_ref()
                 .is_some_and(|input| input.drag.is_some())
         };
         let was_dragging = form_dragging(self);
+        if let PlatformInputEvent::Pointer(pointer) = event {
+            if !was_dragging
+                && pointer.kind == PointerKind::Mouse
+                && pointer.action == PointerAction::Down
+                && pointer.button == Some(PointerButton::Primary)
+                && pointer.buttons.contains(PointerButtons::PRIMARY)
+                && pointer.validate().is_ok()
+                && self.keyboard_focus.take().is_some()
+            {
+                self.set_form_text_focus(None);
+                self.request_frame(FrameCause::SceneChange);
+            }
+        }
         let outcome = self.handle_form_input(event)?;
         if let PlatformInputEvent::Pointer(pointer) = event {
             if was_dragging || form_dragging(self) {
@@ -283,7 +316,7 @@ impl View {
 
     fn painted_form_caret(&self, node: NodeId, value: &str, x: f32) -> Option<(usize, i32)> {
         let session = self.painted_session()?;
-        let (selection, horizontal_offset) = if let Some(paint) = &session.form_text_paint {
+        let (selection, horizontal_offset) = if let Some(paint) = &session.controls.form_text {
             if paint.node != node || paint.value != value {
                 return None;
             }
@@ -323,8 +356,12 @@ impl View {
 
     fn form_text_focus_target(&self, point: Point) -> Option<(NodeId, String)> {
         self.document_url()?;
-        let document = self.session.as_ref()?.document();
         let (node, element) = self.painted_activation_path(point)?.next()?;
+        self.form_text_target(node, element)
+    }
+
+    fn form_text_target(&self, node: NodeId, element: &ElementData) -> Option<(NodeId, String)> {
+        let document = self.session.as_ref()?.document();
         if !is_editable_text_input(document, node, element)
             || !html_ancestor_path(document, node)
                 .any(|(_, ancestor)| ancestor.tag_name.as_str() == "form")
@@ -334,6 +371,31 @@ impl View {
         let default = element.attributes.get("value").map_or("", String::as_str);
         let value = sanitize_text_input(default)?;
         Some((node, value))
+    }
+
+    pub(super) fn keyboard_text_target(
+        &self,
+        node: NodeId,
+        element: &ElementData,
+    ) -> Option<(NodeId, String)> {
+        if self
+            .form_text_input
+            .as_ref()
+            .is_some_and(|input| input.node != node)
+        {
+            return None;
+        }
+        self.form_text_target(node, element)
+    }
+
+    pub(super) fn keyboard_text_position(&self) -> Option<NodeId> {
+        self.focused_form_input().map(|input| input.node)
+    }
+
+    pub(super) fn cancel_text_drag(&mut self) {
+        if let Some(input) = &mut self.form_text_input {
+            input.drag = None;
+        }
     }
 
     fn focused_form_input(&self) -> Option<&FormTextInput> {

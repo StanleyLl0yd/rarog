@@ -50,7 +50,7 @@ impl View {
         })
     }
 
-    fn pointer_activation_url(&self, node: NodeId) -> Option<WebUrl> {
+    pub(super) fn activation_url(&self, node: NodeId) -> Option<WebUrl> {
         let document = self.session.as_ref()?.document();
         let mut path = html_ancestor_path(document, node);
         let (id, element) = path.next()?;
@@ -114,8 +114,7 @@ impl View {
                     return Ok(None);
                 };
                 if !held && self.painted_target_at(point).as_ref() == Some(&press.target) {
-                    return self
-                        .begin_user_navigation(self.pointer_activation_url(press.target.node));
+                    return self.begin_user_navigation(self.activation_url(press.target.node));
                 }
             }
             PointerAction::Cancel | PointerAction::Leave => self.cancel_pointer_activation(),

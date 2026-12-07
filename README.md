@@ -179,7 +179,7 @@ Both modes accept editing steps after the coordinates. Use `ArrowLeft` and `Arro
 
 Use `Click=X,Y` to place the caret and `Drag=X1,Y1,X2,Y2` to select text using viewport coordinates from the field's rendered frame.
 
-On Windows, open a network document in the GPU window with `cargo run --locked -p rarog-shell --bin rarog-window -- --url URL`. Click a supported same-origin link to display its destination. In a supported same-origin GET form, click the painted text field, edit the value, and click a submit button or press Enter to display the result. The window also accepts a local HTML file path.
+On Windows, open a network document in the GPU window with `cargo run --locked -p rarog-shell --bin rarog-window -- --url URL`. Use Tab and Shift+Tab to move the visible focus among links and supported form controls. Edit the focused text field and press Enter to follow a link or submit a supported same-origin GET form. Mouse navigation and editing are also available. The window accepts a local HTML file path.
 
 For controlled script qualification on Windows, build with the same attested SpiderMonkey archive policy as CI. `--deferred-script` runs one eligible same-origin external classic `defer` script after the ordinary resources. The script can update `document.documentElement.className`. Script evaluation is disabled by default.
 

@@ -1,8 +1,8 @@
 use super::{
-    DEFAULT_MAX_CSS_RULES, DEFAULT_MAX_DISPLAY_COMMANDS, DEFAULT_MAX_DOM_DEPTH,
-    DEFAULT_MAX_DOM_NODES, DEFAULT_MAX_FRAGMENTS, DEFAULT_MAX_TEXT_SCALARS, ImageDecodeCompletion,
-    IncrementalReport, RenderError, RenderLimits, RenderObservability, RenderOptions,
-    RenderSession, validate_viewport_size,
+    ControlPresentation, DEFAULT_MAX_CSS_RULES, DEFAULT_MAX_DISPLAY_COMMANDS,
+    DEFAULT_MAX_DOM_DEPTH, DEFAULT_MAX_DOM_NODES, DEFAULT_MAX_FRAGMENTS, DEFAULT_MAX_TEXT_SCALARS,
+    ImageDecodeCompletion, IncrementalReport, RenderError, RenderLimits, RenderObservability,
+    RenderOptions, RenderSession, validate_viewport_size,
 };
 use rarog_compositor::{
     DisplayListRevision, FrameCause, FrameDecision, FramePlanner, FramePlannerError,
@@ -32,6 +32,7 @@ use std::sync::{
 };
 
 mod activation;
+mod focus;
 mod forms;
 mod subresources;
 pub use forms::FormInputOutcome;
@@ -577,6 +578,7 @@ impl Engine {
             document_subresources: subresources::DocumentSubresources::default(),
             form_text_input: None,
             activation_press: None,
+            keyboard_focus: None,
             viewport: None,
             session: None,
             scroll_tree: None,
@@ -624,6 +626,7 @@ pub struct View {
     document_subresources: subresources::DocumentSubresources,
     form_text_input: Option<forms::FormTextInput>,
     activation_press: Option<activation::ActivationPress>,
+    keyboard_focus: Option<focus::KeyboardFocus>,
     viewport: Option<Size>,
     session: Option<RenderSession>,
     scroll_tree: Option<ScrollTree>,
@@ -1231,6 +1234,7 @@ impl View {
         self.session = None;
         self.document_subresources = subresources::DocumentSubresources::default();
         self.form_text_input = None;
+        self.keyboard_focus = None;
         self.cancel_pointer_activation();
         self.scroll_tree = None;
         self.pending_scroll_damage = DamageRegion::default();
@@ -1278,13 +1282,16 @@ impl View {
             self.cancel_pointer_activation();
         }
 
-        let form_text = self.form_text_paint();
+        let controls = ControlPresentation {
+            form_text: self.form_text_paint(),
+            focus: self.keyboard_focus.map(|focus| focus.node),
+        };
         let status = match self.session.as_mut() {
             Some(session) if self.viewport != Some(viewport) => {
-                session.resize_with_form_text(viewport, form_text)?;
+                session.resize_with_controls(viewport, controls)?;
                 FrameStatus::ViewportRebuild
             }
-            Some(session) => FrameStatus::Incremental(session.update_with_form_text(form_text)?),
+            Some(session) => FrameStatus::Incremental(session.update_with_controls(controls)?),
             None => {
                 let loaded = self.loaded.as_ref().ok_or(EngineError::NoDocumentLoaded)?;
                 self.session = Some(RenderSession::new_with_limits(
@@ -1336,6 +1343,7 @@ impl View {
             }
         }
 
+        self.reveal_keyboard_focus(viewport)?;
         let scroll_offset = self.root_scroll_offset();
         let viewport_translation = Point {
             x: -scroll_offset.x,

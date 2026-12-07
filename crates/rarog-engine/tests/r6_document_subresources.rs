@@ -391,6 +391,44 @@ fn document_link_activation_requires_the_same_pointer_anchor_and_frame() {
 }
 
 #[test]
+fn keyboard_tabindex_order_preserves_host_navigation_policy() {
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(
+        &mut view,
+        "<!doctype html><style>a{display:block;width:60px;height:20px;background:red}</style>
+         <a href=/ordinary.html>Ordinary</a><a tabindex=2 href=/second.html>Second</a>
+         <a tabindex=1 href=/denied.html>First</a>",
+    );
+    let key = |name| {
+        PlatformInputEvent::Keyboard(KeyboardInputEvent {
+            state: KeyState::Pressed,
+            physical_key: PhysicalKey::code(name).unwrap(),
+            key: KeyValue::named(name).unwrap(),
+            repeat: false,
+            modifiers: ModifierState::default(),
+        })
+    };
+    let (previous, _) = navigate(&mut view, URL);
+    assert_eq!(view.handle_document_input(&key("Tab")).unwrap(), None);
+    assert_eq!(
+        view.handle_document_input(&key("Enter")).unwrap(),
+        Some(NavigationStartOutcome::Blocked)
+    );
+    assert_eq!(view.pending_navigation(), Some(previous));
+    assert_eq!(view.handle_document_input(&key("Tab")).unwrap(), None);
+    let Some(NavigationStartOutcome::Started(start)) =
+        view.handle_document_input(&key("Enter")).unwrap()
+    else {
+        panic!("expected the second positive tabindex target");
+    };
+    assert_eq!(start.superseded(), Some(previous));
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/second.html"
+    );
+}
+
+#[test]
 fn painted_link_navigation_does_not_pass_through_a_painted_sibling() {
     let mut view = new_view(ResourceBudget::default());
     commit_fixture(
@@ -412,6 +450,21 @@ fn painted_link_navigation_does_not_pass_through_a_painted_sibling() {
             .is_none()
     );
     assert!(view.pending_navigation().is_none());
+    let tab = PlatformInputEvent::Keyboard(KeyboardInputEvent {
+        state: KeyState::Pressed,
+        physical_key: PhysicalKey::code("Tab").unwrap(),
+        key: KeyValue::named("Tab").unwrap(),
+        repeat: false,
+        modifiers: ModifierState::default(),
+    });
+    assert_eq!(view.handle_document_input(&tab).unwrap(), None);
+    let focused = view.render(VIEWPORT).unwrap().framebuffer.to_rgba8();
+    assert_eq!(&focused[8 * 4..9 * 4], &[0, 0, 0, 255]);
+    assert!(
+        view.begin_painted_link_navigation(Point { x: 8.0, y: 0.0 })
+            .unwrap()
+            .is_none()
+    );
     let Some(NavigationStartOutcome::Started(start)) = view
         .begin_painted_link_navigation(Point { x: 50.0, y: 10.0 })
         .unwrap()
