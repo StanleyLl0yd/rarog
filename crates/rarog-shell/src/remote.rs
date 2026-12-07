@@ -1039,11 +1039,10 @@ mod tests {
     }
 
     #[test]
-    fn window_worker_keeps_edited_source_on_failed_submit_and_loads_retry() {
+    fn window_worker_keeps_edited_source_on_failed_submit_then_follows_a_link() {
         use super::{DocumentLoad, NetworkJob, keyboard_press, mouse_event, spawn_worker};
         use rarog_engine::{
-            Engine, FormInputOutcome, NavigationRequest, NavigationStartOutcome, RenderOptions,
-            View, ViewOptions,
+            Engine, NavigationRequest, NavigationStartOutcome, RenderOptions, View, ViewOptions,
         };
         use rarog_platform::{PlatformInputEvent, PointerAction, TextInputEvent};
         use std::sync::mpsc::channel;
@@ -1054,7 +1053,7 @@ mod tests {
                 path: "/index",
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8",
-                body: b"<!doctype html><link rel=stylesheet href=/source.css><form action=/results><input name=q><button>Find</button></form>",
+                body: b"<!doctype html><link rel=stylesheet href=/source.css><form action=/results><a href=/unexpected><input name=q></a><button>Find</button></form>",
             },
             Reply {
                 path: "/source.css",
@@ -1072,13 +1071,19 @@ mod tests {
                 path: QUERY,
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8",
-                body: b"<!doctype html><link rel=stylesheet href=/destination.css><p>Results</p>",
+                body: b"<!doctype html><link rel=stylesheet href=/destination.css><p>Results</p><a href=details>Next</a>",
             },
             Reply {
                 path: "/destination.css",
                 status: "200 OK",
                 headers: "Content-Type: text/css",
-                body: b"p{width:24px;height:24px;background:lime}",
+                body: b"body,p{margin:0} p{width:24px;height:24px;background:lime} a{display:block;width:60px;height:20px;background:blue}",
+            },
+            Reply {
+                path: "/details",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><style>p{width:24px;height:24px;background:fuchsia}</style><p>Details</p>",
             },
         ]);
         let (replies, receiver) = channel();
@@ -1112,23 +1117,31 @@ mod tests {
         drive(&mut view, NetworkJob::Document(start.into_parts().0)).unwrap();
         let source = view.render(viewport).unwrap().framebuffer.stable_hash64();
         let point = Point { x: 8.0, y: 8.0 };
-        view.handle_form_input(&mouse_event(PointerAction::Down, point))
-            .unwrap();
-        view.handle_form_input(&mouse_event(PointerAction::Up, point))
-            .unwrap();
         assert_eq!(
-            view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+            view.handle_document_input(&mouse_event(PointerAction::Down, point))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            view.handle_document_input(&mouse_event(PointerAction::Up, point))
+                .unwrap(),
+            None
+        );
+        assert!(view.pending_navigation().is_none());
+        assert_eq!(
+            view.handle_document_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
                 text: "é & snow".into(),
             }))
             .unwrap(),
-            FormInputOutcome::ValueChanged
+            None
         );
+        assert_eq!(view.focused_form_text_value(), Some("é & snow"));
         let edited = view.render(viewport).unwrap().framebuffer.stable_hash64();
         assert_ne!(edited, source);
         let enter = keyboard_press("Enter", false).unwrap();
         for succeeds in [false, true] {
-            let FormInputOutcome::Submission(NavigationStartOutcome::Started(start)) =
-                view.handle_form_input(&enter).unwrap()
+            let Some(NavigationStartOutcome::Started(start)) =
+                view.handle_document_input(&enter).unwrap()
             else {
                 panic!("expected form submission");
             };
@@ -1148,7 +1161,26 @@ mod tests {
         let rgba = final_frame.framebuffer.to_rgba8();
         assert!(rgba.chunks_exact(4).any(|pixel| pixel == [0, 255, 0, 255]));
         assert!(!rgba.chunks_exact(4).any(|pixel| pixel == [255, 0, 0, 255]));
-        assert_eq!(server.join().unwrap().len(), 5);
+        let link = Point { x: 8.0, y: 32.0 };
+        assert_eq!(
+            view.handle_document_input(&mouse_event(PointerAction::Down, link))
+                .unwrap(),
+            None
+        );
+        let Some(NavigationStartOutcome::Started(start)) = view
+            .handle_document_input(&mouse_event(PointerAction::Up, link))
+            .unwrap()
+        else {
+            panic!("expected link navigation");
+        };
+        drive(&mut view, NetworkJob::Document(start.into_parts().0)).unwrap();
+        let rgba = view.render(viewport).unwrap().framebuffer.to_rgba8();
+        assert!(
+            rgba.chunks_exact(4)
+                .any(|pixel| pixel == [255, 0, 255, 255])
+        );
+        assert!(!rgba.chunks_exact(4).any(|pixel| pixel == [0, 255, 0, 255]));
+        assert_eq!(server.join().unwrap().len(), 6);
     }
 
     #[test]

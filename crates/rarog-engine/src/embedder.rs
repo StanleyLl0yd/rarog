@@ -32,6 +32,7 @@ use std::sync::{
 };
 
 mod forms;
+mod links;
 mod subresources;
 pub use forms::FormInputOutcome;
 pub use subresources::{DocumentSubresource, DocumentSubresourceError, DocumentSubresourceId};
@@ -575,6 +576,7 @@ impl Engine {
             pending_navigation: None,
             document_subresources: subresources::DocumentSubresources::default(),
             form_text_input: None,
+            link_press: None,
             viewport: None,
             session: None,
             scroll_tree: None,
@@ -621,6 +623,7 @@ pub struct View {
     pending_navigation: Option<PendingNavigation>,
     document_subresources: subresources::DocumentSubresources,
     form_text_input: Option<forms::FormTextInput>,
+    link_press: Option<links::LinkPress>,
     viewport: Option<Size>,
     session: Option<RenderSession>,
     scroll_tree: Option<ScrollTree>,
@@ -721,6 +724,7 @@ impl View {
         if !delta.changed() {
             return Ok(());
         }
+        self.cancel_link_press();
         let session = self
             .session
             .as_mut()
@@ -849,7 +853,7 @@ impl View {
         &mut self,
         point: Point,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
-        self.begin_user_navigation(self.painted_link_target(point))
+        self.begin_user_navigation(self.painted_link_at(point).map(|link| link.url))
     }
 
     fn begin_user_navigation(
@@ -871,13 +875,6 @@ impl View {
             element.attributes.get("id").map(String::as_str) == Some(element_id)
         })?;
         self.link_target(document, element)
-    }
-
-    fn painted_link_target(&self, point: Point) -> Option<WebUrl> {
-        let (_, anchor) = self
-            .painted_activation_path(point)?
-            .find(|(_, element)| element.tag_name.as_str() == "a")?;
-        self.link_target(self.session.as_ref()?.document(), anchor)
     }
 
     fn painted_activation_path(
@@ -996,6 +993,7 @@ impl View {
         fetch_request.set_destination(FetchRequestDestination::Document);
 
         let navigation = self.allocate_navigation_id()?;
+        self.cancel_link_press();
         let superseded = self
             .pending_navigation
             .replace(PendingNavigation {
@@ -1233,6 +1231,7 @@ impl View {
         self.session = None;
         self.document_subresources = subresources::DocumentSubresources::default();
         self.form_text_input = None;
+        self.link_press = None;
         self.scroll_tree = None;
         self.pending_scroll_damage = DamageRegion::default();
         self.frame_scheduler = FrameScheduler::new();
@@ -1274,6 +1273,9 @@ impl View {
         self.validate_viewport(viewport)?;
         if self.loaded.is_none() {
             return Err(EngineError::NoDocumentLoaded);
+        }
+        if self.viewport != Some(viewport) {
+            self.cancel_link_press();
         }
 
         let form_text = self.form_text_paint();

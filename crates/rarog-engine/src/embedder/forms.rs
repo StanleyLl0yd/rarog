@@ -97,6 +97,31 @@ impl View {
         Some(&self.focused_form_input()?.value)
     }
 
+    /// Route form editing, Enter submission, and primary mouse link clicks.
+    pub fn handle_document_input(
+        &mut self,
+        event: &PlatformInputEvent,
+    ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        let form_dragging = |view: &Self| {
+            view.form_text_input
+                .as_ref()
+                .is_some_and(|input| input.drag.is_some())
+        };
+        let was_dragging = form_dragging(self);
+        let outcome = self.handle_form_input(event)?;
+        if let PlatformInputEvent::Pointer(pointer) = event {
+            if was_dragging || form_dragging(self) {
+                self.cancel_link_press();
+                return Ok(None);
+            }
+            return self.handle_link_pointer(pointer);
+        }
+        Ok(match outcome {
+            FormInputOutcome::Submission(navigation) => Some(navigation),
+            _ => None,
+        })
+    }
+
     /// Handle text-control pointer and editing events or submit its simple GET form.
     pub fn handle_form_input(
         &mut self,

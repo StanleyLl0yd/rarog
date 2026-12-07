@@ -11,8 +11,8 @@ mod windows {
         PresentationStatus, PresentingCompositorWorker, SurfaceId, SurfaceSize,
     };
     use rarog_engine::{
-        BaseUrl, Engine, FormInputOutcome, NavigationRequest, NavigationStartOutcome,
-        RenderOptions, View, ViewOptions,
+        BaseUrl, Engine, NavigationRequest, NavigationStartOutcome, RenderOptions, View,
+        ViewOptions,
     };
     use rarog_platform::PlatformInputEvent;
     use rarog_platform_windows::{
@@ -144,6 +144,7 @@ mod windows {
 
         fn resize(&mut self) {
             self.presented = false;
+            self.view.cancel_link_press();
             self.view.request_frame(FrameCause::Resize);
         }
 
@@ -196,12 +197,15 @@ mod windows {
             let Some(network) = &self.network else {
                 return Ok(());
             };
-            if self.loading || (matches!(&event, PlatformInputEvent::Pointer(_)) && !self.presented)
-            {
+            if self.loading {
                 return Ok(());
             }
-            let outcome = self.view.handle_form_input(&event)?;
-            if let FormInputOutcome::Submission(NavigationStartOutcome::Started(start)) = outcome {
+            if matches!(&event, PlatformInputEvent::Pointer(_)) && !self.presented {
+                self.view.cancel_link_press();
+                return Ok(());
+            }
+            let outcome = self.view.handle_document_input(&event)?;
+            if let Some(NavigationStartOutcome::Started(start)) = outcome {
                 network.try_send(NetworkJob::Document(start.into_parts().0))?;
                 self.loading = true;
                 if let Some(window) = &self.window {
@@ -284,6 +288,7 @@ mod windows {
                 }
                 Ok(PresentationStatus::Deferred) => {
                     self.presented = false;
+                    self.view.cancel_link_press();
                     self.view.discard_frame_request(request_id)?;
                     // This render already consumed its damage. Retry the full frame.
                     self.view.request_frame(FrameCause::Initial);

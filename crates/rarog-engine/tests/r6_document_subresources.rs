@@ -293,6 +293,104 @@ fn painted_link_navigation_requires_the_current_scrolled_frame_and_uses_host_pol
 }
 
 #[test]
+fn document_link_activation_requires_the_same_pointer_anchor_and_frame() {
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(
+        &mut view,
+        "<!doctype html><style>
+            body{margin:0} a{display:block;width:60px;height:20px;background:red}
+            div{height:160px}</style>
+         <a href='details.html'>First</a><a href='details.html'>Second</a>
+         <a href='denied.html'>Denied</a><div></div>",
+    );
+    let first = Point { x: 8.0, y: 8.0 };
+    let second = Point { x: 8.0, y: 28.0 };
+    let denied = Point { x: 8.0, y: 48.0 };
+    let send = |view: &mut View, action, point: Point, pointer_id, shift| {
+        view.handle_document_input(&PlatformInputEvent::Pointer(PointerInputEvent {
+            action,
+            kind: PointerKind::Mouse,
+            pointer_id,
+            position: PlatformPoint {
+                x: point.x,
+                y: point.y,
+            },
+            button: matches!(action, PointerAction::Down | PointerAction::Up)
+                .then_some(PointerButton::Primary),
+            buttons: PointerButtons::from_bits(
+                if matches!(action, PointerAction::Down | PointerAction::Move) {
+                    PointerButtons::PRIMARY
+                } else {
+                    0
+                },
+            ),
+            pressure: None,
+            modifiers: ModifierState {
+                shift,
+                ..ModifierState::default()
+            },
+        }))
+        .unwrap()
+    };
+    use PointerAction::{Cancel, Down, Leave, Move, Up};
+
+    for (action, point, id, shift) in [
+        (Up, first, 1, false),
+        (Down, first, 1, false),
+        (Up, second, 1, false),
+        (Down, first, 1, false),
+        (Move, second, 1, false),
+        (Up, first, 1, false),
+        (Down, first, 1, false),
+        (Cancel, first, 1, false),
+        (Up, first, 1, false),
+        (Down, first, 1, false),
+        (Leave, first, 1, false),
+        (Up, first, 1, false),
+        (Down, first, 1, true),
+        (Up, first, 1, false),
+        (Down, first, 1, false),
+        (Up, first, 1, true),
+        (Down, first, 1, false),
+    ] {
+        assert_eq!(send(&mut view, action, point, id, shift), None);
+    }
+    view.scroll_root_by(Point { x: 0.0, y: 1.0 }).unwrap();
+    view.render(VIEWPORT).unwrap();
+    assert_eq!(send(&mut view, Up, first, 1, false), None);
+    assert_eq!(send(&mut view, Down, first, 1, false), None);
+    view.render(Size {
+        width: 140.0,
+        ..VIEWPORT
+    })
+    .unwrap();
+    assert_eq!(send(&mut view, Up, first, 1, false), None);
+    assert!(view.pending_navigation().is_none());
+
+    assert_eq!(send(&mut view, Down, denied, 1, false), None);
+    assert_eq!(
+        send(&mut view, Up, denied, 1, false),
+        Some(NavigationStartOutcome::Blocked)
+    );
+    assert!(view.pending_navigation().is_none());
+
+    assert_eq!(send(&mut view, Down, first, 1, false), None);
+    assert_eq!(send(&mut view, Up, first, 2, false), None);
+    let Some(NavigationStartOutcome::Started(start)) = send(&mut view, Up, first, 1, false) else {
+        panic!("expected link release from the original pointer");
+    };
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/catalog/details.html"
+    );
+    assert_eq!(send(&mut view, Up, first, 1, false), None);
+    assert_eq!(
+        view.pending_navigation(),
+        Some(start.transport().navigation())
+    );
+}
+
+#[test]
 fn painted_link_navigation_does_not_pass_through_a_painted_sibling() {
     let mut view = new_view(ResourceBudget::default());
     commit_fixture(
