@@ -1,6 +1,7 @@
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 static NEXT_REALM_SCOPE: AtomicU64 = AtomicU64::new(1);
 static NEXT_ROOT_SCOPE: AtomicU64 = AtomicU64::new(1);
@@ -59,6 +60,7 @@ impl RealmIdAllocator {
 pub struct ScriptRealmLimits {
     max_source_bytes: NonZeroUsize,
     max_rooted_values: NonZeroUsize,
+    max_evaluation_time: Duration,
 }
 
 impl ScriptRealmLimits {
@@ -78,7 +80,19 @@ impl ScriptRealmLimits {
         Ok(Self {
             max_source_bytes,
             max_rooted_values,
+            max_evaluation_time: Duration::from_secs(5),
         })
+    }
+
+    pub fn with_max_evaluation_time(mut self, duration: Duration) -> Result<Self, ScriptError> {
+        if duration.is_zero() {
+            return Err(ScriptError::new(
+                ScriptErrorKind::InvalidInput,
+                "script evaluation time limit must be non-zero",
+            ));
+        }
+        self.max_evaluation_time = duration;
+        Ok(self)
     }
 
     pub fn max_source_bytes(self) -> usize {
@@ -87,6 +101,10 @@ impl ScriptRealmLimits {
 
     pub fn max_rooted_values(self) -> usize {
         self.max_rooted_values.get()
+    }
+
+    pub fn max_evaluation_time(self) -> Duration {
+        self.max_evaluation_time
     }
 }
 
@@ -337,6 +355,7 @@ pub struct EvaluationOutcome {
 pub trait ScriptRuntime {
     fn create_realm(&mut self, limits: ScriptRealmLimits) -> Result<ScriptRealm, ScriptError>;
 
+    /// Evaluate within the realm's limits. An expired deadline is a resource error.
     fn evaluate(
         &mut self,
         realm: RealmId,
@@ -550,6 +569,21 @@ mod tests {
         assert_eq!(source_error.kind, ScriptErrorKind::InvalidInput);
         let roots_error = ScriptRealmLimits::try_new(1, 0).unwrap_err();
         assert_eq!(roots_error.kind, ScriptErrorKind::InvalidInput);
+        assert_eq!(
+            limits()
+                .with_max_evaluation_time(Duration::ZERO)
+                .unwrap_err()
+                .kind,
+            ScriptErrorKind::InvalidInput,
+        );
+        let duration = Duration::from_millis(250);
+        assert_eq!(
+            limits()
+                .with_max_evaluation_time(duration)
+                .unwrap()
+                .max_evaluation_time(),
+            duration
+        );
     }
 
     #[test]
