@@ -1,4 +1,4 @@
-use super::{IncrementalMode, IncrementalReport, RenderError, RenderSession};
+use super::{FormTextPaint, IncrementalMode, IncrementalReport, RenderError, RenderSession};
 use rarog_accessibility::{
     AccessibilityAction, AccessibilityActionError, AccessibilityActionExecutor,
     AccessibilityActionResult, AccessibilityEvent, AccessibilityInvalidation, AccessibilityNodeId,
@@ -194,16 +194,31 @@ impl RenderSession {
     }
 
     pub fn resize(&mut self, viewport: Size) -> Result<(), RenderError> {
-        self.resize_render_state(viewport)?;
+        self.resize_with_form_text(viewport, self.form_text_paint.clone())
+    }
+
+    pub(crate) fn resize_with_form_text(
+        &mut self,
+        viewport: Size,
+        form_text: Option<FormTextPaint>,
+    ) -> Result<(), RenderError> {
+        self.resize_render_state_with_form_text(viewport, form_text)?;
         self.accessibility
             .note_resize(&self.document, &self.layout.fragments);
         Ok(())
     }
 
     pub fn update(&mut self) -> Result<IncrementalReport, RenderError> {
+        self.update_with_form_text(self.form_text_paint.clone())
+    }
+
+    pub(crate) fn update_with_form_text(
+        &mut self,
+        form_text: Option<FormTextPaint>,
+    ) -> Result<IncrementalReport, RenderError> {
         let invalidation =
             accessibility_invalidation_since(&self.document, self.dirty.through_generation());
-        let report = self.update_render_state()?;
+        let report = self.update_render_state(form_text)?;
         self.accessibility.note_update(
             &self.document,
             &self.layout.fragments,

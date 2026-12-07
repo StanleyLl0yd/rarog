@@ -30,9 +30,10 @@ pub(super) enum PageAction {
         text: String,
         point: Point,
     },
-    EnterText {
+    EditText {
         text: String,
         point: Point,
+        submit: bool,
     },
 }
 
@@ -282,7 +283,11 @@ fn render_document(
                 "no eligible same-origin GET form for that field and submit point",
                 "form navigation was blocked",
             ),
-            PageAction::EnterText { text, point } => {
+            PageAction::EditText {
+                text,
+                point,
+                submit,
+            } => {
                 if !view.focus_form_text_input_at(point) {
                     return Err("no eligible painted text input at those coordinates".into());
                 }
@@ -290,6 +295,10 @@ fn render_document(
                 if view.handle_form_input(&commit)? == FormInputOutcome::TextLimitExceeded {
                     return Err("text input limit exceeded".into());
                 }
+                if !submit {
+                    return render_page(&mut view, initial_resources);
+                }
+                view.render(RenderOptions::default().viewport)?;
                 let enter = PlatformInputEvent::Keyboard(KeyboardInputEvent {
                     state: KeyState::Pressed,
                     physical_key: PhysicalKey::code("Enter")?,
@@ -321,6 +330,13 @@ fn render_document(
     } else {
         initial_resources
     };
+    render_page(&mut view, (loaded, discovered))
+}
+
+fn render_page(
+    view: &mut View,
+    (loaded, discovered): (usize, usize),
+) -> Result<RenderedPage, Box<dyn Error>> {
     let frame = view.render(RenderOptions::default().viewport)?;
     Ok(RenderedPage {
         ppm: frame.framebuffer.to_ppm(),
@@ -702,6 +718,55 @@ mod tests {
     }
 
     #[test]
+    fn loopback_edit_outputs_glyphs_and_caret_without_submitting() {
+        let (url, server) = serve(vec![Reply {
+            path: "/index.html",
+            status: "200 OK",
+            headers: "Content-Type: text/html; charset=utf-8",
+            body: b"<!doctype html><style>body{margin:0} input{display:block;width:80px;height:20px;background:silver}</style><form action=results><input name=q><button>Find</button></form>",
+        }]);
+        let page = render_document(
+            &format!("{url}/index.html"),
+            Some(PageAction::EditText {
+                text: "Edit".into(),
+                point: Point { x: 10.0, y: 8.0 },
+                submit: false,
+            }),
+            &mut HttpNetwork::new(agent(None)),
+        )
+        .unwrap();
+        let mut ppm = page.ppm.splitn(4, |&byte| byte == b'\n');
+        let dimensions = std::str::from_utf8(ppm.nth(1).unwrap()).unwrap();
+        let width: usize = dimensions
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let pixels = ppm.nth(1).unwrap();
+        let stride = width * 3;
+        let field: Vec<_> = pixels
+            .chunks_exact(stride)
+            .take(20)
+            .map(|row| &row[..80 * 3])
+            .collect();
+        let dark_count = |x: usize| {
+            field
+                .iter()
+                .filter(|row| row[x * 3..x * 3 + 3] == [0, 0, 0])
+                .count()
+        };
+        let caret = (0..80).rfind(|&x| dark_count(x) > 0).unwrap();
+        assert!(dark_count(caret) >= 14);
+        assert!(
+            field
+                .iter()
+                .any(|row| row[..caret * 3].chunks_exact(3).any(|pixel| pixel[0] < 192))
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
     fn loopback_enter_submits_the_focused_text_value() {
         let (url, server) = serve(vec![
             Reply {
@@ -731,9 +796,10 @@ mod tests {
         ]);
         let page = render_document(
             &format!("{url}/index.html"),
-            Some(PageAction::EnterText {
+            Some(PageAction::EditText {
                 text: "snow & 雪".into(),
                 point: Point { x: 10.0, y: 8.0 },
+                submit: true,
             }),
             &mut HttpNetwork::new(agent(None)),
         )

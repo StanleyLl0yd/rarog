@@ -9,6 +9,8 @@ rust-version.workspace = true
 rarog-layout = { path = "../rarog-layout" }
 rarog-resources = { path = "../rarog-resources" }
 rarog-types = { path = "../rarog-types" }
+skrifa = { version = "=0.46.2", default-features = false, features = ["std"] }
+zeno = { version = "=0.3.3" }
 
 [lints]
 workspace = true

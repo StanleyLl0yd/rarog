@@ -61,6 +61,10 @@ The CLI network renderer confines `ureq` with Rustls and platform certificate ve
 
 R1 uses `harfrust` in `rarog-text-opentype` behind the Rarog-owned shaping interfaces. Font fallback, source ranges, bidi state, shaping requests and fragment identity remain engine-owned; the adapter consumes registered OpenType bytes and returns Rarog-owned shaped glyph data.
 
+### `skrifa` 0.46.2 and `zeno` 0.3.3
+
+The private adapter in `rarog-paint` uses `skrifa` for glyph outlines and `zeno` for the alpha mask of one edited line. Both use MIT or Apache-2.0 licensing. `skrifa` shares the `read-fonts` version used by HarfRust. The adapter opens the bundled, unmodified DejaVu Sans Mono 2.37 from Debian's `fonts-dejavu-core` package lazily per render session. The upstream license is distributed alongside the font in `crates/rarog-paint/assets`. [DejaVu 2.37 license](https://github.com/dejavu-fonts/dejavu-fonts/blob/version_2_37/LICENSE)
+
 ### `mozjs` 0.21.6
 
 R2 pins optional `mozjs` 0.21.6 in the isolated `rarog-script-spidermonkey` crate. Ordinary engine crates depend only on `rarog-script`. SpiderMonkey builds are exercised through dedicated Linux and Windows feature lanes; the adapter is the intentional narrow exception to the workspace-wide no-`unsafe` policy.

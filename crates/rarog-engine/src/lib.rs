@@ -18,9 +18,9 @@ use rarog_layout::{
     relayout_tree,
 };
 use rarog_paint::{
-    DamageRegion, DisplayCommand, DisplayList, DisplayListError, Framebuffer, FramebufferError,
-    build_display_list, build_display_list_with_images, replace_display_items_for_fragment,
-    replace_display_items_for_fragments,
+    ControlTextRasterizer, DamageRegion, DisplayCommand, DisplayList, DisplayListError,
+    Framebuffer, FramebufferError, build_display_list, build_display_list_with_positioned_images,
+    replace_display_items_for_fragment, replace_display_items_for_fragments,
 };
 use rarog_resources::{
     DecodedImage, ImageDecodeOutcome, ImageDecodeQueue, ImageDecodeQueueError,
@@ -95,6 +95,7 @@ pub enum RenderError {
     DisplayCommandLimitExceeded { commands: usize, limit: usize },
     DisplayListRevisionExhausted,
     InvalidViewportTranslation,
+    ControlFont(&'static str),
     ImageDecode(ImageDecodeQueueError),
     DisplayList(DisplayListError),
     Framebuffer(FramebufferError),
@@ -140,6 +141,7 @@ impl std::fmt::Display for RenderError {
             Self::InvalidViewportTranslation => {
                 formatter.write_str("viewport translation must be finite")
             }
+            Self::ControlFont(error) => write!(formatter, "bundled control font: {error}"),
             Self::ImageDecode(error) => write!(formatter, "{error}"),
             Self::DisplayList(error) => write!(formatter, "{error}"),
             Self::Framebuffer(error) => write!(formatter, "{error}"),
@@ -349,6 +351,13 @@ impl DocumentEditor<'_> {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct FormTextPaint {
+    node: NodeId,
+    value: String,
+    focused: bool,
+}
+
 pub struct RenderSession {
     options: RenderOptions,
     limits: RenderLimits,
@@ -365,6 +374,9 @@ pub struct RenderSession {
     image_decodes: ImageDecodeQueue,
     linked_stylesheets: BTreeMap<NodeId, String>,
     document_images: BTreeMap<NodeId, ImageResourceRef>,
+    form_text_paint: Option<FormTextPaint>,
+    form_text_rasterizer: Option<ControlTextRasterizer>,
+    form_text_image: Option<ImageResourceId>,
     pending_image_refreshes: BTreeMap<ImageResourceId, ImageResourceRef>,
     dirty: DirtyState,
     observability: RenderObservability,
@@ -403,6 +415,9 @@ impl RenderSession {
             image_decodes: ImageDecodeQueue::default(),
             linked_stylesheets: BTreeMap::new(),
             document_images: BTreeMap::new(),
+            form_text_paint: None,
+            form_text_rasterizer: None,
+            form_text_image: None,
             pending_image_refreshes: BTreeMap::new(),
             dirty: DirtyState::clean_at(generation),
             observability: output.observability,
@@ -557,27 +572,39 @@ impl RenderSession {
         node: NodeId,
         image: DecodedImage,
     ) -> Result<(), RenderError> {
-        let id = self
-            .image_resources
-            .reserve()
-            .map_err(ImageDecodeQueueError::from)?;
-        let reference = match self.image_resources.resolve(id, image) {
-            Ok(reference) => reference,
-            Err(error) => {
-                self.image_resources.remove(id);
-                return Err(ImageDecodeQueueError::from(error).into());
-            }
-        };
+        let reference = self.register_image(image)?;
         self.document_images.insert(node, reference);
         if let Err(error) = self.resize_render_state(self.options.viewport) {
             self.document_images.remove(&node);
-            self.image_resources.remove(id);
+            self.image_resources.remove(reference.id());
             return Err(error);
         }
         Ok(())
     }
 
+    fn register_image(&mut self, image: DecodedImage) -> Result<ImageResourceRef, RenderError> {
+        let id = self
+            .image_resources
+            .reserve()
+            .map_err(ImageDecodeQueueError::from)?;
+        match self.image_resources.resolve(id, image) {
+            Ok(reference) => Ok(reference),
+            Err(error) => {
+                self.image_resources.remove(id);
+                Err(ImageDecodeQueueError::from(error).into())
+            }
+        }
+    }
+
     pub(crate) fn resize_render_state(&mut self, viewport: Size) -> Result<(), RenderError> {
+        self.resize_render_state_with_form_text(viewport, self.form_text_paint.clone())
+    }
+
+    fn resize_render_state_with_form_text(
+        &mut self,
+        viewport: Size,
+        form_text: Option<FormTextPaint>,
+    ) -> Result<(), RenderError> {
         validate_viewport_size(viewport)?;
         validate_document_limits(&self.document, self.limits)?;
         let total_started = Instant::now();
@@ -609,26 +636,78 @@ impl RenderSession {
         validate_layout_limits(&layout, self.limits)?;
 
         let stage_started = Instant::now();
-        let display_list = build_display_list_with_images(&layout.fragments, |fragment| {
-            self.document_images.get(&fragment.dom_node?).copied()
+        let control_fragment = form_text.as_ref().and_then(|text| {
+            fragment_for_dom(&layout.fragments, text.node).map(|fragment| (text, fragment))
         });
-        validate_display_list_limits(&display_list, self.limits)?;
-        let damage = DamageRegion::between(Some(&self.display_list), &display_list);
-        let display_list_revision = next_display_list_revision(
-            self.display_list_revision,
-            &self.display_list,
-            &display_list,
-        )?;
-        let paint_list = stage_started.elapsed();
+        let control_image = if let Some((text, control)) = control_fragment {
+            let rasterizer = match &mut self.form_text_rasterizer {
+                Some(rasterizer) => rasterizer,
+                slot @ None => {
+                    slot.insert(ControlTextRasterizer::new().map_err(RenderError::ControlFont)?)
+                }
+            };
+            match rasterizer
+                .rasterize(
+                    control.boxes.content_box,
+                    control.style.color,
+                    &text.value,
+                    text.focused,
+                )
+                .map_err(ImageDecodeQueueError::from)?
+            {
+                Some((image, rect)) => Some((control.id, self.register_image(image)?, rect)),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let frame = (|| {
+            let display_list =
+                build_display_list_with_positioned_images(&layout.fragments, |fragment| {
+                    if let Some((id, image, rect)) = control_image {
+                        if id == fragment.id {
+                            return Some((image, rect));
+                        }
+                    }
+                    let image = *self.document_images.get(&fragment.dom_node?)?;
+                    Some((image, fragment.boxes.content_box))
+                });
+            validate_display_list_limits(&display_list, self.limits)?;
+            let damage = DamageRegion::between(Some(&self.display_list), &display_list);
+            let revision = next_display_list_revision(
+                self.display_list_revision,
+                &self.display_list,
+                &display_list,
+            )?;
+            let paint_list = stage_started.elapsed();
 
-        let stage_started = Instant::now();
-        let mut framebuffer = Framebuffer::try_new(viewport, self.options.background)?;
-        framebuffer.rasterize_with_images_and_translation(
-            &display_list,
-            &self.image_resources,
-            self.viewport_translation,
-        );
-        let raster = stage_started.elapsed();
+            let stage_started = Instant::now();
+            let mut framebuffer = Framebuffer::try_new(viewport, self.options.background)?;
+            framebuffer.rasterize_with_images_and_translation(
+                &display_list,
+                &self.image_resources,
+                self.viewport_translation,
+            );
+            let raster = stage_started.elapsed();
+            Ok((
+                display_list,
+                damage,
+                revision,
+                framebuffer,
+                paint_list,
+                raster,
+            ))
+        })();
+        let (display_list, damage, display_list_revision, framebuffer, paint_list, raster) =
+            match frame {
+                Ok(frame) => frame,
+                Err(error) => {
+                    if let Some((_, image, _)) = control_image {
+                        self.image_resources.remove(image.id());
+                    }
+                    return Err(error);
+                }
+            };
 
         let generation = self.document.generation();
         self.document.prune_mutations_through(generation);
@@ -639,6 +718,11 @@ impl RenderSession {
         self.display_list_revision = display_list_revision;
         self.damage = damage;
         self.framebuffer = framebuffer;
+        if let Some(id) = self.form_text_image.take() {
+            self.image_resources.remove(id);
+        }
+        self.form_text_image = control_image.map(|(_, image, _)| image.id());
+        self.form_text_paint = form_text;
         self.pending_image_refreshes.clear();
         self.dirty = DirtyState::clean_at(generation);
         self.observability = RenderObservability {
@@ -662,7 +746,10 @@ impl RenderSession {
         Ok(())
     }
 
-    pub(crate) fn update_render_state(&mut self) -> Result<IncrementalReport, RenderError> {
+    fn update_render_state(
+        &mut self,
+        form_text: Option<FormTextPaint>,
+    ) -> Result<IncrementalReport, RenderError> {
         validate_document_limits(&self.document, self.limits)?;
         let update_started = Instant::now();
         let from_generation = self.dirty.through_generation();
@@ -683,10 +770,13 @@ impl RenderSession {
         let no_document_updates =
             !mutation_history_lost && (mutations.is_empty() || dirty_nodes == 0);
 
-        if !no_document_updates
-            && (!self.linked_stylesheets.is_empty() || !self.document_images.is_empty())
+        if self.form_text_paint != form_text
+            || (!no_document_updates
+                && (!self.linked_stylesheets.is_empty()
+                    || !self.document_images.is_empty()
+                    || form_text.is_some()))
         {
-            self.resize_render_state(self.options.viewport)?;
+            self.resize_render_state_with_form_text(self.options.viewport, form_text)?;
             return Ok(IncrementalReport {
                 mode: IncrementalMode::FullRebuild,
                 from_generation,

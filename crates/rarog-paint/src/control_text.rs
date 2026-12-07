@@ -1,0 +1,186 @@
+use rarog_resources::{DecodedImage, ImageResourceError};
+use rarog_types::{Color, Rect};
+use skrifa::instance::{LocationRef, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
+use zeno::{Command, Mask, Point};
+
+const FONT_SIZE: f32 = 14.0;
+const LINE_HEIGHT: i32 = 17;
+const MAX_BITMAP_WIDTH: i32 = 2048;
+const MAX_TEXT_SCALARS: usize = 1024;
+const FONT: &[u8] = include_bytes!("../assets/DejaVuSansMono.ttf");
+
+/// Rasterizes the single-line control value with a bundled fallback font.
+pub struct ControlTextRasterizer {
+    font: FontRef<'static>,
+}
+
+impl ControlTextRasterizer {
+    pub fn new() -> Result<Self, &'static str> {
+        let font = FontRef::new(FONT).map_err(|_| "invalid OpenType data")?;
+        Ok(Self { font })
+    }
+
+    pub fn rasterize(
+        &self,
+        content: Rect,
+        color: Color,
+        value: &str,
+        focused: bool,
+    ) -> Result<Option<(DecodedImage, Rect)>, ImageResourceError> {
+        let height = (content.size.height as i32).min(LINE_HEIGHT);
+        let field_width = (content.size.width as i32).min(MAX_BITMAP_WIDTH);
+        if height <= 0
+            || field_width <= 0
+            || color.a == 0
+            || (value.is_empty() && !focused)
+            || !(content.origin.x + content.size.width).is_finite()
+            || !(content.origin.y + content.size.height).is_finite()
+        {
+            return Ok(None);
+        }
+
+        let size = Size::new(FONT_SIZE);
+        let location = LocationRef::default();
+        let metrics = self.font.glyph_metrics(size, location);
+        let charmap = self.font.charmap();
+        let glyphs = || {
+            value.chars().take(MAX_TEXT_SCALARS).map(|character| {
+                let id = charmap.map(character).unwrap_or(GlyphId::NOTDEF);
+                (id, metrics.advance_width(id).unwrap_or_default())
+            })
+        };
+        let advance: f32 = glyphs().map(|(_, advance)| advance).sum();
+        let end = advance.ceil() as i32;
+        let width = field_width.min((end + i32::from(focused)).max(1));
+        let offset = if focused { (end + 1 - width).max(0) } else { 0 };
+        let baseline =
+            self.font.metrics(size, location).ascent.round() - ((LINE_HEIGHT - height) / 2) as f32;
+
+        let outlines = self.font.outline_glyphs();
+        let mut path = ControlTextPath {
+            commands: Vec::new(),
+            x: 0.0,
+            baseline,
+        };
+        let mut pen = 0.0_f32;
+        for (id, advance) in glyphs() {
+            path.x = pen.round() - offset as f32;
+            pen += advance;
+            let Some(bounds) = metrics.bounds(id) else {
+                continue;
+            };
+            if path.x + bounds.x_min >= width as f32 || path.x + bounds.x_max <= 0.0 {
+                continue;
+            }
+            if let Some(outline) = outlines.get(id) {
+                let start = path.commands.len();
+                if outline
+                    .draw(DrawSettings::unhinted(size, location), &mut path)
+                    .is_err()
+                {
+                    path.commands.truncate(start);
+                }
+            }
+        }
+
+        let (mask, _) = Mask::new(path.commands.as_slice())
+            .size(width as u32, height as u32)
+            .render();
+        let mut pixels: Vec<_> = mask
+            .into_iter()
+            .map(|alpha| Color {
+                a: ((u16::from(alpha) * u16::from(color.a) + 127) / 255) as u8,
+                ..color
+            })
+            .collect();
+        if focused {
+            let caret = (end - offset) as usize;
+            for row in pixels.chunks_exact_mut(width as usize) {
+                row[caret] = color;
+            }
+        }
+
+        let rect = Rect::new(
+            content.origin.x,
+            content.origin.y + ((content.size.height - height as f32) / 2.0).floor(),
+            width as f32,
+            height as f32,
+        );
+        Ok(Some((
+            DecodedImage::try_new(width as u32, height as u32, pixels)?,
+            rect,
+        )))
+    }
+}
+
+struct ControlTextPath {
+    commands: Vec<Command>,
+    x: f32,
+    baseline: f32,
+}
+
+impl ControlTextPath {
+    fn point(&self, x: f32, y: f32) -> Point {
+        Point::new(self.x + x, self.baseline - y)
+    }
+}
+
+impl OutlinePen for ControlTextPath {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.commands.push(Command::MoveTo(self.point(x, y)));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.commands.push(Command::LineTo(self.point(x, y)));
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.commands
+            .push(Command::QuadTo(self.point(cx, cy), self.point(x, y)));
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.commands.push(Command::CurveTo(
+            self.point(cx0, cy0),
+            self.point(cx1, cy1),
+            self.point(x, y),
+        ));
+    }
+
+    fn close(&mut self) {
+        self.commands.push(Command::Close);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyphs_differ_and_overflow_keeps_the_caret_inside_the_control() {
+        let rasterizer = ControlTextRasterizer::new().unwrap();
+        let content = Rect::new(4.0, 6.0, 18.0, 12.0);
+        let draw = |text, focused| {
+            rasterizer
+                .rasterize(content, Color::BLACK, text, focused)
+                .unwrap()
+                .unwrap()
+        };
+        let (ones, _) = draw("ii", false);
+        let (wide, _) = draw("WW", false);
+        assert_eq!(ones.width(), wide.width());
+        assert_ne!(ones.pixels(), wide.pixels());
+        assert!(ones.pixels().iter().any(|pixel| pixel.a > 0));
+        assert!(wide.pixels().iter().any(|pixel| pixel.a == 0));
+
+        let (long, rect) = draw("abcdefghijklmnop", true);
+        assert_eq!(rect, content);
+        for y in 0..long.height() {
+            assert_eq!(long.pixel(long.width() - 1, y), Some(Color::BLACK));
+        }
+        let (suffix, _) = draw("              op", true);
+        assert_eq!(long, suffix);
+    }
+}

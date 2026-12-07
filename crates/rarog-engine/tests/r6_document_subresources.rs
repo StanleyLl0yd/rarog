@@ -465,6 +465,7 @@ fn focused_get_form_retains_committed_text_and_submits_with_enter() {
         "{EDITABLE_FORM_STYLE}<form action=/results><input id=term name=q value='seed:'><button name=go value=first>Find</button><button name=go value=second>Next</button></form>"
     );
     commit_fixture(&mut view, &html);
+    let initial_hash = view.render(VIEWPORT).unwrap().framebuffer.stable_hash64();
     let enter = PlatformInputEvent::Keyboard(enter_key());
     assert_eq!(
         view.handle_form_input(&enter).unwrap(),
@@ -472,6 +473,9 @@ fn focused_get_form_retains_committed_text_and_submits_with_enter() {
     );
     assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
     assert_eq!(view.focused_form_text_value(), Some("seed:"));
+    let focused = view.render(VIEWPORT).unwrap();
+    let focused_hash = focused.framebuffer.stable_hash64();
+    assert_ne!(focused_hash, initial_hash);
     assert_eq!(
         view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::CompositionStart))
             .unwrap(),
@@ -518,15 +522,42 @@ fn focused_get_form_retains_committed_text_and_submits_with_enter() {
         FormInputOutcome::TextLimitExceeded
     );
     assert_eq!(view.focused_form_text_value(), Some("seed:雪 & café"));
-    view.render(VIEWPORT).unwrap();
+    let edited = view.render(VIEWPORT).unwrap();
+    let edited_hash = edited.framebuffer.stable_hash64();
+    assert_ne!(edited_hash, focused_hash);
+    assert!(!edited.damage.rects.is_empty());
+    assert_eq!(edited.image_resources.len(), 1);
+    let unchanged = view.render(VIEWPORT).unwrap();
+    assert_eq!(unchanged.framebuffer.stable_hash64(), edited_hash);
+    assert!(unchanged.damage.rects.is_empty());
+    let resized = view
+        .render(Size {
+            width: 140.0,
+            ..VIEWPORT
+        })
+        .unwrap();
+    assert_eq!(resized.image_resources.len(), 1);
+    assert_eq!(
+        view.render(VIEWPORT).unwrap().framebuffer.stable_hash64(),
+        edited_hash
+    );
     assert!(!view.focus_form_text_input_at(Point { x: 110.0, y: 90.0 }));
     assert_eq!(view.focused_form_text_value(), None);
+    let blurred = view.render(VIEWPORT).unwrap();
+    let blurred_hash = blurred.framebuffer.stable_hash64();
+    assert_ne!(blurred_hash, edited_hash);
+    assert_ne!(blurred_hash, initial_hash);
+    assert_eq!(blurred.image_resources.len(), 1);
     assert_eq!(
         view.handle_form_input(&enter).unwrap(),
         FormInputOutcome::Ignored
     );
     assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
     assert_eq!(view.focused_form_text_value(), Some("seed:雪 & café"));
+    assert_eq!(
+        view.render(VIEWPORT).unwrap().framebuffer.stable_hash64(),
+        edited_hash
+    );
     for key in [
         KeyboardInputEvent {
             state: KeyState::Released,
@@ -578,9 +609,43 @@ fn focused_get_form_retains_committed_text_and_submits_with_enter() {
         view.handle_form_input(&enter).unwrap(),
         FormInputOutcome::Ignored
     );
-    view.render(VIEWPORT).unwrap();
+    let replacement = view.render(VIEWPORT).unwrap();
+    assert_eq!(replacement.framebuffer.stable_hash64(), initial_hash);
+    assert!(replacement.image_resources.is_empty());
     assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
     assert_eq!(view.focused_form_text_value(), Some("seed:"));
+}
+
+#[test]
+fn rejected_control_paint_preserves_the_committed_frame() {
+    let html = format!("{EDITABLE_FORM_STYLE}<form><input name=q><button>Find</button></form>");
+    let mut baseline = new_view(ResourceBudget::default());
+    commit_fixture(&mut baseline, &html);
+    let original = baseline.render(VIEWPORT).unwrap();
+    let max_display_commands = original.display_list.len();
+    let mut view = new_view(ResourceBudget {
+        max_display_commands,
+        ..ResourceBudget::default()
+    });
+    commit_fixture(&mut view, &html);
+    assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
+    assert!(matches!(
+        view.render(VIEWPORT),
+        Err(EngineError::Render(
+            rarog_engine::RenderError::DisplayCommandLimitExceeded { .. }
+        ))
+    ));
+    assert!(!view.focus_form_text_input_at(Point { x: 110.0, y: 90.0 }));
+    let recovered = view.render(VIEWPORT).unwrap();
+    assert_eq!(
+        recovered.display_list_revision,
+        original.display_list_revision
+    );
+    assert_eq!(
+        recovered.framebuffer.stable_hash64(),
+        original.framebuffer.stable_hash64()
+    );
+    assert!(recovered.image_resources.is_empty());
 }
 
 #[test]

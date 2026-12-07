@@ -19,13 +19,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let input = args.next().unwrap_or_else(|| "examples/hello.html".into());
     if input == "--url" {
-        const USAGE: &str = "usage: rarog-shell --url URL [output.ppm] [--follow LINK_ID | --click X Y | --submit FIELD_ID TEXT X Y | --enter TEXT X Y]";
+        const USAGE: &str = "usage: rarog-shell --url URL [output.ppm] [--follow LINK_ID | --click X Y | --submit FIELD_ID TEXT X Y | --edit TEXT X Y | --enter TEXT X Y]";
         let url = args.next().ok_or(USAGE)?;
         let mut args = args.peekable();
         let output = if args.peek().is_some_and(|arg| {
             !matches!(
                 arg.as_str(),
-                "--follow" | "--click" | "--submit" | "--enter"
+                "--follow" | "--click" | "--submit" | "--edit" | "--enter"
             )
         }) {
             args.next().ok_or(USAGE)?
@@ -44,9 +44,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 text: args.next().ok_or(USAGE)?,
                 point: viewport_point(&mut args).ok_or(USAGE)?,
             }),
-            Some("--enter") => Some(PageAction::EnterText {
+            Some(action @ ("--edit" | "--enter")) => Some(PageAction::EditText {
                 text: args.next().ok_or(USAGE)?,
                 point: viewport_point(&mut args).ok_or(USAGE)?,
+                submit: action == "--enter",
             }),
             None => None,
             _ => return Err(USAGE.into()),

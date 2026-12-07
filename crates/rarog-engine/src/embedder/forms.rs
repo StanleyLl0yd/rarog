@@ -2,6 +2,8 @@ use super::{
     NavigationError, NavigationStartOutcome, View, document_base_url, has_meta_csp,
     html_ancestor_path, html_elements_from, is_same_origin_http, targets_current_context,
 };
+use crate::FormTextPaint;
+use rarog_compositor::FrameCause;
 use rarog_dom::{Document, ElementData, NodeId};
 use rarog_layout::fragment_for_dom;
 use rarog_platform::{KeyState, KeyValue, PlatformInputEvent, TextInputEvent};
@@ -33,7 +35,11 @@ impl View {
     /// One input value is retained per document, including when the same input is refocused.
     pub fn focus_form_text_input_at(&mut self, point: Point) -> bool {
         let target = self.form_text_focus_target(point);
-        match (&mut self.form_text_input, target) {
+        let was_focused = self
+            .form_text_input
+            .as_ref()
+            .is_some_and(|input| input.focused);
+        let focused = match (&mut self.form_text_input, target) {
             (Some(current), Some((node, _))) if current.node == node => {
                 current.focused = true;
                 true
@@ -53,7 +59,11 @@ impl View {
                 false
             }
             (None, None) => false,
+        };
+        if focused != was_focused {
+            self.request_frame(FrameCause::SceneChange);
         }
+        focused
     }
 
     /// Return the focused control's live value, separate from its HTML value attribute.
@@ -90,7 +100,11 @@ impl View {
                 let Some(input) = &mut self.form_text_input else {
                     return Ok(Outcome::Ignored);
                 };
-                Ok(input.apply_text_event(event))
+                let outcome = input.apply_text_event(event);
+                if outcome == Outcome::ValueChanged {
+                    self.request_frame(FrameCause::SceneChange);
+                }
+                Ok(outcome)
             }
             _ => Ok(Outcome::Ignored),
         }
@@ -113,21 +127,32 @@ impl View {
 
     fn focused_form_input(&self) -> Option<&FormTextInput> {
         let input = self
-            .form_text_input
-            .as_ref()
+            .current_form_text_input()
             .filter(|input| input.focused)?;
         let session = self.session.as_ref()?;
-        let document = session.document();
-        let (node, element) = html_ancestor_path(document, input.node).next()?;
-        if node != input.node
-            || !is_editable_text_input(document, node, element)
-            || session.dirty.through_generation() != document.generation()
+        if session.dirty.through_generation() != session.document().generation()
             || self.document_subresources.presentation_pending
-            || fragment_for_dom(&session.layout().fragments, node).is_none()
+            || fragment_for_dom(&session.layout().fragments, input.node).is_none()
         {
             return None;
         }
         Some(input)
+    }
+
+    pub(super) fn form_text_paint(&self) -> Option<FormTextPaint> {
+        let input = self.current_form_text_input()?;
+        Some(FormTextPaint {
+            node: input.node,
+            value: input.value.clone(),
+            focused: input.focused,
+        })
+    }
+
+    fn current_form_text_input(&self) -> Option<&FormTextInput> {
+        let input = self.form_text_input.as_ref()?;
+        let document = self.session.as_ref()?.document();
+        let (node, element) = html_ancestor_path(document, input.node).next()?;
+        (node == input.node && is_editable_text_input(document, node, element)).then_some(input)
     }
 
     fn implicit_form_target(&self, field: NodeId, text: &str) -> Option<WebUrl> {

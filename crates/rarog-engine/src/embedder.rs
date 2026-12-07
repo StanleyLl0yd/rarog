@@ -1274,12 +1274,13 @@ impl View {
             return Err(EngineError::NoDocumentLoaded);
         }
 
+        let form_text = self.form_text_paint();
         let status = match self.session.as_mut() {
             Some(session) if self.viewport != Some(viewport) => {
-                session.resize(viewport)?;
+                session.resize_with_form_text(viewport, form_text)?;
                 FrameStatus::ViewportRebuild
             }
-            Some(session) => FrameStatus::Incremental(session.update()?),
+            Some(session) => FrameStatus::Incremental(session.update_with_form_text(form_text)?),
             None => {
                 let loaded = self.loaded.as_ref().ok_or(EngineError::NoDocumentLoaded)?;
                 self.session = Some(RenderSession::new_with_limits(

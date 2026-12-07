@@ -4,6 +4,9 @@ use rarog_types::{Color, Point, Rect, Size};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+mod control_text;
+pub use control_text::ControlTextRasterizer;
+
 pub const MAX_FRAMEBUFFER_PIXELS: u64 = 67_108_864;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -422,6 +425,15 @@ pub fn build_display_list_with_images(
     tree: &FragmentTree,
     image: impl Fn(&Fragment) -> Option<ImageResourceRef>,
 ) -> DisplayList {
+    build_display_list_with_positioned_images(tree, |fragment| {
+        Some((image(fragment)?, fragment.boxes.content_box))
+    })
+}
+
+pub fn build_display_list_with_positioned_images(
+    tree: &FragmentTree,
+    image: impl Fn(&Fragment) -> Option<(ImageResourceRef, Rect)>,
+) -> DisplayList {
     let mut list = DisplayList::default();
     collect(&tree.root, &mut list, &image);
     list
@@ -585,7 +597,7 @@ fn scope_stack_at(commands: &[DisplayCommand], boundary: usize) -> Option<Vec<St
 fn collect(
     fragment: &Fragment,
     list: &mut DisplayList,
-    image: &impl Fn(&Fragment) -> Option<ImageResourceRef>,
+    image: &impl Fn(&Fragment) -> Option<(ImageResourceRef, Rect)>,
 ) {
     match fragment.kind {
         FragmentKind::Root => {}
@@ -600,11 +612,11 @@ fn collect(
                 );
             }
             collect_border(fragment, list);
-            if let Some(reference) = image(fragment) {
+            if let Some((reference, rect)) = image(fragment) {
                 list.push(
                     item_id(fragment, 5),
                     DisplayCommand::DrawImage {
-                        rect: fragment.boxes.content_box,
+                        rect,
                         image: reference,
                     },
                 );
