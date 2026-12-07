@@ -1,3 +1,4 @@
+use super::blend_over;
 use rarog_resources::{DecodedImage, ImageResourceError};
 use rarog_types::{Color, Rect};
 use skrifa::instance::{LocationRef, Size};
@@ -9,7 +10,15 @@ const FONT_SIZE: f32 = 14.0;
 const LINE_HEIGHT: i32 = 17;
 const MAX_BITMAP_WIDTH: i32 = 2048;
 const MAX_TEXT_SCALARS: usize = 1024;
+const SELECTION_BACKGROUND: Color = Color::rgb(35, 89, 158);
 const FONT: &[u8] = include_bytes!("../assets/DejaVuSansMono.ttf");
+
+/// UTF-8 byte offsets with the caret marking the active end of the range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlTextSelection {
+    pub anchor: usize,
+    pub caret: usize,
+}
 
 /// Rasterizes the single-line control value with a bundled fallback font.
 pub struct ControlTextRasterizer {
@@ -40,12 +49,32 @@ impl ControlTextRasterizer {
         value: &str,
         caret: Option<usize>,
     ) -> Result<Option<(DecodedImage, Rect)>, ImageResourceError> {
+        self.rasterize_with_selection(
+            content,
+            color,
+            value,
+            caret.map(|caret| ControlTextSelection {
+                anchor: caret,
+                caret,
+            }),
+        )
+    }
+
+    /// Paint the focused range, clamped to the rasterized text and content box.
+    pub fn rasterize_with_selection(
+        &self,
+        content: Rect,
+        color: Color,
+        value: &str,
+        selection: Option<ControlTextSelection>,
+    ) -> Result<Option<(DecodedImage, Rect)>, ImageResourceError> {
         let height = (content.size.height as i32).min(LINE_HEIGHT);
         let field_width = (content.size.width as i32).min(MAX_BITMAP_WIDTH);
+        let has_selection = selection.is_some_and(|range| range.anchor != range.caret);
         if height <= 0
             || field_width <= 0
-            || color.a == 0
-            || (value.is_empty() && caret.is_none())
+            || (color.a == 0 && !has_selection)
+            || (value.is_empty() && selection.is_none())
             || !(content.origin.x + content.size.width).is_finite()
             || !(content.origin.y + content.size.height).is_finite()
         {
@@ -68,16 +97,27 @@ impl ControlTextRasterizer {
         };
         let mut line_advance = 0.0_f32;
         let mut caret_advance = 0.0_f32;
+        let mut anchor_advance = 0.0_f32;
+        let (anchor, caret) = selection.map_or((0, 0), |range| (range.anchor, range.caret));
         for (byte_end, _, advance) in glyphs() {
             line_advance += advance;
-            if byte_end <= caret.unwrap_or(0) {
+            if byte_end <= caret {
                 caret_advance = line_advance;
+            }
+            if byte_end <= anchor {
+                anchor_advance = line_advance;
             }
         }
         let end = line_advance.ceil() as i32;
-        let width = field_width.min((end + i32::from(caret.is_some())).max(1));
-        let caret_x = caret.map(|_| caret_advance.ceil() as i32);
+        let width = field_width.min((end + i32::from(selection.is_some())).max(1));
+        let caret_x = selection.map(|_| caret_advance.ceil() as i32);
         let offset = caret_x.map_or(0, |x| (x - width / 2).clamp(0, end + 1 - width));
+        let selection_columns = caret_x.filter(|_| has_selection).map_or(0..0, |x| {
+            let anchor_x = anchor_advance.ceil() as i32;
+            let start = anchor_x.min(x) - offset;
+            let end = anchor_x.max(x) - offset;
+            start.clamp(0, width) as usize..end.max(start + 1).clamp(0, width) as usize
+        });
         let baseline =
             self.font.metrics(size, location).ascent.round() - ((LINE_HEIGHT - height) / 2) as f32;
 
@@ -113,12 +153,25 @@ impl ControlTextRasterizer {
             .render();
         let mut pixels: Vec<_> = mask
             .into_iter()
-            .map(|alpha| Color {
-                a: ((u16::from(alpha) * u16::from(color.a) + 127) / 255) as u8,
-                ..color
+            .enumerate()
+            .map(|(index, coverage)| {
+                if selection_columns.contains(&(index % width as usize)) {
+                    blend_over(
+                        SELECTION_BACKGROUND,
+                        Color {
+                            a: coverage,
+                            ..Color::WHITE
+                        },
+                    )
+                } else {
+                    Color {
+                        a: ((u16::from(coverage) * u16::from(color.a) + 127) / 255) as u8,
+                        ..color
+                    }
+                }
             })
             .collect();
-        if let Some(caret_x) = caret_x {
+        if let Some(caret_x) = caret_x.filter(|_| !has_selection) {
             let column = (caret_x - offset) as usize;
             for row in pixels.chunks_exact_mut(width as usize) {
                 row[column] = color;
@@ -234,5 +287,54 @@ mod tests {
         assert_eq!(caret_column(&middle), 12);
         assert_eq!(caret_column(&end), 23);
         assert_ne!(first, middle);
+    }
+
+    #[test]
+    fn selection_paints_exact_advance_span_and_clips_to_the_control() {
+        let rasterizer = ControlTextRasterizer::new().unwrap();
+        let content = Rect::new(0.0, 0.0, 80.0, 17.0);
+        let value = "A éB";
+        let measure = |prefix| {
+            rasterizer
+                .rasterize(content, Color::BLACK, prefix, false)
+                .unwrap()
+                .unwrap()
+                .0
+                .width()
+        };
+        let selection = ControlTextSelection {
+            anchor: "A ".len(),
+            caret: "A é".len(),
+        };
+        let draw = |content, range| {
+            rasterizer
+                .rasterize_with_selection(content, Color::BLACK, value, Some(range))
+                .unwrap()
+                .unwrap()
+        };
+        let (forward, _) = draw(content, selection);
+        let reverse = ControlTextSelection {
+            anchor: selection.caret,
+            caret: selection.anchor,
+        };
+        assert_eq!(forward, draw(content, reverse).0);
+        let (start, end) = (measure("A "), measure("A é"));
+        for x in 0..forward.width() {
+            let pixel = forward.pixel(x, 0).unwrap();
+            if (start..end).contains(&x) {
+                assert_eq!(pixel, SELECTION_BACKGROUND);
+            } else {
+                assert_eq!(pixel.a, 0);
+            }
+        }
+        assert!((start..end).any(|x| (1..forward.height()).any(|y| {
+            forward
+                .pixel(x, y)
+                .is_some_and(|pixel| pixel != SELECTION_BACKGROUND)
+        })));
+        let narrow = Rect::new(0.0, 0.0, 4.0, 17.0);
+        let (clipped, rect) = draw(narrow, selection);
+        assert_eq!(rect, narrow);
+        assert_eq!(clipped.pixel(0, 0), Some(SELECTION_BACKGROUND));
     }
 }

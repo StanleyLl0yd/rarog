@@ -175,7 +175,7 @@ For a simple same-origin GET form, pass `--submit FIELD_ID TEXT X Y`. The engine
 
 Use `--edit TEXT X Y` to focus the painted text input at `X Y`, append `TEXT` to its current value and write the source frame with the edited value and caret. Use `--enter TEXT X Y` to submit the same edit with Enter and write the same-origin GET result.
 
-Both modes accept optional `ArrowLeft`, `ArrowRight` and `Backspace` arguments after the coordinates. For example, `--edit 'abc' 10 8 ArrowLeft Backspace` moves the caret before `c` and removes the preceding `b`.
+Both modes accept editing steps after the coordinates. Use `ArrowLeft` and `ArrowRight` to move the caret, `Shift+ArrowLeft` and `Shift+ArrowRight` to extend the highlight, `Backspace` to delete, and `Text=TEXT` to commit more text. For example, `--edit 'abc' 10 8 ArrowLeft Shift+ArrowLeft Text=x` selects `b` and replaces it with `x`.
 
 ## Development checks
 

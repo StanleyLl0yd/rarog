@@ -6,9 +6,11 @@ use crate::FormTextPaint;
 use rarog_compositor::FrameCause;
 use rarog_dom::{Document, ElementData, NodeId};
 use rarog_layout::fragment_for_dom;
+use rarog_paint::ControlTextSelection;
 use rarog_platform::{KeyState, KeyValue, PlatformInputEvent, TextInputEvent};
 use rarog_types::Point;
 use rarog_url::WebUrl;
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_FORM_TEXT_BYTES: usize = 1024;
@@ -21,6 +23,7 @@ pub enum FormInputOutcome {
     Ignored,
     ValueChanged,
     CaretMoved,
+    SelectionChanged,
     TextLimitExceeded,
     Submission(NavigationStartOutcome),
 }
@@ -29,6 +32,7 @@ pub(super) struct FormTextInput {
     node: NodeId,
     value: String,
     caret: usize,
+    anchor: usize,
     focused: bool,
     composing: bool,
 }
@@ -51,6 +55,7 @@ impl View {
                 self.form_text_input = Some(FormTextInput {
                     node,
                     caret: value.len(),
+                    anchor: value.len(),
                     value,
                     focused: true,
                     composing: false,
@@ -87,7 +92,6 @@ impl View {
         let outcome = match event {
             PlatformInputEvent::Keyboard(key)
                 if key.state == KeyState::Pressed
-                    && !key.modifiers.shift
                     && !key.modifiers.control
                     && !key.modifiers.alt
                     && !key.modifiers.meta
@@ -96,7 +100,7 @@ impl View {
                 let KeyValue::Named(name) = &key.key else {
                     return Ok(Outcome::Ignored);
                 };
-                if name == "Enter" && !key.repeat {
+                if name == "Enter" && !key.repeat && !key.modifiers.shift {
                     let url = self.implicit_form_target(input.node, &input.value);
                     return Ok(self
                         .begin_user_navigation(url)?
@@ -104,7 +108,9 @@ impl View {
                 }
                 self.form_text_input
                     .as_mut()
-                    .map_or(Outcome::Ignored, |input| input.apply_edit_key(name))
+                    .map_or(Outcome::Ignored, |input| {
+                        input.apply_edit_key(name, key.modifiers.shift)
+                    })
             }
             PlatformInputEvent::Text(event) => self
                 .form_text_input
@@ -112,7 +118,10 @@ impl View {
                 .map_or(Outcome::Ignored, |input| input.apply_text_event(event)),
             _ => Outcome::Ignored,
         };
-        if matches!(outcome, Outcome::ValueChanged | Outcome::CaretMoved) {
+        if matches!(
+            outcome,
+            Outcome::ValueChanged | Outcome::CaretMoved | Outcome::SelectionChanged
+        ) {
             self.request_frame(FrameCause::SceneChange);
         }
         Ok(outcome)
@@ -152,7 +161,10 @@ impl View {
         Some(FormTextPaint {
             node: input.node,
             value: input.value.clone(),
-            caret: input.focused.then_some(input.caret),
+            selection: input.focused.then_some(ControlTextSelection {
+                anchor: input.anchor,
+                caret: input.caret,
+            }),
         })
     }
 
@@ -321,35 +333,64 @@ impl View {
 }
 
 impl FormTextInput {
-    fn apply_edit_key(&mut self, name: &str) -> FormInputOutcome {
+    fn selection(&self) -> Range<usize> {
+        self.anchor.min(self.caret)..self.anchor.max(self.caret)
+    }
+
+    fn previous_grapheme(&self) -> Option<usize> {
+        grapheme_offsets(&self.value)
+            .take_while(|&offset| offset < self.caret)
+            .last()
+    }
+
+    fn apply_edit_key(&mut self, name: &str, extend_selection: bool) -> FormInputOutcome {
         use FormInputOutcome as Outcome;
+        let selection = self.selection();
         match name {
-            "ArrowLeft" | "Backspace" => {
-                let Some(start) = grapheme_offsets(&self.value)
-                    .take_while(|&offset| offset < self.caret)
-                    .last()
-                else {
+            "ArrowLeft" | "ArrowRight" => {
+                if !extend_selection && !selection.is_empty() {
+                    self.caret = if name == "ArrowLeft" {
+                        selection.start
+                    } else {
+                        selection.end
+                    };
+                    self.anchor = self.caret;
+                    return Outcome::SelectionChanged;
+                }
+                let next = if name == "ArrowLeft" {
+                    self.previous_grapheme()
+                } else {
+                    grapheme_offsets(&self.value).find(|&offset| offset > self.caret)
+                };
+                let Some(next) = next else {
                     return Outcome::Ignored;
                 };
-                if name == "ArrowLeft" {
-                    self.caret = start;
-                    return Outcome::CaretMoved;
+                self.caret = next;
+                if extend_selection {
+                    Outcome::SelectionChanged
+                } else {
+                    self.anchor = next;
+                    Outcome::CaretMoved
                 }
-                self.value.replace_range(start..self.caret, "");
+            }
+            "Backspace" if !extend_selection => {
+                let removed = if selection.is_empty() {
+                    let Some(start) = self.previous_grapheme() else {
+                        return Outcome::Ignored;
+                    };
+                    start..self.caret
+                } else {
+                    selection
+                };
+                let start = removed.start;
+                self.value.replace_range(removed, "");
                 // Deletion can join the clusters on either side of the removed text.
                 self.caret = grapheme_offsets(&self.value)
                     .take_while(|&offset| offset <= start)
                     .last()
                     .unwrap_or(0);
+                self.anchor = self.caret;
                 Outcome::ValueChanged
-            }
-            "ArrowRight" => {
-                let Some(end) = grapheme_offsets(&self.value).find(|&offset| offset > self.caret)
-                else {
-                    return Outcome::Ignored;
-                };
-                self.caret = end;
-                Outcome::CaretMoved
             }
             _ => Outcome::Ignored,
         }
@@ -364,16 +405,18 @@ impl FormTextInput {
                 let Some(text) = sanitize_text_input(text) else {
                     return Outcome::TextLimitExceeded;
                 };
-                if self.value.len() + text.len() > MAX_FORM_TEXT_BYTES {
+                let selection = self.selection();
+                if self.value.len() - selection.len() + text.len() > MAX_FORM_TEXT_BYTES {
                     return Outcome::TextLimitExceeded;
                 }
                 if !text.is_empty() {
-                    self.value.insert_str(self.caret, &text);
-                    let inserted_end = self.caret + text.len();
+                    let inserted_end = selection.start + text.len();
+                    self.value.replace_range(selection, &text);
                     // Inserted text can join the following cluster.
                     self.caret = grapheme_offsets(&self.value)
                         .find(|&offset| offset >= inserted_end)
                         .unwrap_or(self.value.len());
+                    self.anchor = self.caret;
                     return Outcome::ValueChanged;
                 }
             }

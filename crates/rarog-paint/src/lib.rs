@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 mod control_text;
-pub use control_text::ControlTextRasterizer;
+pub use control_text::{ControlTextRasterizer, ControlTextSelection};
 
 pub const MAX_FRAMEBUFFER_PIXELS: u64 = 67_108_864;
 

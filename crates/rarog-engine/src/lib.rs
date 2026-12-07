@@ -18,9 +18,10 @@ use rarog_layout::{
     relayout_tree,
 };
 use rarog_paint::{
-    ControlTextRasterizer, DamageRegion, DisplayCommand, DisplayList, DisplayListError,
-    Framebuffer, FramebufferError, build_display_list, build_display_list_with_positioned_images,
-    replace_display_items_for_fragment, replace_display_items_for_fragments,
+    ControlTextRasterizer, ControlTextSelection, DamageRegion, DisplayCommand, DisplayList,
+    DisplayListError, Framebuffer, FramebufferError, build_display_list,
+    build_display_list_with_positioned_images, replace_display_items_for_fragment,
+    replace_display_items_for_fragments,
 };
 use rarog_resources::{
     DecodedImage, ImageDecodeOutcome, ImageDecodeQueue, ImageDecodeQueueError,
@@ -355,7 +356,7 @@ impl DocumentEditor<'_> {
 pub(crate) struct FormTextPaint {
     node: NodeId,
     value: String,
-    caret: Option<usize>,
+    selection: Option<ControlTextSelection>,
 }
 
 pub struct RenderSession {
@@ -647,11 +648,11 @@ impl RenderSession {
                 }
             };
             match rasterizer
-                .rasterize_with_caret(
+                .rasterize_with_selection(
                     control.boxes.content_box,
                     control.style.color,
                     &text.value,
-                    text.caret,
+                    text.selection,
                 )
                 .map_err(ImageDecodeQueueError::from)?
             {

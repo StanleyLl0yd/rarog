@@ -33,7 +33,7 @@ pub(super) enum PageAction {
     EditText {
         text: String,
         point: Point,
-        keys: Vec<String>,
+        edits: Vec<PlatformInputEvent>,
         submit: bool,
     },
 }
@@ -287,24 +287,23 @@ fn render_document(
             PageAction::EditText {
                 text,
                 point,
-                keys,
+                edits,
                 submit,
             } => {
                 if !view.focus_form_text_input_at(point) {
                     return Err("no eligible painted text input at those coordinates".into());
                 }
                 let commit = PlatformInputEvent::Text(TextInputEvent::Commit { text });
-                if view.handle_form_input(&commit)? == FormInputOutcome::TextLimitExceeded {
-                    return Err("text input limit exceeded".into());
-                }
-                for key in keys {
-                    view.handle_form_input(&keyboard_press(&key)?)?;
+                for event in std::iter::once(commit).chain(edits) {
+                    if view.handle_form_input(&event)? == FormInputOutcome::TextLimitExceeded {
+                        return Err("text input limit exceeded".into());
+                    }
                 }
                 if !submit {
                     return render_page(&mut view, initial_resources);
                 }
                 view.render(RenderOptions::default().viewport)?;
-                let outcome = match view.handle_form_input(&keyboard_press("Enter")?)? {
+                let outcome = match view.handle_form_input(&keyboard_press("Enter", false)?)? {
                     FormInputOutcome::Submission(outcome) => Some(outcome),
                     _ => None,
                 };
@@ -331,13 +330,32 @@ fn render_document(
     render_page(&mut view, (loaded, discovered))
 }
 
-fn keyboard_press(name: &str) -> Result<PlatformInputEvent, Box<dyn Error>> {
+pub(super) fn edit_event(edit: &str) -> Option<PlatformInputEvent> {
+    if let Some(text) = edit.strip_prefix("Text=") {
+        return Some(PlatformInputEvent::Text(TextInputEvent::Commit {
+            text: text.into(),
+        }));
+    }
+    let (name, shift) = edit
+        .strip_prefix("Shift+")
+        .map_or((edit, false), |name| (name, true));
+    match name {
+        "ArrowLeft" | "ArrowRight" => keyboard_press(name, shift).ok(),
+        "Backspace" if !shift => keyboard_press(name, false).ok(),
+        _ => None,
+    }
+}
+
+fn keyboard_press(name: &str, shift: bool) -> Result<PlatformInputEvent, Box<dyn Error>> {
     Ok(PlatformInputEvent::Keyboard(KeyboardInputEvent {
         state: KeyState::Pressed,
         physical_key: PhysicalKey::code(name)?,
         key: KeyValue::named(name)?,
         repeat: false,
-        modifiers: ModifierState::default(),
+        modifiers: ModifierState {
+            shift,
+            ..ModifierState::default()
+        },
     }))
 }
 
@@ -449,7 +467,7 @@ fn decode_png(kind: &str, input: &[u8], limits: ImageResourceLimits) -> Option<D
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpNetwork, PageAction, agent, decode_png, render_document};
+    use super::{HttpNetwork, PageAction, agent, decode_png, edit_event, render_document};
     use rarog_fetch::{
         CredentialsMode, FetchErrorKind, FetchLimits, FetchRequest, NetworkCapability, NetworkPoll,
     };
@@ -738,7 +756,7 @@ mod tests {
             Some(PageAction::EditText {
                 text: "Edit".into(),
                 point: Point { x: 10.0, y: 8.0 },
-                keys: vec!["ArrowLeft".into()],
+                edits: vec![edit_event("ArrowLeft").unwrap()],
                 submit: false,
             }),
             &mut HttpNetwork::new(agent(None)),
@@ -810,9 +828,11 @@ mod tests {
         let page = render_document(
             &format!("{url}/index.html"),
             Some(PageAction::EditText {
-                text: "snow & 雪e\u{301}!".into(),
+                text: "snow & e\u{301}!".into(),
                 point: Point { x: 10.0, y: 8.0 },
-                keys: vec!["ArrowLeft".into(), "Backspace".into()],
+                edits: ["ArrowLeft", "Shift+ArrowLeft", "Text=雪"]
+                    .map(|edit| edit_event(edit).unwrap())
+                    .into(),
                 submit: true,
             }),
             &mut HttpNetwork::new(agent(None)),

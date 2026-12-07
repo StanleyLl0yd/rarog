@@ -527,6 +527,112 @@ fn arrow_keys_and_backspace_edit_graphemes_in_the_frame_and_get_query() {
 }
 
 #[test]
+fn highlighted_graphemes_are_replaced_or_deleted_before_submission() {
+    use FormInputOutcome::{CaretMoved, SelectionChanged, ValueChanged};
+
+    let mut view = new_view(ResourceBudget::default());
+    let html = format!(
+        "{EDITABLE_FORM_STYLE}<form action=/results><input name=q value='Ae\u{301}👩🏽‍💻Z'><button>Find</button></form>"
+    );
+    commit_fixture(&mut view, &html);
+    assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
+    let press = |view: &mut View, key, shift| {
+        view.handle_form_input(&PlatformInputEvent::Keyboard(KeyboardInputEvent {
+            modifiers: ModifierState {
+                shift,
+                ..ModifierState::default()
+            },
+            ..named_key(key)
+        }))
+        .unwrap()
+    };
+    assert_eq!(press(&mut view, "ArrowLeft", false), CaretMoved);
+    let caret_only = view.render(VIEWPORT).unwrap().framebuffer.stable_hash64();
+    assert_eq!(press(&mut view, "ArrowLeft", true), SelectionChanged);
+    let selected = view.render(VIEWPORT).unwrap();
+    let selected_hash = selected.framebuffer.stable_hash64();
+    assert_ne!(selected_hash, caret_only);
+    assert!(!selected.damage.rects.is_empty());
+    assert_eq!(view.focused_form_text_value(), Some("Ae\u{301}👩🏽‍💻Z"));
+    assert_eq!(press(&mut view, "ArrowLeft", true), SelectionChanged);
+    assert_eq!(press(&mut view, "ArrowRight", true), SelectionChanged);
+    assert_eq!(
+        view.render(VIEWPORT).unwrap().framebuffer.stable_hash64(),
+        selected_hash
+    );
+
+    assert_eq!(press(&mut view, "ArrowRight", false), SelectionChanged);
+    assert_eq!(
+        view.render(VIEWPORT).unwrap().framebuffer.stable_hash64(),
+        caret_only
+    );
+    assert_eq!(press(&mut view, "ArrowLeft", false), CaretMoved);
+    assert_eq!(press(&mut view, "ArrowRight", true), SelectionChanged);
+    assert_eq!(press(&mut view, "Backspace", false), ValueChanged);
+    assert_eq!(view.focused_form_text_value(), Some("Ae\u{301}Z"));
+    assert_eq!(press(&mut view, "ArrowLeft", true), SelectionChanged);
+    assert_eq!(
+        view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+            text: "雪 &é".into(),
+        }))
+        .unwrap(),
+        ValueChanged
+    );
+    assert_eq!(view.focused_form_text_value(), Some("A雪 &éZ"));
+    let edited = view.render(VIEWPORT).unwrap();
+    assert_ne!(edited.framebuffer.stable_hash64(), selected_hash);
+    let FormInputOutcome::Submission(NavigationStartOutcome::Started(start)) =
+        press(&mut view, "Enter", false)
+    else {
+        panic!("expected edited GET submission");
+    };
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/results?q=A%E9%9B%AA+%26%C3%A9Z"
+    );
+}
+
+#[test]
+fn replacement_budget_accounts_for_selection_without_losing_it_on_rejection() {
+    use FormInputOutcome::{SelectionChanged, TextLimitExceeded, ValueChanged};
+
+    let mut view = new_view(ResourceBudget::default());
+    let original = "x".repeat(1024);
+    let html = format!(
+        "{EDITABLE_FORM_STYLE}<form><input name=q value='{original}'><button>Find</button></form>"
+    );
+    commit_fixture(&mut view, &html);
+    assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
+    assert_eq!(
+        view.handle_form_input(&PlatformInputEvent::Keyboard(KeyboardInputEvent {
+            modifiers: ModifierState {
+                shift: true,
+                ..ModifierState::default()
+            },
+            ..named_key("ArrowLeft")
+        }))
+        .unwrap(),
+        SelectionChanged
+    );
+    let selected_hash = view.render(VIEWPORT).unwrap().framebuffer.stable_hash64();
+    let commit = |view: &mut View, text: &str| {
+        view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+            text: text.into(),
+        }))
+        .unwrap()
+    };
+    assert_eq!(commit(&mut view, "é"), TextLimitExceeded);
+    assert_eq!(
+        view.render(VIEWPORT).unwrap().framebuffer.stable_hash64(),
+        selected_hash
+    );
+    assert_eq!(view.focused_form_text_value(), Some(original.as_str()));
+    assert_eq!(commit(&mut view, "!"), ValueChanged);
+    let expected = format!("{}!", &original[..1023]);
+    assert_eq!(view.focused_form_text_value(), Some(expected.as_str()));
+}
+
+#[test]
 fn text_mutations_keep_the_caret_outside_clusters_joined_at_the_edit() {
     use FormInputOutcome::{CaretMoved, Ignored, ValueChanged};
 
