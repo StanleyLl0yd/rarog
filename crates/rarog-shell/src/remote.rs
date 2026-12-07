@@ -18,15 +18,20 @@ use ureq::tls::{RootCerts, TlsConfig};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) enum LinkActivation {
-    Named(String),
-    Painted(Point),
+pub(super) enum PageAction {
+    FollowLink(String),
+    ClickLink(Point),
+    SubmitGetForm {
+        field_id: String,
+        text: String,
+        point: Point,
+    },
 }
 
 pub(super) fn render_url(
     url: &str,
     output: &str,
-    selection: Option<LinkActivation>,
+    selection: Option<PageAction>,
 ) -> Result<(), Box<dyn Error>> {
     let page = render_document(
         url,
@@ -225,7 +230,7 @@ struct RenderedPage {
 
 fn render_document(
     url: &str,
-    selection: Option<LinkActivation>,
+    selection: Option<PageAction>,
     network: &mut HttpNetwork,
 ) -> Result<RenderedPage, Box<dyn Error>> {
     let engine = Engine::builder().build()?;
@@ -246,24 +251,36 @@ fn render_document(
         &mut view, &mut host, capability, navigation, request, network,
     )?;
     let (loaded, discovered) = if let Some(selection) = selection {
-        let (outcome, missing) = match selection {
-            LinkActivation::Named(element_id) => (
+        let (outcome, missing, blocked) = match selection {
+            PageAction::FollowLink(element_id) => (
                 view.begin_named_link_navigation(&element_id)?,
                 "no eligible same-origin link with that HTML id",
+                "link navigation was blocked",
             ),
-            LinkActivation::Painted(point) => {
+            PageAction::ClickLink(point) => {
                 view.render(RenderOptions::default().viewport)?;
                 (
                     view.begin_painted_link_navigation(point)?,
                     "no eligible same-origin painted link at those coordinates",
+                    "link navigation was blocked",
+                )
+            }
+            PageAction::SubmitGetForm {
+                field_id,
+                text,
+                point,
+            } => {
+                view.render(RenderOptions::default().viewport)?;
+                (
+                    view.begin_painted_get_form_navigation(point, &field_id, &text)?,
+                    "no eligible same-origin GET form for that field and submit point",
+                    "form navigation was blocked",
                 )
             }
         };
         let start = match outcome {
             Some(NavigationStartOutcome::Started(start)) => start,
-            Some(NavigationStartOutcome::Blocked) => {
-                return Err("link navigation was blocked".into());
-            }
+            Some(NavigationStartOutcome::Blocked) => return Err(blocked.into()),
             None => return Err(missing.into()),
         };
         let (navigation, request) = start.into_parts().0.into_parts();
@@ -378,7 +395,7 @@ fn decode_png(kind: &str, input: &[u8], limits: ImageResourceLimits) -> Option<D
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpNetwork, LinkActivation, agent, decode_png, render_document};
+    use super::{HttpNetwork, PageAction, agent, decode_png, render_document};
     use rarog_fetch::{
         CredentialsMode, FetchErrorKind, FetchLimits, FetchRequest, NetworkCapability, NetworkPoll,
     };
@@ -556,7 +573,7 @@ mod tests {
         ]);
         let page = render_document(
             &format!("{url}/catalog/index.html"),
-            Some(LinkActivation::Named("details".into())),
+            Some(PageAction::FollowLink("details".into())),
             &mut HttpNetwork::new(agent(None)),
         )
         .unwrap();
@@ -598,7 +615,52 @@ mod tests {
         ]);
         let page = render_document(
             &format!("{url}/index.html"),
-            Some(LinkActivation::Painted(Point { x: 82.0, y: 12.0 })),
+            Some(PageAction::ClickLink(Point { x: 82.0, y: 12.0 })),
+            &mut HttpNetwork::new(agent(None)),
+        )
+        .unwrap();
+        assert_eq!((page.loaded, page.discovered), (1, 1));
+        let pixels = page.ppm.splitn(4, |&byte| byte == b'\n').nth(3).unwrap();
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 255, 0]));
+        assert!(!pixels.chunks_exact(3).any(|pixel| pixel == [255, 0, 0]));
+        assert_eq!(server.join().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn loopback_get_form_replaces_action_query_and_renders_results() {
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/catalog/index.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><base href=/shop/><link rel=stylesheet href=form.css><form action=results?old=1#items><input type=hidden name=scope value=catalog><input type=text id=term name=q required><button name=go value=search><span>Find</span></button></form>",
+            },
+            Reply {
+                path: "/shop/form.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"body{margin:0} input[type=hidden]{display:none} input[type=text]{display:block;width:80px;height:20px;background:silver} button{display:block;width:80px;height:24px;background:red}",
+            },
+            Reply {
+                path: "/shop/results?scope=catalog&q=A+B%2Bcaf%C3%A9%26%3F%7E%25%21&go=search",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=results.css><p>Results</p>",
+            },
+            Reply {
+                path: "/shop/results.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p{width:24px;height:24px;background:lime}",
+            },
+        ]);
+        let page = render_document(
+            &format!("{url}/catalog/index.html"),
+            Some(PageAction::SubmitGetForm {
+                field_id: "term".into(),
+                text: "A B+café&?~%\r\n!".into(),
+                point: Point { x: 30.0, y: 29.0 },
+            }),
             &mut HttpNetwork::new(agent(None)),
         )
         .unwrap();

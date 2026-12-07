@@ -31,6 +31,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+mod forms;
 mod subresources;
 pub use subresources::{DocumentSubresource, DocumentSubresourceError, DocumentSubresourceId};
 
@@ -599,6 +600,7 @@ struct LoadedDocument {
     source: String,
     base_url: BaseUrl,
     document_url: Option<WebUrl>,
+    has_enforcing_csp_header: bool,
 }
 
 struct PendingNavigation {
@@ -799,7 +801,12 @@ impl View {
         let source = source.into();
         self.validate_document_source(&source)?;
         self.cancel_pending_navigation();
-        self.install_document(source, base_url.into(), None)?;
+        self.install_document(LoadedDocument {
+            source,
+            base_url: base_url.into(),
+            document_url: None,
+            has_enforcing_csp_header: false,
+        })?;
         self.document_origin = None;
         Ok(())
     }
@@ -830,7 +837,7 @@ impl View {
         &mut self,
         element_id: &str,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
-        self.begin_link_navigation(self.named_link_target(element_id))
+        self.begin_user_navigation(self.named_link_target(element_id))
     }
 
     /// Activate the HTML link owning the topmost painted item at a viewport point.
@@ -839,10 +846,10 @@ impl View {
         &mut self,
         point: Point,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
-        self.begin_link_navigation(self.painted_link_target(point))
+        self.begin_user_navigation(self.painted_link_target(point))
     }
 
-    fn begin_link_navigation(
+    fn begin_user_navigation(
         &mut self,
         target: Option<WebUrl>,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
@@ -864,6 +871,16 @@ impl View {
     }
 
     fn painted_link_target(&self, point: Point) -> Option<WebUrl> {
+        let (_, anchor) = self
+            .painted_activation_path(point)?
+            .find(|(_, element)| element.tag_name.as_str() == "a")?;
+        self.link_target(self.session.as_ref()?.document(), anchor)
+    }
+
+    fn painted_activation_path(
+        &self,
+        point: Point,
+    ) -> Option<impl Iterator<Item = (NodeId, &ElementData)> + Clone> {
         let session = self.session.as_ref()?;
         let document = session.document();
         if self.document_subresources.presentation_pending
@@ -879,23 +896,15 @@ impl View {
             session.viewport_translation(),
             point,
         )?;
-        let mut current = item.fragment_in(&session.layout().fragments)?.dom_node;
-        let mut anchor = None;
-        while let Some(id) = current {
-            let node = document.node(id)?;
-            if let NodeKind::Element(element) = &node.kind {
-                if element.namespace == Namespace::Html {
-                    if element.attributes.contains_key("inert") {
-                        return None;
-                    }
-                    if anchor.is_none() && element.tag_name.as_str() == "a" {
-                        anchor = Some(element);
-                    }
-                }
-            }
-            current = node.parent;
+        let hit = item.fragment_in(&session.layout().fragments)?.dom_node?;
+        let path = html_ancestor_path(document, hit);
+        if path
+            .clone()
+            .any(|(_, element)| element.attributes.contains_key("inert"))
+        {
+            return None;
         }
-        self.link_target(document, anchor?)
+        Some(path)
     }
 
     fn link_target(&self, document: &Document, element: &ElementData) -> Option<WebUrl> {
@@ -905,23 +914,12 @@ impl View {
         if element.tag_name.as_str() != "a" || attributes.contains_key("download") {
             return None;
         }
-        let target = attributes.get("target").or_else(|| {
-            html_elements(document).find_map(|(_, element)| {
-                (element.tag_name.as_str() == "base")
-                    .then(|| element.attributes.get("target"))
-                    .flatten()
-            })
-        });
-        if target.is_some_and(|target| !target.is_empty() && !target.eq_ignore_ascii_case("_self"))
-        {
+        if !targets_current_context(document, element) {
             return None;
         }
         let href = attributes.get("href")?;
         let url = document_base_url(document, document_url).join(href).ok()?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.origin().as_ref() != Ok(origin)
+        if !is_same_origin_http(&url, origin)
             || url.without_fragment() == document_url.without_fragment()
         {
             return None;
@@ -1066,9 +1064,16 @@ impl View {
             Ok((source, final_url, origin)) => {
                 let source_bytes = response.body().len();
                 let status = response.status();
-                let base_url = BaseUrl::new(final_url.as_str());
-                if let Err(error) = self.install_document(source, base_url, Some(final_url.clone()))
-                {
+                let has_enforcing_csp_header = response
+                    .headers()
+                    .get_first("content-security-policy")
+                    .is_some();
+                if let Err(error) = self.install_document(LoadedDocument {
+                    source,
+                    base_url: BaseUrl::new(final_url.as_str()),
+                    document_url: Some(final_url.clone()),
+                    has_enforcing_csp_header,
+                }) {
                     let error = navigation_engine_error(error);
                     self.shared
                         .event_sink
@@ -1081,11 +1086,7 @@ impl View {
                     return NavigationCompletion::Failed(error);
                 }
                 self.document_origin = Some(origin);
-                if response
-                    .headers()
-                    .get_first("content-security-policy")
-                    .is_none()
-                {
+                if !has_enforcing_csp_header {
                     self.document_subresources.navigation = Some(navigation);
                 }
                 let commit = NavigationCommit {
@@ -1214,24 +1215,15 @@ impl View {
         Ok(())
     }
 
-    fn install_document(
-        &mut self,
-        source: String,
-        base_url: BaseUrl,
-        document_url: Option<WebUrl>,
-    ) -> Result<(), EngineError> {
-        self.validate_document_source(&source)?;
+    fn install_document(&mut self, document: LoadedDocument) -> Result<(), EngineError> {
+        self.validate_document_source(&document.source)?;
 
         self.shared.event_sink.on_event(&ViewEvent::DocumentLoaded {
             view: self.id,
-            base_url: base_url.clone(),
-            source_bytes: source.len(),
+            base_url: document.base_url.clone(),
+            source_bytes: document.source.len(),
         });
-        self.loaded = Some(LoadedDocument {
-            source,
-            base_url,
-            document_url,
-        });
+        self.loaded = Some(document);
         self.viewport = None;
         self.session = None;
         self.document_subresources = subresources::DocumentSubresources::default();
@@ -1417,17 +1409,69 @@ fn document_base_url(document: &Document, document_url: &WebUrl) -> WebUrl {
         .unwrap_or_else(|| document_url.clone())
 }
 
+fn is_same_origin_http(url: &WebUrl, origin: &Origin) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.origin().as_ref() == Ok(origin)
+}
+
+fn html_ancestor_path(
+    document: &Document,
+    node: NodeId,
+) -> impl Iterator<Item = (NodeId, &ElementData)> + Clone {
+    std::iter::successors(Some(node), |&id| document.node(id)?.parent).filter_map(|id| {
+        match &document.node(id)?.kind {
+            NodeKind::Element(element) if element.namespace == Namespace::Html => {
+                Some((id, element))
+            }
+            _ => None,
+        }
+    })
+}
+
+fn has_meta_csp(document: &Document) -> bool {
+    html_elements(document).any(|(_, element)| {
+        element.tag_name.as_str() == "meta"
+            && element
+                .attributes
+                .get("http-equiv")
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("content-security-policy"))
+    })
+}
+
+fn targets_current_context(document: &Document, element: &ElementData) -> bool {
+    element
+        .attributes
+        .get("target")
+        .or_else(|| {
+            html_elements(document).find_map(|(_, element)| {
+                (element.tag_name.as_str() == "base")
+                    .then(|| element.attributes.get("target"))
+                    .flatten()
+            })
+        })
+        .is_none_or(|target| target.is_empty() || target.eq_ignore_ascii_case("_self"))
+}
+
 fn html_elements(document: &Document) -> impl Iterator<Item = (NodeId, &ElementData)> {
-    let mut stack = vec![document.root()];
+    html_elements_from(document, document.root(), |tag| {
+        matches!(tag, "template" | "picture" | "noscript")
+    })
+}
+
+fn html_elements_from(
+    document: &Document,
+    root: NodeId,
+    skip: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = (NodeId, &ElementData)> {
+    let mut stack = vec![root];
     std::iter::from_fn(move || {
         while let Some(id) = stack.pop() {
             let node = document.node(id)?;
             if let NodeKind::Element(element) = &node.kind {
                 if element.namespace == Namespace::Html {
-                    if !matches!(
-                        element.tag_name.as_str(),
-                        "template" | "picture" | "noscript"
-                    ) {
+                    if !skip(element.tag_name.as_str()) {
                         stack.extend(node.children.iter().rev().copied());
                         return Some((id, element));
                     }

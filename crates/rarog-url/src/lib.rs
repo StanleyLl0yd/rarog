@@ -158,6 +158,18 @@ impl WebUrl {
         inner.set_fragment(None);
         Self { inner }
     }
+
+    /// Replace the query with UTF-8 application/x-www-form-urlencoded form data.
+    pub fn with_form_query(
+        mut self,
+        entries: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
+    ) -> Self {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(entries)
+            .finish();
+        self.inner.set_query(Some(&query));
+        self
+    }
 }
 
 impl fmt::Display for WebUrl {

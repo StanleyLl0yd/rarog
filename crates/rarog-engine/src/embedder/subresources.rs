@@ -1,6 +1,7 @@
 use super::{
     BaseUrl, EngineError, FrameCause, NavigationId, RequestDestination, RequestDisposition,
-    ResourceRequest, View, ViewId, document_base_url, html_elements,
+    ResourceRequest, View, ViewId, document_base_url, has_meta_csp, html_elements,
+    is_same_origin_http,
 };
 use crate::RenderError;
 use rarog_dom::{Document, ElementData, NodeId};
@@ -157,10 +158,7 @@ impl View {
         let base = document_base_url(document, document_url);
 
         self.document_subresources.navigation = None;
-        if html_elements(document).any(|(_, element)| {
-            element.tag_name.as_str() == "meta"
-                && attr_is(element, "http-equiv", "content-security-policy")
-        }) {
+        if has_meta_csp(document) {
             return Ok(Vec::new());
         }
 
@@ -189,11 +187,7 @@ impl View {
             let Ok(url) = base.join(source).map(|url| url.without_fragment()) else {
                 continue;
             };
-            if !matches!(url.scheme(), "http" | "https")
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.origin().as_ref() != Ok(origin)
-            {
+            if !is_same_origin_http(&url, origin) {
                 continue;
             }
             if self.request_resource(ResourceRequest::new(

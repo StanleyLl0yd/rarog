@@ -171,6 +171,8 @@ Pass `--follow LINK_ID` after the URL or output path to follow one same-origin H
 
 Pass `--click X Y` to select the same-origin link owning the topmost painted pixel at viewport coordinates `X Y`. Render the source page first to locate the link in the frame, then pass the coordinates to write the destination frame.
 
+For a simple same-origin GET form, pass `--submit FIELD_ID TEXT X Y`. The engine uses `TEXT` for the text input with that HTML `id` and activates the painted submit button at viewport coordinates `X Y`. The output is the result page's frame.
+
 ## Development checks
 
 The same core checks used by CI include:

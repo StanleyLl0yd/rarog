@@ -90,7 +90,12 @@ struct FixturePolicy;
 
 impl HostPolicy for FixturePolicy {
     fn allow_navigation(&self, _view: ViewId, request: &NavigationRequest) -> bool {
-        !request.url.as_str().ends_with("/denied.html")
+        !request
+            .url
+            .as_str()
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|path| path.ends_with("/denied.html"))
             && (!request.url.as_str().contains("/assets/details.html") || request.user_initiated)
     }
 
@@ -313,6 +318,126 @@ fn painted_link_navigation_does_not_pass_through_a_painted_sibling() {
     assert_eq!(
         start.transport().request().url().as_str(),
         "https://app.example.test/catalog/item.html"
+    );
+}
+
+const FORM_STYLE: &str = "<!doctype html><style>body{margin:0}input{display:none}button{display:block;width:80px;height:24px;background:red}</style>";
+const FORM_FIELD: &str = "<input id=term name=q required>";
+const SUBMIT_POINT: Point = Point { x: 10.0, y: 12.0 };
+
+#[test]
+fn painted_get_form_uses_current_document_for_empty_action_and_applies_host_policy() {
+    let mut view = new_view(ResourceBudget::default());
+    let html = format!(
+        "{FORM_STYLE}<base href=/assets/><form action=''>{FORM_FIELD}<button>Find</button></form>"
+    );
+    commit_fixture(&mut view, &html);
+    let (previous, _) = navigate(&mut view, URL);
+    for (field, text) in [
+        ("missing", "query"),
+        ("term", "\r\n"),
+        ("term", &"x".repeat(1025)),
+    ] {
+        assert_eq!(
+            view.begin_painted_get_form_navigation(SUBMIT_POINT, field, text)
+                .unwrap(),
+            None
+        );
+    }
+    assert_eq!(view.pending_navigation(), Some(previous));
+    let Some(NavigationStartOutcome::Started(start)) = view
+        .begin_painted_get_form_navigation(SUBMIT_POINT, "term", "snow + 雪")
+        .unwrap()
+    else {
+        panic!("expected a GET form navigation");
+    };
+    assert_eq!(start.superseded(), Some(previous));
+    assert_eq!(start.transport().request().method().as_str(), "GET");
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/catalog/index.html?q=snow+%2B+%E9%9B%AA"
+    );
+
+    let html =
+        format!("{FORM_STYLE}<form action=/denied.html>{FORM_FIELD}<button>Find</button></form>");
+    commit_fixture(&mut view, &html);
+    assert_eq!(
+        view.begin_painted_get_form_navigation(SUBMIT_POINT, "term", "query")
+            .unwrap(),
+        Some(NavigationStartOutcome::Blocked)
+    );
+    assert_eq!(view.pending_navigation(), None);
+}
+
+#[test]
+fn painted_get_form_declines_unsupported_fields_targets_and_enforcing_csp() {
+    let mut view = new_view(ResourceBudget::default());
+    for (form, attrs, extra) in [
+        ("method=post", "", ""),
+        ("action=https://other.example.test/", "", ""),
+        ("target=_blank", "", ""),
+        ("", "disabled", ""),
+        ("", "formaction=/different", ""),
+        ("", "", "<input id=other name=additional>"),
+        ("", "", "<input type=password name=private>"),
+    ] {
+        let html = format!(
+            "{FORM_STYLE}<form {form}>{FORM_FIELD}{extra}<button {attrs}>Find</button></form>"
+        );
+        commit_fixture(&mut view, &html);
+        assert_eq!(
+            view.begin_painted_get_form_navigation(SUBMIT_POINT, "term", "query")
+                .unwrap(),
+            None,
+            "{form} {attrs} {extra}"
+        );
+        assert_eq!(view.pending_navigation(), None);
+    }
+    let html = format!(
+        "{FORM_STYLE}<form id=search>{FORM_FIELD}<button>Find</button></form><input form=search type=hidden name=external>"
+    );
+    commit_fixture(&mut view, &html);
+    assert_eq!(
+        view.begin_painted_get_form_navigation(SUBMIT_POINT, "term", "query")
+            .unwrap(),
+        None
+    );
+    let html = format!(
+        "{FORM_STYLE}<meta http-equiv=content-security-policy content=\"form-action 'none'\"><form>{FORM_FIELD}<button>Find</button></form>"
+    );
+    commit_fixture(&mut view, &html);
+    assert_eq!(
+        view.begin_painted_get_form_navigation(SUBMIT_POINT, "term", "query")
+            .unwrap(),
+        None
+    );
+
+    let mut headers = HeaderList::default();
+    headers
+        .append("content-type", "text/html; charset=utf-8")
+        .unwrap();
+    headers
+        .append("content-security-policy", "form-action 'none'")
+        .unwrap();
+    let html = format!("{FORM_STYLE}<form>{FORM_FIELD}<button>Find</button></form>");
+    let (id, _) = navigate(&mut view, URL);
+    let reply = FetchResponse::try_new(
+        Some(WebUrl::parse(URL).unwrap()),
+        200,
+        headers,
+        html.into_bytes(),
+        usize::MAX,
+    )
+    .unwrap();
+    assert!(matches!(
+        view.complete_navigation(id, reply),
+        NavigationCompletion::Committed(_)
+    ));
+    view.render(VIEWPORT).unwrap();
+    assert_eq!(
+        view.begin_painted_get_form_navigation(SUBMIT_POINT, "term", "query")
+            .unwrap(),
+        None
     );
 }
 
