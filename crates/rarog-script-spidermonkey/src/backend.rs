@@ -25,6 +25,8 @@ use rarog_script::{
     ScriptRealmLimits, ScriptRuntime, ScriptSource,
 };
 
+mod document;
+
 type PersistentObject = RootedTraceableBox<Heap<*mut JSObject>>;
 type PersistentValue = RootedTraceableBox<Heap<JSVal>>;
 
@@ -355,6 +357,7 @@ mod tests {
 
     #[test]
     fn real_spidermonkey_runtime_obeys_the_script_contract() {
+        use rarog_script::DocumentScriptRuntime;
         let engine = SpiderMonkeyEngine::initialize().unwrap();
         let mut runtime = engine.create_runtime().unwrap();
         let realm = runtime.create_realm(limits()).unwrap();
@@ -446,5 +449,32 @@ mod tests {
                 .unwrap();
         }
         runtime.destroy_realm(limited.id()).unwrap();
+
+        let initial = "\"\\\n雪 🦅";
+        let source = ScriptSource::new(
+            "const root = document.documentElement; root.className += ' changed';",
+        );
+        assert_eq!(
+            runtime
+                .evaluate_document_script(source, Some(initial))
+                .unwrap(),
+            Some(format!("{initial} changed")),
+        );
+        let thrown = ScriptSource::new(
+            "document.documentElement.className = 'discarded'; throw Error('abort');",
+        );
+        assert!(runtime.evaluate_document_script(thrown, None).is_err());
+        let long = ScriptSource::new("document.documentElement.className = 'x'.repeat(4097);");
+        assert!(runtime.evaluate_document_script(long, None).is_err());
+        assert_eq!(
+            runtime
+                .evaluate_document_script(
+                    ScriptSource::new("document.documentElement.className"),
+                    None
+                )
+                .unwrap(),
+            None,
+        );
+        assert!(runtime.realms.is_empty());
     }
 }

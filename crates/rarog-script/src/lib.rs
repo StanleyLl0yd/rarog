@@ -352,6 +352,19 @@ pub struct EvaluationOutcome {
     pub diagnostics: Vec<ScriptDiagnostic>,
 }
 
+pub const MAX_DOCUMENT_SCRIPT_BYTES: usize = 64 * 1024;
+pub const MAX_DOCUMENT_CLASS_CODE_UNITS: usize = 4096;
+
+/// A qualification realm for one classic document script and one checked DOM binding.
+pub trait DocumentScriptRuntime {
+    /// Return the assigned `document.documentElement.className`, if any, after successful evaluation.
+    fn evaluate_document_script(
+        &mut self,
+        source: ScriptSource<'_>,
+        initial_class: Option<&str>,
+    ) -> Result<Option<String>, ScriptError>;
+}
+
 pub trait ScriptRuntime {
     fn create_realm(&mut self, limits: ScriptRealmLimits) -> Result<ScriptRealm, ScriptError>;
 

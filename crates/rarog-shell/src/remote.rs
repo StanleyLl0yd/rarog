@@ -633,6 +633,102 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "spidermonkey-qualification")]
+    fn loopback_deferred_document_script_updates_dom_and_frame() {
+        use super::host_exchange;
+        use rarog_engine::{
+            Engine, NavigationCompletion, NavigationRequest, NavigationStartOutcome, RenderOptions,
+            RequestDestination, ViewOptions,
+        };
+        use rarog_host::{HostControlPlane, HostLimits};
+        use rarog_script_spidermonkey::SpiderMonkeyEngine;
+
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/index.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8\r\nSet-Cookie: fixture=public-probe",
+                body: b"<!doctype html><html class=initial><head><script defer src=main.js></script><link rel=stylesheet href=style.css></head><body><p>Catalog</p></body></html>",
+            },
+            Reply {
+                path: "/style.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p { width:20px; height:20px } html.initial p { background:red } html.ready p { background:lime }",
+            },
+            Reply {
+                path: "/main.js",
+                status: "200 OK",
+                headers: "Content-Type: text/javascript; charset=utf-8",
+                body: b"const root = document.documentElement; if (root.className !== 'initial') throw Error('initial class'); root.className = 'rea' + 'dy'; if (root.className !== 'ready') throw Error('written class');",
+            },
+        ]);
+        let engine = Engine::builder().build().unwrap();
+        let mut view = engine.create_view(ViewOptions::default()).unwrap();
+        let NavigationStartOutcome::Started(start) = view
+            .begin_navigation(NavigationRequest::new(format!("{url}/index.html")))
+            .unwrap()
+        else {
+            panic!("expected document request");
+        };
+        let (navigation, request) = start.into_parts().0.into_parts();
+        let mut host = HostControlPlane::try_new(HostLimits::default()).unwrap();
+        let context = host.open_navigation_context(request.url()).unwrap();
+        let capability = host
+            .grant_navigation_context_network_capability(context.context())
+            .unwrap();
+        let mut network = HttpNetwork::new(agent(None));
+        let response = host_exchange(&mut host, capability, request, &mut network).unwrap();
+        assert!(matches!(
+            view.complete_navigation(navigation, response),
+            NavigationCompletion::Committed(_)
+        ));
+        let viewport = RenderOptions::default().viewport;
+        view.render(viewport).unwrap();
+        let mut resources = view
+            .begin_document_subresources_with_deferred_script()
+            .unwrap()
+            .into_iter();
+        let style = resources.next().unwrap();
+        let script = resources.next().unwrap();
+        assert_eq!(style.destination(), RequestDestination::Style);
+        assert_eq!(script.destination(), RequestDestination::Script);
+        assert!(resources.next().is_none());
+        let (id, request) = style.into_parts();
+        let response = host_exchange(&mut host, capability, request, &mut network).unwrap();
+        assert!(
+            view.complete_document_subresource(id, response, decode_png)
+                .unwrap()
+        );
+        let before = view.render(viewport).unwrap().framebuffer.to_ppm();
+        let contains = |ppm: &[u8], color: [u8; 3]| {
+            ppm.splitn(4, |&byte| byte == b'\n')
+                .nth(3)
+                .unwrap()
+                .chunks_exact(3)
+                .any(|pixel| pixel == color)
+        };
+        assert!(contains(&before, [255, 0, 0]));
+        assert!(!contains(&before, [0, 255, 0]));
+        assert_eq!(view.document_element_class(), Some("initial"));
+        let (id, request) = script.into_parts();
+        assert_eq!(request.credentials(), CredentialsMode::Omit);
+        let response = host_exchange(&mut host, capability, request, &mut network).unwrap();
+        let js = SpiderMonkeyEngine::initialize().unwrap();
+        let mut runtime = js.create_runtime().unwrap();
+        assert!(
+            view.complete_deferred_document_script(id, response, &mut runtime)
+                .unwrap()
+        );
+        assert_eq!(view.document_element_class(), Some("ready"));
+        let after = view.render(viewport).unwrap().framebuffer.to_ppm();
+        assert!(contains(&after, [0, 255, 0]));
+        assert!(!contains(&after, [255, 0, 0]));
+        let requests = server.join().unwrap();
+        assert!(!requests[2].to_ascii_lowercase().contains("\r\ncookie:"));
+    }
+
+    #[test]
     fn png_decoder_enforces_pixel_budget_and_validates_the_complete_stream() {
         let limits = ImageResourceLimits {
             max_pixels_per_resource: 2,

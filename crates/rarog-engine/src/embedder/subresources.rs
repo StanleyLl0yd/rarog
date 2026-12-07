@@ -3,12 +3,16 @@ use super::{
     ResourceRequest, View, ViewId, document_base_url, html_elements,
 };
 use crate::RenderError;
-use rarog_dom::{ElementData, NodeId};
+use rarog_dom::{Document, ElementData, NodeId};
 use rarog_fetch::{
     CredentialsMode, FetchLimits, FetchRequest, FetchResponse, NetworkRequest, RedirectMode,
     RequestDestination as FetchDestination, RequestMode,
 };
 use rarog_resources::{DecodedImage, ImageResourceLimits};
+use rarog_script::{
+    DocumentScriptRuntime, MAX_DOCUMENT_CLASS_CODE_UNITS, MAX_DOCUMENT_SCRIPT_BYTES,
+    ScriptErrorKind, ScriptSource,
+};
 use rarog_url::WebUrl;
 use std::{collections::BTreeMap, fmt};
 
@@ -51,6 +55,11 @@ pub enum DocumentSubresourceError {
     ByteLimitExceeded,
     UnsupportedContentType,
     InvalidStylesheetEncoding,
+    InvalidScriptEncoding,
+    UnexpectedDestination,
+    ScriptNotReady,
+    ScriptEvaluationFailed(ScriptErrorKind),
+    ScriptMutationFailed,
     ImageDecodeFailed,
     Render(RenderError),
 }
@@ -69,6 +78,20 @@ impl fmt::Display for DocumentSubresourceError {
             }
             Self::InvalidStylesheetEncoding => {
                 formatter.write_str("linked stylesheet must be valid UTF-8")
+            }
+            Self::InvalidScriptEncoding => {
+                formatter.write_str("external script must be valid UTF-8")
+            }
+            Self::UnexpectedDestination => {
+                formatter.write_str("document resource requires a different completion method")
+            }
+            Self::ScriptNotReady => formatter
+                .write_str("complete other document resources before evaluating a deferred script"),
+            Self::ScriptEvaluationFailed(kind) => {
+                write!(formatter, "deferred document script failed ({kind:?})")
+            }
+            Self::ScriptMutationFailed => {
+                formatter.write_str("deferred script class assignment could not be committed")
             }
             Self::ImageDecodeFailed => {
                 formatter.write_str("embedder could not decode the raster image")
@@ -95,9 +118,30 @@ pub(super) struct DocumentSubresources {
 }
 
 impl View {
+    /// Return the root HTML element's class attribute in the parsed document.
+    pub fn document_element_class(&self) -> Option<&str> {
+        let (_, element) = document_element(self.session.as_ref()?.document())?;
+        element.attributes.get("class").map(String::as_str)
+    }
+
     /// Discover a bounded batch for a committed network document after its first render.
     /// The embedder sends each request through the document's Host network capability.
     pub fn begin_document_subresources(&mut self) -> Result<Vec<DocumentSubresource>, EngineError> {
+        self.discover_document_subresources(false)
+    }
+
+    /// Opt in to one external deferred classic script in addition to the ordinary resources.
+    /// Complete or cancel the ordinary resources before completing the script.
+    pub fn begin_document_subresources_with_deferred_script(
+        &mut self,
+    ) -> Result<Vec<DocumentSubresource>, EngineError> {
+        self.discover_document_subresources(true)
+    }
+
+    fn discover_document_subresources(
+        &mut self,
+        scripts_enabled: bool,
+    ) -> Result<Vec<DocumentSubresource>, EngineError> {
         let Some(navigation) = self.document_subresources.navigation else {
             return Ok(Vec::new());
         };
@@ -120,16 +164,28 @@ impl View {
             return Ok(Vec::new());
         }
 
-        let limits = FetchLimits {
-            max_response_body_bytes: MAX_SUBRESOURCE_RESPONSE_BYTES
-                .min(self.shared.budget.max_document_source_bytes),
-            ..FetchLimits::default()
+        let script = if scripts_enabled {
+            let mut scripts = html_elements(document)
+                .filter(|(_, element)| element.tag_name.as_str() == "script");
+            let first = scripts.next();
+            first
+                .filter(|_| scripts.next().is_none())
+                .and_then(|(node, element)| {
+                    deferred_script_source(element).map(|source| {
+                        (
+                            node,
+                            (source, RequestDestination::Script, FetchDestination::Script),
+                        )
+                    })
+                })
+        } else {
+            None
         };
+        let ordinary = html_elements(document).filter_map(|(node, element)| {
+            supported_resource(element).map(|resource| (node, resource))
+        });
         let mut requests = Vec::new();
-        for (node, element) in html_elements(document) {
-            let Some((source, destination, fetch_destination)) = supported_resource(element) else {
-                continue;
-            };
+        for (node, (source, destination, fetch_destination)) in ordinary.chain(script) {
             let Ok(url) = base.join(source).map(|url| url.without_fragment()) else {
                 continue;
             };
@@ -147,6 +203,16 @@ impl View {
             {
                 continue;
             }
+            let max_response = if destination == RequestDestination::Script {
+                MAX_DOCUMENT_SCRIPT_BYTES
+            } else {
+                MAX_SUBRESOURCE_RESPONSE_BYTES
+            };
+            let limits = FetchLimits {
+                max_response_body_bytes: max_response
+                    .min(self.shared.budget.max_document_source_bytes),
+                ..FetchLimits::default()
+            };
             let Ok(mut fetch) = FetchRequest::try_new(url.clone(), origin.clone(), limits) else {
                 continue;
             };
@@ -195,15 +261,18 @@ impl View {
         decode_image: impl FnOnce(&str, &[u8], ImageResourceLimits) -> Option<DecodedImage>,
     ) -> Result<bool, DocumentSubresourceError> {
         use DocumentSubresourceError as Error;
+        if self
+            .document_subresources
+            .pending
+            .get(&id)
+            .is_some_and(|resource| resource.destination == RequestDestination::Script)
+        {
+            return Err(Error::UnexpectedDestination);
+        }
         let Some(pending) = self.document_subresources.pending.remove(&id) else {
             return Ok(false);
         };
-        if response.url() != Some(&pending.url)
-            || !response.is_success()
-            || matches!(response.status(), 204..=206)
-        {
-            return Err(Error::InvalidResponse);
-        }
+        validate_response(&pending, &response)?;
         let body = response.body();
         let accepted_bytes = self
             .document_subresources
@@ -211,10 +280,6 @@ impl View {
             .checked_add(body.len())
             .filter(|&bytes| bytes <= self.shared.budget.max_document_source_bytes)
             .ok_or(Error::ByteLimitExceeded)?;
-        if body.len() > pending.limit {
-            return Err(Error::ByteLimitExceeded);
-        }
-
         let mut types = response.headers().values("content-type");
         let content_type = types.next().ok_or(Error::UnsupportedContentType)?;
         if types.next().is_some() {
@@ -265,6 +330,137 @@ impl View {
         self.frame_scheduler.request(FrameCause::ResourceReady);
         Ok(true)
     }
+
+    /// Run the validated response in the supplied qualification runtime and commit its class assignment.
+    pub fn complete_deferred_document_script(
+        &mut self,
+        id: DocumentSubresourceId,
+        response: FetchResponse,
+        runtime: &mut impl DocumentScriptRuntime,
+    ) -> Result<bool, DocumentSubresourceError> {
+        use DocumentSubresourceError as Error;
+        let pending = &mut self.document_subresources.pending;
+        let Some(script) = pending.get(&id) else {
+            return Ok(false);
+        };
+        if script.destination != RequestDestination::Script {
+            return Err(Error::UnexpectedDestination);
+        }
+        if pending.len() != 1 {
+            return Err(Error::ScriptNotReady);
+        }
+        let Some(script) = pending.remove(&id) else {
+            return Ok(false);
+        };
+        validate_response(&script, &response)?;
+        let body = response.body();
+        let accepted_bytes = self
+            .document_subresources
+            .accepted_bytes
+            .checked_add(body.len())
+            .filter(|&bytes| bytes <= self.shared.budget.max_document_source_bytes)
+            .ok_or(Error::ByteLimitExceeded)?;
+        let mut types = response.headers().values("content-type");
+        let mut media = types
+            .next()
+            .ok_or(Error::UnsupportedContentType)?
+            .split(';');
+        if types.next().is_some() || !media.next().is_some_and(javascript_type) {
+            return Err(Error::UnsupportedContentType);
+        }
+        if media.any(|part| {
+            part.split_once('=').is_some_and(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("charset")
+                    && !value.trim().trim_matches('"').eq_ignore_ascii_case("utf-8")
+            })
+        }) {
+            return Err(Error::InvalidScriptEncoding);
+        }
+        let source = std::str::from_utf8(body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body))
+            .map_err(|_| Error::InvalidScriptEncoding)?;
+        let Some(session) = self.session.as_mut() else {
+            return Ok(false);
+        };
+        let Some((element, attributes)) = document_element(session.document()) else {
+            return Ok(false);
+        };
+        let initial_class = attributes.attributes.get("class").map(String::as_str);
+        self.document_subresources.accepted_bytes = accepted_bytes;
+        let class = runtime
+            .evaluate_document_script(
+                ScriptSource::named(source, script.url.as_str()),
+                initial_class,
+            )
+            .map_err(|error| Error::ScriptEvaluationFailed(error.kind))?;
+        if let Some(class) = class {
+            if class
+                .encode_utf16()
+                .take(MAX_DOCUMENT_CLASS_CODE_UNITS + 1)
+                .count()
+                > MAX_DOCUMENT_CLASS_CODE_UNITS
+            {
+                return Err(Error::ByteLimitExceeded);
+            }
+            session
+                .document_mut()
+                .set_attribute(element, "class", class)
+                .map_err(|_| Error::ScriptMutationFailed)?;
+            self.frame_scheduler.request(FrameCause::SceneChange);
+        }
+        Ok(true)
+    }
+}
+
+fn document_element(document: &Document) -> Option<(NodeId, &ElementData)> {
+    html_elements(document).find(|(_, element)| element.tag_name.as_str() == "html")
+}
+
+fn validate_response(
+    pending: &PendingSubresource,
+    response: &FetchResponse,
+) -> Result<(), DocumentSubresourceError> {
+    use DocumentSubresourceError as Error;
+    if response.url() != Some(&pending.url)
+        || !response.is_success()
+        || matches!(response.status(), 204..=206)
+    {
+        return Err(Error::InvalidResponse);
+    }
+    if response.body().len() > pending.limit {
+        return Err(Error::ByteLimitExceeded);
+    }
+    Ok(())
+}
+
+fn javascript_type(value: &str) -> bool {
+    let value = value.trim();
+    value.eq_ignore_ascii_case("text/javascript")
+        || value.eq_ignore_ascii_case("application/javascript")
+}
+
+fn deferred_script_source(element: &ElementData) -> Option<&str> {
+    let attributes = &element.attributes;
+    if !attributes.contains_key("defer")
+        || [
+            "async",
+            "nomodule",
+            "crossorigin",
+            "integrity",
+            "charset",
+            "language",
+            "for",
+            "event",
+        ]
+        .iter()
+        .any(|name| attributes.contains_key(*name))
+        || attributes
+            .get("type")
+            .is_some_and(|value| !value.trim().is_empty() && !javascript_type(value))
+    {
+        return None;
+    }
+    let value = attributes.get("src")?.trim();
+    (!value.is_empty()).then_some(value)
 }
 
 fn attr_is(element: &ElementData, name: &str, value: &str) -> bool {

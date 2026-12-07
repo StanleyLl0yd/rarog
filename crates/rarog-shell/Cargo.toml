@@ -6,12 +6,16 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+spidermonkey-qualification = ["dep:rarog-script-spidermonkey"]
+
 [dependencies]
 png = "=0.18.1"
 rarog-engine = { path = "../rarog-engine" }
 rarog-fetch = { path = "../rarog-fetch" }
 rarog-host = { path = "../rarog-host" }
 rarog-resources = { path = "../rarog-resources" }
+rarog-script-spidermonkey = { path = "../rarog-script-spidermonkey", features = ["spidermonkey"], optional = true }
 rarog-types = { path = "../rarog-types" }
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls", "platform-verifier"] }
 

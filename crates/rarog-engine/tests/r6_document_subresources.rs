@@ -10,6 +10,7 @@ use rarog_fetch::{
 use rarog_host::{HostControlPlane, HostLimits, NavigationContextCapability};
 use rarog_paint::DisplayCommand;
 use rarog_resources::{DecodedImage, ImageResourceLimits};
+use rarog_script::{DocumentScriptRuntime, ScriptError, ScriptSource};
 use rarog_types::{Color, Size};
 use rarog_url::WebUrl;
 use std::collections::BTreeMap;
@@ -251,6 +252,111 @@ fn new_view(budget: ResourceBudget) -> View {
 
 fn no_decoder(_: &str, _: &[u8], _: ImageResourceLimits) -> Option<DecodedImage> {
     panic!("image decoder must not run");
+}
+
+struct NoScriptEvaluation;
+
+impl DocumentScriptRuntime for NoScriptEvaluation {
+    fn evaluate_document_script(
+        &mut self,
+        _: ScriptSource<'_>,
+        _: Option<&str>,
+    ) -> Result<Option<String>, ScriptError> {
+        panic!("a rejected resource entered the script runtime");
+    }
+}
+
+#[test]
+fn deferred_document_script_is_opt_in_and_discovery_fails_closed() {
+    let mut view = new_view(ResourceBudget::default());
+    let script = "<script defer src=main.js></script>";
+    commit_fixture(&mut view, script);
+    assert!(view.begin_document_subresources().unwrap().is_empty());
+
+    for markup in [
+        "<script defer async src=main.js></script>",
+        "<script defer type=module src=main.js></script>",
+        "<script defer integrity=sha256-fixture src=main.js></script>",
+        "<script defer src=https://other.example.test/main.js></script>",
+        "<script defer src=first.js></script><script defer src=second.js></script>",
+        "<meta http-equiv=content-security-policy content=script-src><script defer src=main.js></script>",
+    ] {
+        commit_fixture(&mut view, markup);
+        assert!(
+            view.begin_document_subresources_with_deferred_script()
+                .unwrap()
+                .is_empty(),
+            "{markup}"
+        );
+    }
+}
+
+#[test]
+fn rejected_or_stale_script_responses_never_enter_the_runtime() {
+    const SCRIPT_URL: &str = "https://app.example.test/catalog/main.js";
+    const HTML: &str = "<html class=initial><script defer src=main.js></script><link rel=stylesheet href=style.css>";
+    let mut view = new_view(ResourceBudget::default());
+    let mut runtime = NoScriptEvaluation;
+    for (reply_url, mime, body, expected) in [
+        (
+            "https://other.example.test/main.js",
+            "text/javascript",
+            b"1".as_slice(),
+            DocumentSubresourceError::InvalidResponse,
+        ),
+        (
+            SCRIPT_URL,
+            "text/plain",
+            b"1".as_slice(),
+            DocumentSubresourceError::UnsupportedContentType,
+        ),
+        (
+            SCRIPT_URL,
+            "text/javascript; charset=windows-1252",
+            b"1".as_slice(),
+            DocumentSubresourceError::InvalidScriptEncoding,
+        ),
+        (
+            SCRIPT_URL,
+            "text/javascript",
+            b"\xFF".as_slice(),
+            DocumentSubresourceError::InvalidScriptEncoding,
+        ),
+    ] {
+        commit_fixture(&mut view, HTML);
+        let mut batch = view
+            .begin_document_subresources_with_deferred_script()
+            .unwrap()
+            .into_iter();
+        let (style, _) = batch.next().unwrap().into_parts();
+        let (script, _) = batch.next().unwrap().into_parts();
+        assert_eq!(
+            view.complete_deferred_document_script(
+                script,
+                response(reply_url, mime, body),
+                &mut runtime
+            ),
+            Err(DocumentSubresourceError::ScriptNotReady)
+        );
+        assert!(view.cancel_document_subresource(style));
+        assert_eq!(
+            view.complete_deferred_document_script(
+                script,
+                response(reply_url, mime, body),
+                &mut runtime
+            ),
+            Err(expected)
+        );
+        assert_eq!(
+            view.complete_deferred_document_script(
+                script,
+                response(SCRIPT_URL, "text/javascript", b"1"),
+                &mut runtime
+            ),
+            Ok(false)
+        );
+        assert_eq!(view.document_element_class(), Some("initial"));
+    }
 }
 
 #[test]
