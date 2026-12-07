@@ -2382,6 +2382,7 @@ dependencies = [
  "rarog-scroll",
  "rarog-types",
  "rarog-url",
+ "unicode-segmentation",
 ]
 
 [[package]]

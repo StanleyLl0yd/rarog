@@ -355,7 +355,7 @@ impl DocumentEditor<'_> {
 pub(crate) struct FormTextPaint {
     node: NodeId,
     value: String,
-    focused: bool,
+    caret: Option<usize>,
 }
 
 pub struct RenderSession {
@@ -647,11 +647,11 @@ impl RenderSession {
                 }
             };
             match rasterizer
-                .rasterize(
+                .rasterize_with_caret(
                     control.boxes.content_box,
                     control.style.color,
                     &text.value,
-                    text.focused,
+                    text.caret,
                 )
                 .map_err(ImageDecodeQueueError::from)?
             {

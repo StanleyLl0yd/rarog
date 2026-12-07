@@ -366,12 +366,12 @@ impl WindowsInputState {
 
     fn push_utf16_unit(&mut self, unit: u16) -> Result<(), PlatformInputError> {
         let pending = self.pending_high_surrogate;
+        // TranslateMessage can emit U+0008 after the Backspace key event.
+        let is_backspace = unit == 0x0008;
         let additional = if is_high_surrogate(unit) {
             usize::from(pending.is_some())
-        } else if is_low_surrogate(unit) || pending.is_none() {
-            1
         } else {
-            2
+            usize::from(!is_backspace) + usize::from(pending.is_some() && !is_low_surrogate(unit))
         };
         self.ensure_queue_capacity(additional)?;
 
@@ -395,7 +395,9 @@ impl WindowsInputState {
         if self.pending_high_surrogate.take().is_some() {
             self.push_character_unchecked('\u{fffd}');
         }
-        self.push_character_unchecked(char::from_u32(u32::from(unit)).unwrap_or('\u{fffd}'));
+        if !is_backspace {
+            self.push_character_unchecked(char::from_u32(u32::from(unit)).unwrap_or('\u{fffd}'));
+        }
         Ok(())
     }
 
@@ -761,6 +763,20 @@ mod tests {
                 text: "😀".into()
             })
         );
+    }
+
+    #[test]
+    fn translated_backspace_emits_only_the_keyboard_event() {
+        let mut state = WindowsInputState::default();
+        state
+            .push_window_message(WM_KEYDOWN, VK_BACK, key_lparam(0x0e, false, false))
+            .unwrap();
+        state.push_window_message(WM_CHAR, 0x0008, 0).unwrap();
+        let PlatformInputEvent::Keyboard(event) = pop(&mut state) else {
+            panic!("expected Backspace keyboard event");
+        };
+        assert_eq!(event.key, KeyValue::Named("Backspace".into()));
+        assert!(state.queue.is_empty());
     }
 
     #[test]

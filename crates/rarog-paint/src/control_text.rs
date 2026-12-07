@@ -29,12 +29,23 @@ impl ControlTextRasterizer {
         value: &str,
         focused: bool,
     ) -> Result<Option<(DecodedImage, Rect)>, ImageResourceError> {
+        self.rasterize_with_caret(content, color, value, focused.then_some(value.len()))
+    }
+
+    /// Paint a caret at a UTF-8 byte offset, clamped to the rasterized text.
+    pub fn rasterize_with_caret(
+        &self,
+        content: Rect,
+        color: Color,
+        value: &str,
+        caret: Option<usize>,
+    ) -> Result<Option<(DecodedImage, Rect)>, ImageResourceError> {
         let height = (content.size.height as i32).min(LINE_HEIGHT);
         let field_width = (content.size.width as i32).min(MAX_BITMAP_WIDTH);
         if height <= 0
             || field_width <= 0
             || color.a == 0
-            || (value.is_empty() && !focused)
+            || (value.is_empty() && caret.is_none())
             || !(content.origin.x + content.size.width).is_finite()
             || !(content.origin.y + content.size.height).is_finite()
         {
@@ -46,15 +57,27 @@ impl ControlTextRasterizer {
         let metrics = self.font.glyph_metrics(size, location);
         let charmap = self.font.charmap();
         let glyphs = || {
-            value.chars().take(MAX_TEXT_SCALARS).map(|character| {
-                let id = charmap.map(character).unwrap_or(GlyphId::NOTDEF);
-                (id, metrics.advance_width(id).unwrap_or_default())
-            })
+            value
+                .char_indices()
+                .take(MAX_TEXT_SCALARS)
+                .map(|(index, character)| {
+                    let id = charmap.map(character).unwrap_or(GlyphId::NOTDEF);
+                    let advance = metrics.advance_width(id).unwrap_or_default();
+                    (index + character.len_utf8(), id, advance)
+                })
         };
-        let advance: f32 = glyphs().map(|(_, advance)| advance).sum();
-        let end = advance.ceil() as i32;
-        let width = field_width.min((end + i32::from(focused)).max(1));
-        let offset = if focused { (end + 1 - width).max(0) } else { 0 };
+        let mut line_advance = 0.0_f32;
+        let mut caret_advance = 0.0_f32;
+        for (byte_end, _, advance) in glyphs() {
+            line_advance += advance;
+            if byte_end <= caret.unwrap_or(0) {
+                caret_advance = line_advance;
+            }
+        }
+        let end = line_advance.ceil() as i32;
+        let width = field_width.min((end + i32::from(caret.is_some())).max(1));
+        let caret_x = caret.map(|_| caret_advance.ceil() as i32);
+        let offset = caret_x.map_or(0, |x| (x - width / 2).clamp(0, end + 1 - width));
         let baseline =
             self.font.metrics(size, location).ascent.round() - ((LINE_HEIGHT - height) / 2) as f32;
 
@@ -65,7 +88,7 @@ impl ControlTextRasterizer {
             baseline,
         };
         let mut pen = 0.0_f32;
-        for (id, advance) in glyphs() {
+        for (_, id, advance) in glyphs() {
             path.x = pen.round() - offset as f32;
             pen += advance;
             let Some(bounds) = metrics.bounds(id) else {
@@ -95,10 +118,10 @@ impl ControlTextRasterizer {
                 ..color
             })
             .collect();
-        if focused {
-            let caret = (end - offset) as usize;
+        if let Some(caret_x) = caret_x {
+            let column = (caret_x - offset) as usize;
             for row in pixels.chunks_exact_mut(width as usize) {
-                row[caret] = color;
+                row[column] = color;
             }
         }
 
@@ -182,5 +205,34 @@ mod tests {
         }
         let (suffix, _) = draw("              op", true);
         assert_eq!(long, suffix);
+    }
+
+    #[test]
+    fn a_moved_caret_uses_the_byte_offset_and_stays_visible_on_overflow() {
+        let rasterizer = ControlTextRasterizer::new().unwrap();
+        let value = "éabcdefghijkl";
+        let content = Rect::new(0.0, 0.0, 24.0, 17.0);
+        let draw = |offset| {
+            rasterizer
+                .rasterize_with_caret(content, Color::BLACK, value, Some(offset))
+                .unwrap()
+                .unwrap()
+                .0
+        };
+        let start = draw(0);
+        let first = draw("é".len());
+        let middle = draw("éabcdef".len());
+        let end = draw(value.len());
+        let caret_column = |image: &DecodedImage| {
+            (0..image.width())
+                .find(|&x| (0..image.height()).all(|y| image.pixel(x, y) == Some(Color::BLACK)))
+                .unwrap()
+        };
+        assert_eq!(caret_column(&start), 0);
+        assert_eq!(draw(1), start);
+        assert!(caret_column(&first) > 0);
+        assert_eq!(caret_column(&middle), 12);
+        assert_eq!(caret_column(&end), 23);
+        assert_ne!(first, middle);
     }
 }

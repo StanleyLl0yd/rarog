@@ -33,6 +33,7 @@ pub(super) enum PageAction {
     EditText {
         text: String,
         point: Point,
+        keys: Vec<String>,
         submit: bool,
     },
 }
@@ -286,6 +287,7 @@ fn render_document(
             PageAction::EditText {
                 text,
                 point,
+                keys,
                 submit,
             } => {
                 if !view.focus_form_text_input_at(point) {
@@ -295,18 +297,14 @@ fn render_document(
                 if view.handle_form_input(&commit)? == FormInputOutcome::TextLimitExceeded {
                     return Err("text input limit exceeded".into());
                 }
+                for key in keys {
+                    view.handle_form_input(&keyboard_press(&key)?)?;
+                }
                 if !submit {
                     return render_page(&mut view, initial_resources);
                 }
                 view.render(RenderOptions::default().viewport)?;
-                let enter = PlatformInputEvent::Keyboard(KeyboardInputEvent {
-                    state: KeyState::Pressed,
-                    physical_key: PhysicalKey::code("Enter")?,
-                    key: KeyValue::named("Enter")?,
-                    repeat: false,
-                    modifiers: ModifierState::default(),
-                });
-                let outcome = match view.handle_form_input(&enter)? {
+                let outcome = match view.handle_form_input(&keyboard_press("Enter")?)? {
                     FormInputOutcome::Submission(outcome) => Some(outcome),
                     _ => None,
                 };
@@ -331,6 +329,16 @@ fn render_document(
         initial_resources
     };
     render_page(&mut view, (loaded, discovered))
+}
+
+fn keyboard_press(name: &str) -> Result<PlatformInputEvent, Box<dyn Error>> {
+    Ok(PlatformInputEvent::Keyboard(KeyboardInputEvent {
+        state: KeyState::Pressed,
+        physical_key: PhysicalKey::code(name)?,
+        key: KeyValue::named(name)?,
+        repeat: false,
+        modifiers: ModifierState::default(),
+    }))
 }
 
 fn render_page(
@@ -730,6 +738,7 @@ mod tests {
             Some(PageAction::EditText {
                 text: "Edit".into(),
                 point: Point { x: 10.0, y: 8.0 },
+                keys: vec!["ArrowLeft".into()],
                 submit: false,
             }),
             &mut HttpNetwork::new(agent(None)),
@@ -756,13 +765,17 @@ mod tests {
                 .filter(|row| row[x * 3..x * 3 + 3] == [0, 0, 0])
                 .count()
         };
-        let caret = (0..80).rfind(|&x| dark_count(x) > 0).unwrap();
-        assert!(dark_count(caret) >= 14);
+        let caret = (0..80).find(|&x| dark_count(x) >= 14).unwrap();
         assert!(
             field
                 .iter()
                 .any(|row| row[..caret * 3].chunks_exact(3).any(|pixel| pixel[0] < 192))
         );
+        assert!(field.iter().any(|row| {
+            row[(caret + 1) * 3..]
+                .chunks_exact(3)
+                .any(|pixel| pixel[0] < 192)
+        }));
         assert_eq!(server.join().unwrap().len(), 1);
     }
 
@@ -782,7 +795,7 @@ mod tests {
                 body: b"body{margin:0} input{display:block;width:80px;height:20px;background:silver} button{display:block;width:80px;height:24px;background:red}",
             },
             Reply {
-                path: "/results?q=find+snow+%26+%E9%9B%AA&go=search",
+                path: "/results?q=find+snow+%26+%E9%9B%AA%21&go=search",
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8",
                 body: b"<!doctype html><link rel=stylesheet href=results.css><p>Results</p>",
@@ -797,8 +810,9 @@ mod tests {
         let page = render_document(
             &format!("{url}/index.html"),
             Some(PageAction::EditText {
-                text: "snow & 雪".into(),
+                text: "snow & 雪e\u{301}!".into(),
                 point: Point { x: 10.0, y: 8.0 },
+                keys: vec!["ArrowLeft".into(), "Backspace".into()],
                 submit: true,
             }),
             &mut HttpNetwork::new(agent(None)),

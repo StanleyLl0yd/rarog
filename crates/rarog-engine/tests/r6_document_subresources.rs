@@ -449,13 +449,111 @@ const EDITABLE_FORM_STYLE: &str = "<!doctype html><style>body{margin:0}input{dis
 const TEXT_INPUT_POINT: Point = Point { x: 10.0, y: 8.0 };
 
 fn enter_key() -> KeyboardInputEvent {
+    named_key("Enter")
+}
+
+fn named_key(name: &str) -> KeyboardInputEvent {
     KeyboardInputEvent {
         state: KeyState::Pressed,
-        physical_key: PhysicalKey::code("Enter").unwrap(),
-        key: KeyValue::named("Enter").unwrap(),
+        physical_key: PhysicalKey::code(name).unwrap(),
+        key: KeyValue::named(name).unwrap(),
         repeat: false,
         modifiers: ModifierState::default(),
     }
+}
+
+#[test]
+fn arrow_keys_and_backspace_edit_graphemes_in_the_frame_and_get_query() {
+    use FormInputOutcome::{CaretMoved, Ignored, ValueChanged};
+
+    let mut view = new_view(ResourceBudget::default());
+    let html = format!(
+        "{EDITABLE_FORM_STYLE}<form action=/results><input name=q value='Ae\u{301}👩🏽‍💻Z'><button>Find</button></form>"
+    );
+    commit_fixture(&mut view, &html);
+    assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
+    let original = view.render(VIEWPORT).unwrap().framebuffer.stable_hash64();
+    let press = |view: &mut View, key| {
+        view.handle_form_input(&PlatformInputEvent::Keyboard(named_key(key)))
+            .unwrap()
+    };
+    assert_eq!(press(&mut view, "ArrowRight"), Ignored);
+    assert_eq!(press(&mut view, "ArrowLeft"), CaretMoved);
+    let moved = view.render(VIEWPORT).unwrap();
+    assert_ne!(moved.framebuffer.stable_hash64(), original);
+    assert!(!moved.damage.rects.is_empty());
+    assert_eq!(view.focused_form_text_value(), Some("Ae\u{301}👩🏽‍💻Z"));
+    view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::CompositionStart))
+        .unwrap();
+    assert_eq!(press(&mut view, "Backspace"), Ignored);
+    view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::CompositionEnd {
+        text: String::new(),
+    }))
+    .unwrap();
+    assert_eq!(press(&mut view, "ArrowLeft"), CaretMoved);
+    assert_eq!(
+        view.handle_form_input(&PlatformInputEvent::Keyboard(KeyboardInputEvent {
+            repeat: true,
+            ..named_key("Backspace")
+        }))
+        .unwrap(),
+        ValueChanged
+    );
+    assert_eq!(view.focused_form_text_value(), Some("A👩🏽‍💻Z"));
+    assert_eq!(press(&mut view, "ArrowRight"), CaretMoved);
+    assert_eq!(press(&mut view, "Backspace"), ValueChanged);
+    assert_eq!(view.focused_form_text_value(), Some("AZ"));
+
+    assert_eq!(
+        view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+            text: "雪\r\n &é".into(),
+        }))
+        .unwrap(),
+        ValueChanged
+    );
+    assert_eq!(view.focused_form_text_value(), Some("A雪 &éZ"));
+    let edited = view.render(VIEWPORT).unwrap();
+    assert_ne!(edited.framebuffer.stable_hash64(), original);
+    assert_eq!(edited.image_resources.len(), 1);
+    let FormInputOutcome::Submission(NavigationStartOutcome::Started(start)) =
+        press(&mut view, "Enter")
+    else {
+        panic!("expected edited GET submission");
+    };
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/results?q=A%E9%9B%AA+%26%C3%A9Z"
+    );
+}
+
+#[test]
+fn text_mutations_keep_the_caret_outside_clusters_joined_at_the_edit() {
+    use FormInputOutcome::{CaretMoved, Ignored, ValueChanged};
+
+    let mut view = new_view(ResourceBudget::default());
+    let html = format!(
+        "{EDITABLE_FORM_STYLE}<form><input name=q value='🇦x🇧Z'><button>Find</button></form>"
+    );
+    commit_fixture(&mut view, &html);
+    assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
+    let press = |view: &mut View, key| {
+        view.handle_form_input(&PlatformInputEvent::Keyboard(named_key(key)))
+            .unwrap()
+    };
+    let commit = |view: &mut View, text: &str| {
+        view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+            text: text.into(),
+        }))
+        .unwrap()
+    };
+    assert_eq!(press(&mut view, "ArrowLeft"), CaretMoved);
+    assert_eq!(press(&mut view, "ArrowLeft"), CaretMoved);
+    assert_eq!(press(&mut view, "Backspace"), ValueChanged);
+    assert_eq!(view.focused_form_text_value(), Some("🇦🇧Z"));
+    assert_eq!(press(&mut view, "Backspace"), Ignored);
+    assert_eq!(commit(&mut view, "🇨"), ValueChanged);
+    assert_eq!(commit(&mut view, "Q"), ValueChanged);
+    assert_eq!(view.focused_form_text_value(), Some("🇨🇦Q🇧Z"));
 }
 
 #[test]

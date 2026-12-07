@@ -9,6 +9,7 @@ use rarog_layout::fragment_for_dom;
 use rarog_platform::{KeyState, KeyValue, PlatformInputEvent, TextInputEvent};
 use rarog_types::Point;
 use rarog_url::WebUrl;
+use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_FORM_TEXT_BYTES: usize = 1024;
 const MAX_FORM_DATA_BYTES: usize = 4096;
@@ -19,6 +20,7 @@ const MAX_FORM_URL_BYTES: usize = 16 * 1024;
 pub enum FormInputOutcome {
     Ignored,
     ValueChanged,
+    CaretMoved,
     TextLimitExceeded,
     Submission(NavigationStartOutcome),
 }
@@ -26,6 +28,7 @@ pub enum FormInputOutcome {
 pub(super) struct FormTextInput {
     node: NodeId,
     value: String,
+    caret: usize,
     focused: bool,
     composing: bool,
 }
@@ -47,6 +50,7 @@ impl View {
             (None, Some((node, value))) => {
                 self.form_text_input = Some(FormTextInput {
                     node,
+                    caret: value.len(),
                     value,
                     focused: true,
                     composing: false,
@@ -71,7 +75,7 @@ impl View {
         Some(&self.focused_form_input()?.value)
     }
 
-    /// Apply committed text or submit the focused simple GET form on an unmodified Enter press.
+    /// Edit the focused value or submit its simple GET form on an unmodified Enter press.
     pub fn handle_form_input(
         &mut self,
         event: &PlatformInputEvent,
@@ -80,34 +84,38 @@ impl View {
         let Some(input) = self.focused_form_input() else {
             return Ok(Outcome::Ignored);
         };
-        match event {
+        let outcome = match event {
             PlatformInputEvent::Keyboard(key)
                 if key.state == KeyState::Pressed
-                    && matches!(&key.key, KeyValue::Named(name) if name == "Enter")
-                    && !key.repeat
                     && !key.modifiers.shift
                     && !key.modifiers.control
                     && !key.modifiers.alt
                     && !key.modifiers.meta
                     && !input.composing =>
             {
-                let url = self.implicit_form_target(input.node, &input.value);
-                Ok(self
-                    .begin_user_navigation(url)?
-                    .map_or(Outcome::Ignored, Outcome::Submission))
-            }
-            PlatformInputEvent::Text(event) => {
-                let Some(input) = &mut self.form_text_input else {
+                let KeyValue::Named(name) = &key.key else {
                     return Ok(Outcome::Ignored);
                 };
-                let outcome = input.apply_text_event(event);
-                if outcome == Outcome::ValueChanged {
-                    self.request_frame(FrameCause::SceneChange);
+                if name == "Enter" && !key.repeat {
+                    let url = self.implicit_form_target(input.node, &input.value);
+                    return Ok(self
+                        .begin_user_navigation(url)?
+                        .map_or(Outcome::Ignored, Outcome::Submission));
                 }
-                Ok(outcome)
+                self.form_text_input
+                    .as_mut()
+                    .map_or(Outcome::Ignored, |input| input.apply_edit_key(name))
             }
-            _ => Ok(Outcome::Ignored),
+            PlatformInputEvent::Text(event) => self
+                .form_text_input
+                .as_mut()
+                .map_or(Outcome::Ignored, |input| input.apply_text_event(event)),
+            _ => Outcome::Ignored,
+        };
+        if matches!(outcome, Outcome::ValueChanged | Outcome::CaretMoved) {
+            self.request_frame(FrameCause::SceneChange);
         }
+        Ok(outcome)
     }
 
     fn form_text_focus_target(&self, point: Point) -> Option<(NodeId, String)> {
@@ -144,7 +152,7 @@ impl View {
         Some(FormTextPaint {
             node: input.node,
             value: input.value.clone(),
-            focused: input.focused,
+            caret: input.focused.then_some(input.caret),
         })
     }
 
@@ -313,6 +321,40 @@ impl View {
 }
 
 impl FormTextInput {
+    fn apply_edit_key(&mut self, name: &str) -> FormInputOutcome {
+        use FormInputOutcome as Outcome;
+        match name {
+            "ArrowLeft" | "Backspace" => {
+                let Some(start) = grapheme_offsets(&self.value)
+                    .take_while(|&offset| offset < self.caret)
+                    .last()
+                else {
+                    return Outcome::Ignored;
+                };
+                if name == "ArrowLeft" {
+                    self.caret = start;
+                    return Outcome::CaretMoved;
+                }
+                self.value.replace_range(start..self.caret, "");
+                // Deletion can join the clusters on either side of the removed text.
+                self.caret = grapheme_offsets(&self.value)
+                    .take_while(|&offset| offset <= start)
+                    .last()
+                    .unwrap_or(0);
+                Outcome::ValueChanged
+            }
+            "ArrowRight" => {
+                let Some(end) = grapheme_offsets(&self.value).find(|&offset| offset > self.caret)
+                else {
+                    return Outcome::Ignored;
+                };
+                self.caret = end;
+                Outcome::CaretMoved
+            }
+            _ => Outcome::Ignored,
+        }
+    }
+
     fn apply_text_event(&mut self, event: &TextInputEvent) -> FormInputOutcome {
         use FormInputOutcome as Outcome;
         match event {
@@ -326,7 +368,12 @@ impl FormTextInput {
                     return Outcome::TextLimitExceeded;
                 }
                 if !text.is_empty() {
-                    self.value.push_str(&text);
+                    self.value.insert_str(self.caret, &text);
+                    let inserted_end = self.caret + text.len();
+                    // Inserted text can join the following cluster.
+                    self.caret = grapheme_offsets(&self.value)
+                        .find(|&offset| offset >= inserted_end)
+                        .unwrap_or(self.value.len());
                     return Outcome::ValueChanged;
                 }
             }
@@ -334,6 +381,13 @@ impl FormTextInput {
         }
         Outcome::Ignored
     }
+}
+
+fn grapheme_offsets(value: &str) -> impl Iterator<Item = usize> + '_ {
+    value
+        .grapheme_indices(true)
+        .map(|(offset, _)| offset)
+        .chain(std::iter::once(value.len()))
 }
 
 fn sanitize_text_input(text: &str) -> Option<String> {
