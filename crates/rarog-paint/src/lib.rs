@@ -14,6 +14,18 @@ pub struct DisplayItemId {
 }
 
 impl DisplayItemId {
+    /// Resolve a current display item through the fragment identities used by paint.
+    pub fn fragment_in(self, tree: &FragmentTree) -> Option<&Fragment> {
+        let mut pending = vec![&tree.root];
+        while let Some(fragment) = pending.pop() {
+            if item_id(fragment, self.slot) == self {
+                return Some(fragment);
+            }
+            pending.extend(fragment.children.iter().rev());
+        }
+        None
+    }
+
     #[cfg(test)]
     const fn test(value: u64) -> Self {
         Self {
@@ -715,8 +727,20 @@ struct EffectivePaintItem {
 
 fn effective_indexed_paint(list: &DisplayList) -> BTreeMap<DisplayItemId, EffectivePaintItem> {
     let mut output = BTreeMap::new();
+    visit_effective_paint(list, Point::default(), None, |id, item| {
+        output.insert(id, item);
+    });
+    output
+}
+
+fn visit_effective_paint(
+    list: &DisplayList,
+    translation: Point,
+    initial_clip: Option<Rect>,
+    mut visit: impl FnMut(DisplayItemId, EffectivePaintItem),
+) {
     let mut transforms = vec![Transform2D::IDENTITY];
-    let mut clips: Vec<Option<Rect>> = vec![None];
+    let mut clips = vec![initial_clip];
     let mut opacities = vec![Opacity::ONE];
     let mut ordinal = 0usize;
 
@@ -729,14 +753,16 @@ fn effective_indexed_paint(list: &DisplayList) -> BTreeMap<DisplayItemId, Effect
         match command {
             DisplayCommand::FillRect { rect, color }
             | DisplayCommand::TextPlaceholder { rect, color } => {
-                let destination =
-                    transform_rect(rect, *transforms.last().expect("transform state"));
+                let destination = translate_rect(
+                    transform_rect(rect, *transforms.last().expect("transform state")),
+                    translation,
+                );
                 let bounds = match *clips.last().expect("clip state") {
                     Some(clip) => intersection(destination, clip),
                     None => Some(destination),
                 };
                 let color = apply_opacity(color, *opacities.last().expect("opacity state"));
-                output.insert(
+                visit(
                     id,
                     EffectivePaintItem {
                         ordinal,
@@ -747,13 +773,15 @@ fn effective_indexed_paint(list: &DisplayList) -> BTreeMap<DisplayItemId, Effect
                 ordinal = ordinal.saturating_add(1);
             }
             DisplayCommand::DrawImage { rect, image } => {
-                let destination =
-                    transform_rect(rect, *transforms.last().expect("transform state"));
+                let destination = translate_rect(
+                    transform_rect(rect, *transforms.last().expect("transform state")),
+                    translation,
+                );
                 let bounds = match *clips.last().expect("clip state") {
                     Some(clip) => intersection(destination, clip),
                     None => Some(destination),
                 };
-                output.insert(
+                visit(
                     id,
                     EffectivePaintItem {
                         ordinal,
@@ -768,7 +796,10 @@ fn effective_indexed_paint(list: &DisplayList) -> BTreeMap<DisplayItemId, Effect
                 ordinal = ordinal.saturating_add(1);
             }
             DisplayCommand::PushClip { rect } => {
-                let rect = transform_rect(rect, *transforms.last().expect("transform state"));
+                let rect = translate_rect(
+                    transform_rect(rect, *transforms.last().expect("transform state")),
+                    translation,
+                );
                 let clip = match *clips.last().expect("clip state") {
                     Some(current) => {
                         Some(intersection(current, rect).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0)))
@@ -803,8 +834,6 @@ fn effective_indexed_paint(list: &DisplayList) -> BTreeMap<DisplayItemId, Effect
             }
         }
     }
-
-    output
 }
 
 impl DamageRegion {
@@ -1074,72 +1103,68 @@ impl Framebuffer {
         let framebuffer = Rect::new(0.0, 0.0, self.width as f32, self.height as f32);
         let framebuffer_clip =
             intersection(framebuffer, initial_clip).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
-        let mut clips = vec![framebuffer_clip];
-        let mut transforms = vec![Transform2D::IDENTITY];
-        let mut opacities = vec![Opacity::ONE];
-        for command in &list.commands {
-            match *command {
-                DisplayCommand::FillRect { rect, color }
-                | DisplayCommand::TextPlaceholder { rect, color } => {
-                    let rect = translate_rect(
-                        transform_rect(rect, *transforms.last().expect("transform state")),
-                        translation,
-                    );
-                    if let Some(clipped) = intersection(rect, *clips.last().expect("clip stack")) {
-                        let color = apply_opacity(color, *opacities.last().expect("opacity stack"));
-                        self.fill_rect(clipped, color);
+        visit_effective_paint(list, translation, Some(framebuffer_clip), |_, item| {
+            let Some(clipped) = item.bounds else {
+                return;
+            };
+            match item.visual {
+                EffectivePaintVisual::Solid(color) => self.fill_rect(clipped, color),
+                EffectivePaintVisual::Image {
+                    destination,
+                    image,
+                    opacity,
+                } => {
+                    if let Some(decoded) = images.and_then(|store| store.image(image)) {
+                        self.draw_image(destination, clipped, decoded, opacity);
                     }
-                }
-                DisplayCommand::DrawImage { rect, image } => {
-                    let destination = translate_rect(
-                        transform_rect(rect, *transforms.last().expect("transform state")),
-                        translation,
-                    );
-                    let decoded = images.and_then(|store| store.image(image));
-                    if let (Some(decoded), Some(clipped)) = (
-                        decoded,
-                        intersection(destination, *clips.last().expect("clip stack")),
-                    ) {
-                        self.draw_image(
-                            destination,
-                            clipped,
-                            decoded,
-                            *opacities.last().expect("opacity stack"),
-                        );
-                    }
-                }
-                DisplayCommand::PushClip { rect } => {
-                    let rect = translate_rect(
-                        transform_rect(rect, *transforms.last().expect("transform state")),
-                        translation,
-                    );
-                    let current = *clips.last().expect("clip stack");
-                    clips
-                        .push(intersection(current, rect).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0)));
-                }
-                DisplayCommand::PopClip => {
-                    clips.pop();
-                }
-                DisplayCommand::PushStackingContext { .. } | DisplayCommand::PopStackingContext => {
-                }
-                DisplayCommand::PushTransform { transform } => {
-                    let current = *transforms.last().expect("transform stack");
-                    transforms.push(current.then(transform));
-                }
-                DisplayCommand::PopTransform => {
-                    if transforms.len() > 1 {
-                        transforms.pop();
-                    }
-                }
-                DisplayCommand::PushOpacity { opacity } => {
-                    let current = *opacities.last().expect("opacity stack");
-                    opacities.push(current.multiply(opacity));
-                }
-                DisplayCommand::PopOpacity => {
-                    opacities.pop();
                 }
             }
+        });
+    }
+
+    /// Return the topmost display item that contributed color at this framebuffer point.
+    pub fn painted_item_at(
+        &self,
+        list: &DisplayList,
+        images: &ImageResourceStore,
+        translation: Point,
+        point: Point,
+    ) -> Option<DisplayItemId> {
+        if !(point.x >= 0.0
+            && point.x < self.width as f32
+            && point.y >= 0.0
+            && point.y < self.height as f32)
+        {
+            return None;
         }
+        let x = point.x as u32;
+        let y = point.y as u32;
+        let clip = Rect::new(0.0, 0.0, self.width as f32, self.height as f32);
+        let mut hit = None;
+        visit_effective_paint(list, translation, Some(clip), |id, item| {
+            let Some(bounds) = item.bounds else {
+                return;
+            };
+            let (x0, y0, x1, y1) = self.pixel_bounds(bounds);
+            if !(x0..x1).contains(&x) || !(y0..y1).contains(&y) {
+                return;
+            }
+            let paints_pixel = match item.visual {
+                EffectivePaintVisual::Solid(color) => color.a != 0,
+                EffectivePaintVisual::Image {
+                    destination,
+                    image,
+                    opacity,
+                } => images
+                    .image(image)
+                    .and_then(|image| sample_image_pixel(destination, image, x, y))
+                    .is_some_and(|color| apply_opacity(color, opacity).a != 0),
+            };
+            if paints_pixel {
+                hit = Some(id);
+            }
+        });
+        hit
     }
 
     pub fn rasterize_damage(
@@ -1225,17 +1250,7 @@ impl Framebuffer {
         let (x0, y0, x1, y1) = self.pixel_bounds(clipped);
         for y in y0..y1 {
             for x in x0..x1 {
-                let normalized_x = ((x as f32 + 0.5 - destination.origin.x)
-                    / destination.size.width)
-                    .clamp(0.0, 1.0);
-                let normalized_y = ((y as f32 + 0.5 - destination.origin.y)
-                    / destination.size.height)
-                    .clamp(0.0, 1.0);
-                let source_x =
-                    ((normalized_x * image.width() as f32).floor() as u32).min(image.width() - 1);
-                let source_y =
-                    ((normalized_y * image.height() as f32).floor() as u32).min(image.height() - 1);
-                let Some(color) = image.pixel(source_x, source_y) else {
+                let Some(color) = sample_image_pixel(destination, image, x, y) else {
                     continue;
                 };
                 let color = apply_opacity(color, opacity);
@@ -1289,6 +1304,16 @@ impl Framebuffer {
         }
         out
     }
+}
+
+fn sample_image_pixel(destination: Rect, image: &DecodedImage, x: u32, y: u32) -> Option<Color> {
+    let normalized_x =
+        ((x as f32 + 0.5 - destination.origin.x) / destination.size.width).clamp(0.0, 1.0);
+    let normalized_y =
+        ((y as f32 + 0.5 - destination.origin.y) / destination.size.height).clamp(0.0, 1.0);
+    let source_x = ((normalized_x * image.width() as f32).floor() as u32).min(image.width() - 1);
+    let source_y = ((normalized_y * image.height() as f32).floor() as u32).min(image.height() - 1);
+    image.pixel(source_x, source_y)
 }
 
 fn apply_opacity(color: Color, opacity: Opacity) -> Color {
@@ -1411,6 +1436,93 @@ mod tests {
         assert_eq!(framebuffer.pixels[12], blue);
         assert_eq!(framebuffer.pixels[15], Color::WHITE);
         assert!(list.snapshot().contains("|image|0.0,0.0,4.0,4.0|1:1"));
+    }
+
+    #[test]
+    fn painted_item_lookup_replays_pixel_coverage_and_paint_order() {
+        use DisplayCommand::*;
+
+        let mut images = ImageResourceStore::default();
+        let id = images.reserve().unwrap();
+        let green = Color::rgb(0, 255, 0);
+        let red = Color::rgb(255, 0, 0);
+        let image = images
+            .resolve(
+                id,
+                DecodedImage::try_new(4, 1, vec![Color::TRANSPARENT, green, green, green]).unwrap(),
+            )
+            .unwrap();
+        let list = DisplayList::try_from_parts(
+            (0..10).map(DisplayItemId::test).collect(),
+            vec![
+                FillRect {
+                    rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+                    color: Color::WHITE,
+                },
+                PushTransform {
+                    transform: Transform2D::translation(2.0, 1.0),
+                },
+                PushClip {
+                    rect: Rect::new(0.0, 0.0, 2.0, 1.0),
+                },
+                DrawImage {
+                    rect: Rect::new(0.0, 0.0, 4.0, 1.0),
+                    image,
+                },
+                PopClip,
+                PopTransform,
+                FillRect {
+                    rect: Rect::new(4.0, 1.0, 1.0, 1.0),
+                    color: red,
+                },
+                PushOpacity {
+                    opacity: Opacity::new(0.0).unwrap(),
+                },
+                FillRect {
+                    rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+                    color: Color::BLACK,
+                },
+                PopOpacity,
+            ],
+        )
+        .unwrap();
+        let mut framebuffer = Framebuffer::new(
+            Size {
+                width: 8.0,
+                height: 8.0,
+            },
+            Color::TRANSPARENT,
+        );
+        let translation = Point { x: 1.0, y: 1.0 };
+        framebuffer.rasterize_with_images_and_translation(&list, &images, translation);
+        for (x, color, expected) in [
+            (3, Color::WHITE, 0),
+            (4, green, 3),
+            (5, red, 6),
+            (6, Color::WHITE, 0),
+        ] {
+            assert_eq!(framebuffer.pixels[16 + x], color);
+            assert_eq!(
+                framebuffer.painted_item_at(
+                    &list,
+                    &images,
+                    translation,
+                    Point {
+                        x: x as f32 + 0.25,
+                        y: 2.25
+                    }
+                ),
+                Some(DisplayItemId::test(expected))
+            );
+        }
+        assert_eq!(
+            framebuffer.painted_item_at(&list, &images, translation, Point { x: 0.0, y: 2.0 }),
+            None
+        );
+        assert_eq!(
+            framebuffer.painted_item_at(&list, &images, translation, Point { x: 8.0, y: 2.0 }),
+            None
+        );
     }
 
     #[test]

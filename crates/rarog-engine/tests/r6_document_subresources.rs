@@ -11,7 +11,7 @@ use rarog_host::{HostControlPlane, HostLimits, NavigationContextCapability};
 use rarog_paint::DisplayCommand;
 use rarog_resources::{DecodedImage, ImageResourceLimits};
 use rarog_script::{DocumentScriptRuntime, ScriptError, ScriptSource};
-use rarog_types::{Color, Size};
+use rarog_types::{Color, Point, Size};
 use rarog_url::WebUrl;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -220,6 +220,100 @@ fn named_link_navigation_leaves_unsupported_targets_unstarted() {
         );
     }
     assert_eq!(view.pending_navigation(), None);
+}
+
+#[test]
+fn painted_link_navigation_requires_the_current_scrolled_frame_and_uses_host_policy() {
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(
+        &mut view,
+        r#"<!doctype html><base href="/assets/">
+        <style>body{margin:0} div{height:170px} a{display:block;width:60px;height:20px;background:red}</style>
+        <div></div><a href="details.html"><span>Details</span></a>
+        <a href="denied.html">Denied</a><a href="details.html" inert>Inert</a><div></div>"#,
+    );
+    let (previous, _) = navigate(&mut view, URL);
+    let click = Point { x: 7.0, y: 6.0 };
+    assert!(view.begin_painted_link_navigation(click).unwrap().is_none());
+    assert!(
+        view.scroll_root_to(Point { x: 0.0, y: 170.0 })
+            .unwrap()
+            .changed()
+    );
+    assert!(view.begin_painted_link_navigation(click).unwrap().is_none());
+    assert_eq!(view.pending_navigation(), Some(previous));
+    view.render(VIEWPORT).unwrap();
+    assert!(
+        view.begin_painted_link_navigation(Point {
+            x: f32::NAN,
+            y: 6.0
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        view.begin_painted_link_navigation(Point {
+            x: VIEWPORT.width,
+            y: 6.0
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        view.begin_painted_link_navigation(Point { x: 7.0, y: 46.0 })
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        view.begin_painted_link_navigation(Point { x: 7.0, y: 26.0 })
+            .unwrap(),
+        Some(NavigationStartOutcome::Blocked),
+    );
+    assert_eq!(view.pending_navigation(), Some(previous));
+    let Some(NavigationStartOutcome::Started(start)) =
+        view.begin_painted_link_navigation(click).unwrap()
+    else {
+        panic!("expected a navigation from the visible link");
+    };
+    assert_eq!(start.superseded(), Some(previous));
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/assets/details.html"
+    );
+}
+
+#[test]
+fn painted_link_navigation_does_not_pass_through_a_painted_sibling() {
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(
+        &mut view,
+        "<!doctype html><style>
+            body {margin:0}
+            main {display:grid;grid-template-columns:80px;grid-template-rows:24px}
+            a,div {grid-column-start:1;grid-row-start:1;height:24px}
+            a {background:red}
+            div {width:20px;background:blue}
+        </style><main><a href=item.html>Item</a><div></div></main>",
+    );
+    let pixels = view.render(VIEWPORT).unwrap().framebuffer.to_rgba8();
+    let offset = (10 * VIEWPORT.width as usize + 8) * 4;
+    assert_eq!(&pixels[offset..offset + 4], &[0, 0, 255, 255]);
+    assert!(
+        view.begin_painted_link_navigation(Point { x: 8.0, y: 10.0 })
+            .unwrap()
+            .is_none()
+    );
+    assert!(view.pending_navigation().is_none());
+    let Some(NavigationStartOutcome::Started(start)) = view
+        .begin_painted_link_navigation(Point { x: 50.0, y: 10.0 })
+        .unwrap()
+    else {
+        panic!("expected a navigation through the uncovered part of the link");
+    };
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/catalog/item.html"
+    );
 }
 
 fn exchange(

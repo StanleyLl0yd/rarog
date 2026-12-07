@@ -8,7 +8,7 @@ use rarog_fetch::{
 };
 use rarog_host::{HostControlPlane, HostLimits, NavigationContextCapability};
 use rarog_resources::{DecodedImage, ImageResourceLimits};
-use rarog_types::Color;
+use rarog_types::{Color, Point};
 use std::error::Error;
 use std::io::{Cursor, Read};
 use std::num::NonZeroU64;
@@ -18,14 +18,19 @@ use ureq::tls::{RootCerts, TlsConfig};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(super) enum LinkActivation {
+    Named(String),
+    Painted(Point),
+}
+
 pub(super) fn render_url(
     url: &str,
     output: &str,
-    follow: Option<&str>,
+    selection: Option<LinkActivation>,
 ) -> Result<(), Box<dyn Error>> {
     let page = render_document(
         url,
-        follow,
+        selection,
         &mut HttpNetwork::new(agent(ureq::Proxy::try_from_env())),
     )?;
     std::fs::write(output, page.ppm)?;
@@ -220,7 +225,7 @@ struct RenderedPage {
 
 fn render_document(
     url: &str,
-    follow: Option<&str>,
+    selection: Option<LinkActivation>,
     network: &mut HttpNetwork,
 ) -> Result<RenderedPage, Box<dyn Error>> {
     let engine = Engine::builder().build()?;
@@ -240,13 +245,26 @@ fn render_document(
     let initial_resources = load_page(
         &mut view, &mut host, capability, navigation, request, network,
     )?;
-    let (loaded, discovered) = if let Some(element_id) = follow {
-        let start = match view.begin_named_link_navigation(element_id)? {
+    let (loaded, discovered) = if let Some(selection) = selection {
+        let (outcome, missing) = match selection {
+            LinkActivation::Named(element_id) => (
+                view.begin_named_link_navigation(&element_id)?,
+                "no eligible same-origin link with that HTML id",
+            ),
+            LinkActivation::Painted(point) => {
+                view.render(RenderOptions::default().viewport)?;
+                (
+                    view.begin_painted_link_navigation(point)?,
+                    "no eligible same-origin painted link at those coordinates",
+                )
+            }
+        };
+        let start = match outcome {
             Some(NavigationStartOutcome::Started(start)) => start,
             Some(NavigationStartOutcome::Blocked) => {
                 return Err("link navigation was blocked".into());
             }
-            None => return Err("no eligible same-origin link with that HTML id".into()),
+            None => return Err(missing.into()),
         };
         let (navigation, request) = start.into_parts().0.into_parts();
         host.navigate_navigation_context(context.context(), request.url())?;
@@ -360,12 +378,12 @@ fn decode_png(kind: &str, input: &[u8], limits: ImageResourceLimits) -> Option<D
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpNetwork, agent, decode_png, render_document};
+    use super::{HttpNetwork, LinkActivation, agent, decode_png, render_document};
     use rarog_fetch::{
         CredentialsMode, FetchErrorKind, FetchLimits, FetchRequest, NetworkCapability, NetworkPoll,
     };
     use rarog_resources::ImageResourceLimits;
-    use rarog_types::Color;
+    use rarog_types::{Color, Point};
     use rarog_url::WebUrl;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
@@ -538,7 +556,7 @@ mod tests {
         ]);
         let page = render_document(
             &format!("{url}/catalog/index.html"),
-            Some("details"),
+            Some(LinkActivation::Named("details".into())),
             &mut HttpNetwork::new(agent(None)),
         )
         .unwrap();
@@ -548,6 +566,47 @@ mod tests {
         assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 0, 255]));
         assert!(!pixels.chunks_exact(3).any(|pixel| pixel == [255, 0, 0]));
         assert_eq!(server.join().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn loopback_painted_link_navigation_uses_the_linked_stylesheet_geometry() {
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/index.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=page.css><a href=item.html><span>Details</span></a>",
+            },
+            Reply {
+                path: "/page.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"body { margin: 0 } a { display:block; margin-left:60px; width:40px; height:24px; background:red }",
+            },
+            Reply {
+                path: "/item.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=item.css><p>Item</p>",
+            },
+            Reply {
+                path: "/item.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p { width:20px; height:20px; background:lime }",
+            },
+        ]);
+        let page = render_document(
+            &format!("{url}/index.html"),
+            Some(LinkActivation::Painted(Point { x: 82.0, y: 12.0 })),
+            &mut HttpNetwork::new(agent(None)),
+        )
+        .unwrap();
+        assert_eq!((page.loaded, page.discovered), (1, 1));
+        let pixels = page.ppm.splitn(4, |&byte| byte == b'\n').nth(3).unwrap();
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 255, 0]));
+        assert!(!pixels.chunks_exact(3).any(|pixel| pixel == [255, 0, 0]));
+        assert_eq!(server.join().unwrap().len(), 4);
     }
 
     #[test]

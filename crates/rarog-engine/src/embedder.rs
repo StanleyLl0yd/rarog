@@ -830,7 +830,23 @@ impl View {
         &mut self,
         element_id: &str,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
-        self.named_link_target(element_id)
+        self.begin_link_navigation(self.named_link_target(element_id))
+    }
+
+    /// Activate the HTML link owning the topmost painted item at a viewport point.
+    /// An absent or unsupported target leaves pending navigation intact.
+    pub fn begin_painted_link_navigation(
+        &mut self,
+        point: Point,
+    ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        self.begin_link_navigation(self.painted_link_target(point))
+    }
+
+    fn begin_link_navigation(
+        &mut self,
+        target: Option<WebUrl>,
+    ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        target
             .map(|url| {
                 self.begin_navigation(
                     NavigationRequest::new(url.as_str()).with_user_initiated(true),
@@ -840,12 +856,51 @@ impl View {
     }
 
     fn named_link_target(&self, element_id: &str) -> Option<WebUrl> {
-        let document_url = self.document_url()?;
-        let origin = self.document_origin.as_ref()?;
         let document = self.session.as_ref()?.document();
         let (_, element) = html_elements(document).find(|(_, element)| {
             element.attributes.get("id").map(String::as_str) == Some(element_id)
         })?;
+        self.link_target(document, element)
+    }
+
+    fn painted_link_target(&self, point: Point) -> Option<WebUrl> {
+        let session = self.session.as_ref()?;
+        let document = session.document();
+        if self.document_subresources.presentation_pending
+            || !self.pending_scroll_damage.rects.is_empty()
+            || session.dirty.through_generation() != document.generation()
+            || !session.pending_image_refreshes.is_empty()
+        {
+            return None;
+        }
+        let item = session.framebuffer().painted_item_at(
+            session.display_list(),
+            session.image_resources(),
+            session.viewport_translation(),
+            point,
+        )?;
+        let mut current = item.fragment_in(&session.layout().fragments)?.dom_node;
+        let mut anchor = None;
+        while let Some(id) = current {
+            let node = document.node(id)?;
+            if let NodeKind::Element(element) = &node.kind {
+                if element.namespace == Namespace::Html {
+                    if element.attributes.contains_key("inert") {
+                        return None;
+                    }
+                    if anchor.is_none() && element.tag_name.as_str() == "a" {
+                        anchor = Some(element);
+                    }
+                }
+            }
+            current = node.parent;
+        }
+        self.link_target(document, anchor?)
+    }
+
+    fn link_target(&self, document: &Document, element: &ElementData) -> Option<WebUrl> {
+        let document_url = self.document_url()?;
+        let origin = self.document_origin.as_ref()?;
         let attributes = &element.attributes;
         if element.tag_name.as_str() != "a" || attributes.contains_key("download") {
             return None;

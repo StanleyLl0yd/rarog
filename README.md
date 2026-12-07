@@ -169,6 +169,8 @@ The CLI accepts UTF-8 HTML declared by the server, eligible same-origin styleshe
 
 Pass `--follow LINK_ID` after the URL or output path to follow one same-origin HTML link by its `id` and write the destination frame. For example, on a controlled fixture with `<a id="details" href="details.html">`, use `--url URL destination.ppm --follow details`.
 
+Pass `--click X Y` to select the same-origin link owning the topmost painted pixel at viewport coordinates `X Y`. Render the source page first to locate the link in the frame, then pass the coordinates to write the destination frame.
+
 ## Development checks
 
 The same core checks used by CI include:
