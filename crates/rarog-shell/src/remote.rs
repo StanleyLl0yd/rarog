@@ -1,8 +1,8 @@
 use rarog_engine::{
     DEFAULT_MAX_DOCUMENT_SOURCE_BYTES, DocumentSubresource, DocumentSubresourceId, Engine,
-    FormInputOutcome, NavigationCompletion, NavigationId, NavigationRequest, NavigationStart,
-    NavigationStartOutcome, NavigationTransportRequest, RenderOptions, RequestDestination, View,
-    ViewOptions,
+    FormInputOutcome, NavigationCompletion, NavigationExchangeId, NavigationProgress,
+    NavigationRequest, NavigationStart, NavigationStartOutcome, NavigationTransportRequest,
+    RenderOptions, RequestDestination, View, ViewOptions,
 };
 use rarog_fetch::{
     CredentialsMode, DEFAULT_MAX_HEADER_BYTES, FetchError, FetchErrorKind, FetchResponse,
@@ -245,7 +245,7 @@ pub enum NetworkJob {
 }
 
 pub enum NetworkReply {
-    Document(NavigationId, Result<FetchResponse, String>),
+    Document(NavigationExchangeId, Result<FetchResponse, String>),
     Subresource(
         DocumentSubresourceId,
         RequestDestination,
@@ -283,11 +283,12 @@ impl NetworkTransport {
     fn fetch(&mut self, job: NetworkJob) -> NetworkReply {
         match job {
             NetworkJob::Document(document) => {
-                let (id, request) = document.into_parts();
+                let exchange = document.exchange();
+                let (_, request) = document.into_parts();
                 let response = self
                     .fetch_document(request)
                     .map_err(|error| error.to_string());
-                NetworkReply::Document(id, response)
+                NetworkReply::Document(exchange, response)
             }
             NetworkJob::Subresource(resource) => {
                 let destination = resource.destination();
@@ -341,7 +342,7 @@ fn spawn_worker(
                 }
             };
             while let Ok(job) = receiver.recv() {
-                if matches!(&job, NetworkJob::Document(_)) {
+                if matches!(&job, NetworkJob::Document(document) if document.exchange().is_initial()) {
                     transport.restart_navigation_budget();
                 }
                 if !deliver(Ok(transport.fetch(job))) {
@@ -383,14 +384,19 @@ impl DocumentLoad {
         viewport: Size,
     ) -> Result<Option<NetworkJob>, Box<dyn Error>> {
         match reply {
-            NetworkReply::Document(navigation, response) => {
+            NetworkReply::Document(exchange, response) => {
                 let response = response.inspect_err(|_| {
-                    view.cancel_navigation(navigation);
+                    view.cancel_navigation_exchange(exchange);
                 })?;
-                match view.complete_navigation(navigation, response) {
-                    NavigationCompletion::Committed(_) => {}
-                    NavigationCompletion::Failed(error) => return Err(error.into()),
-                    NavigationCompletion::Stale => {
+                match view.complete_navigation_exchange(exchange, response) {
+                    NavigationProgress::Follow(request) => {
+                        return Ok(Some(NetworkJob::Document(request)));
+                    }
+                    NavigationProgress::Complete(NavigationCompletion::Committed(_)) => {}
+                    NavigationProgress::Complete(NavigationCompletion::Failed(error)) => {
+                        return Err(error.into());
+                    }
+                    NavigationProgress::Complete(NavigationCompletion::Stale) => {
                         return Err("navigation response was stale".into());
                     }
                 }
@@ -1117,7 +1123,7 @@ mod tests {
             Reply {
                 path: QUERY,
                 status: "302 Found",
-                headers: "Location: /unsupported\r\nContent-Type: text/html; charset=utf-8",
+                headers: "Location: https://outside.example.test/unsupported\r\nContent-Type: text/html; charset=utf-8",
                 body: b"",
             },
             Reply {
@@ -1266,9 +1272,21 @@ mod tests {
             },
             Reply {
                 path: "/details",
+                status: "302 Found",
+                headers: "Location: pages/details.html#facts",
+                body: b"",
+            },
+            Reply {
+                path: "/pages/details.html",
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8",
-                body: b"<!doctype html><style>p{width:24px;height:24px;background:fuchsia}</style><p>Details</p>",
+                body: b"<!doctype html><link rel=stylesheet href=page.css><p>Details</p>",
+            },
+            Reply {
+                path: "/pages/page.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p{width:24px;height:24px;background:fuchsia}",
             },
         ]);
         let (deliver, receiver) = channel();
@@ -1347,13 +1365,17 @@ mod tests {
             panic!("expected keyboard activation of the result link");
         };
         drive(&mut view, NetworkJob::Document(start.into_parts().0));
+        assert_eq!(
+            view.document_url().unwrap().as_str(),
+            format!("{url}/pages/details.html#facts")
+        );
         let frame = view.render(viewport).unwrap().framebuffer.to_rgba8();
         assert!(
             frame
                 .chunks_exact(4)
                 .any(|pixel| pixel == [255, 0, 255, 255])
         );
-        assert_eq!(server.join().unwrap().len(), 3);
+        assert_eq!(server.join().unwrap().len(), 5);
     }
 
     #[test]

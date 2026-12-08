@@ -10,10 +10,7 @@ use rarog_compositor::{
     ScheduledFrameRequest, SurfaceSize,
 };
 use rarog_dom::{Document, ElementData, Namespace, NodeId, NodeKind};
-use rarog_fetch::{
-    CredentialsMode, FetchLimits, FetchRequest, FetchResponse, NetworkRequest, RedirectMode,
-    RequestDestination as FetchRequestDestination, RequestMode,
-};
+use rarog_fetch::{FetchLimits, FetchRequest, FetchResponse, NetworkRequest};
 use rarog_paint::{
     DamageRegion, DisplayList, Framebuffer, FramebufferError, MAX_FRAMEBUFFER_PIXELS,
 };
@@ -34,8 +31,10 @@ use std::sync::{
 mod activation;
 mod focus;
 mod forms;
+mod redirects;
 mod subresources;
 pub use forms::FormInputOutcome;
+use redirects::{document_fetch_request, validate_navigation_response_url};
 pub use subresources::{DocumentSubresource, DocumentSubresourceError, DocumentSubresourceId};
 
 pub const DEFAULT_MAX_DOCUMENT_SOURCE_BYTES: usize = 16 * 1024 * 1024;
@@ -134,13 +133,17 @@ impl NavigationId {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavigationTransportRequest {
-    navigation: NavigationId,
+    exchange: NavigationExchangeId,
     request: NetworkRequest,
 }
 
 impl NavigationTransportRequest {
     pub const fn navigation(&self) -> NavigationId {
-        self.navigation
+        self.exchange.navigation
+    }
+
+    pub const fn exchange(&self) -> NavigationExchangeId {
+        self.exchange
     }
 
     pub fn request(&self) -> &NetworkRequest {
@@ -148,8 +151,27 @@ impl NavigationTransportRequest {
     }
 
     pub fn into_parts(self) -> (NavigationId, NetworkRequest) {
-        (self.navigation, self.request)
+        (self.exchange.navigation, self.request)
     }
+}
+
+/// Identifies one exchange of an active navigation, including its initial request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NavigationExchangeId {
+    navigation: NavigationId,
+    hop: usize,
+}
+
+impl NavigationExchangeId {
+    pub const fn is_initial(self) -> bool {
+        self.hop == 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavigationProgress {
+    Complete(NavigationCompletion),
+    Follow(NavigationTransportRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,6 +211,10 @@ pub enum NavigationErrorKind {
     InformationalResponse,
     NoDocumentResponse,
     RedirectUnsupported,
+    InvalidRedirectLocation,
+    RedirectBlocked,
+    RedirectLoop,
+    RedirectLimitExceeded,
     UnsupportedContentType,
     UnsupportedEncoding,
     InvalidDocumentEncoding,
@@ -613,6 +639,17 @@ struct PendingNavigation {
     id: NavigationId,
     requested_url: WebUrl,
     fetch_request: FetchRequest,
+    user_initiated: bool,
+    visited: Vec<WebUrl>,
+}
+
+impl PendingNavigation {
+    fn exchange_id(&self) -> NavigationExchangeId {
+        NavigationExchangeId {
+            navigation: self.id,
+            hop: self.visited.len(),
+        }
+    }
 }
 
 pub struct View {
@@ -987,13 +1024,7 @@ impl View {
             .max_response_body_bytes
             .min(self.shared.budget.max_document_source_bytes);
         let requested_url = target.clone();
-        let mut fetch_request = FetchRequest::try_new(target, origin, limits).map_err(|error| {
-            NavigationError::new(NavigationErrorKind::FetchPolicy, error.to_string())
-        })?;
-        fetch_request.set_mode(RequestMode::Navigate);
-        fetch_request.set_credentials(CredentialsMode::Include);
-        fetch_request.set_redirect(RedirectMode::Manual);
-        fetch_request.set_destination(FetchRequestDestination::Document);
+        let fetch_request = document_fetch_request(target, origin, limits)?;
 
         let navigation = self.allocate_navigation_id()?;
         self.cancel_pointer_activation();
@@ -1003,6 +1034,8 @@ impl View {
                 id: navigation,
                 requested_url: requested_url.clone(),
                 fetch_request: fetch_request.clone(),
+                user_initiated: request.user_initiated,
+                visited: Vec::new(),
             })
             .map(|pending| {
                 self.shared
@@ -1025,7 +1058,7 @@ impl View {
 
         Ok(NavigationStartOutcome::Started(Box::new(NavigationStart {
             transport: NavigationTransportRequest {
-                navigation,
+                exchange: NavigationExchangeId { navigation, hop: 0 },
                 request: fetch_request.network_request(),
             },
             superseded,
@@ -1052,14 +1085,23 @@ impl View {
         Some(pending.id)
     }
 
+    /// Complete a single exchange without following redirects.
     pub fn complete_navigation(
         &mut self,
         navigation: NavigationId,
         response: FetchResponse,
     ) -> NavigationCompletion {
-        if self.pending_navigation() != Some(navigation) {
+        if self.active_exchange() != Some(NavigationExchangeId { navigation, hop: 0 }) {
             return NavigationCompletion::Stale;
         }
+        self.finish_navigation(navigation, response)
+    }
+
+    fn finish_navigation(
+        &mut self,
+        navigation: NavigationId,
+        response: FetchResponse,
+    ) -> NavigationCompletion {
         let pending = self
             .pending_navigation
             .take()
@@ -1080,16 +1122,11 @@ impl View {
                     document_url: Some(final_url.clone()),
                     has_enforcing_csp_header,
                 }) {
-                    let error = navigation_engine_error(error);
-                    self.shared
-                        .event_sink
-                        .on_event(&ViewEvent::NavigationFailed {
-                            view: self.id,
-                            navigation,
-                            url: target,
-                            error: error.clone(),
-                        });
-                    return NavigationCompletion::Failed(error);
+                    return self.navigation_failed(
+                        navigation,
+                        target,
+                        navigation_engine_error(error),
+                    );
                 }
                 self.document_origin = Some(origin);
                 if !has_enforcing_csp_header {
@@ -1109,18 +1146,25 @@ impl View {
                     });
                 NavigationCompletion::Committed(commit)
             }
-            Err(error) => {
-                self.shared
-                    .event_sink
-                    .on_event(&ViewEvent::NavigationFailed {
-                        view: self.id,
-                        navigation,
-                        url: target,
-                        error: error.clone(),
-                    });
-                NavigationCompletion::Failed(error)
-            }
+            Err(error) => self.navigation_failed(navigation, target, error),
         }
+    }
+
+    fn navigation_failed(
+        &self,
+        navigation: NavigationId,
+        url: WebUrl,
+        error: NavigationError,
+    ) -> NavigationCompletion {
+        self.shared
+            .event_sink
+            .on_event(&ViewEvent::NavigationFailed {
+                view: self.id,
+                navigation,
+                url,
+                error: error.clone(),
+            });
+        NavigationCompletion::Failed(error)
     }
 
     fn allocate_navigation_id(&mut self) -> Result<NavigationId, NavigationError> {
@@ -1139,19 +1183,7 @@ impl View {
         pending: &PendingNavigation,
         response: &FetchResponse,
     ) -> Result<(String, WebUrl, Origin), NavigationError> {
-        let transport_url = pending.fetch_request.url();
-        let response_url = response.url().ok_or_else(|| {
-            NavigationError::new(
-                NavigationErrorKind::MissingResponseUrl,
-                "document response must identify the transport response URL",
-            )
-        })?;
-        if response_url != transport_url {
-            return Err(NavigationError::new(
-                NavigationErrorKind::UnexpectedResponseUrl,
-                "network backend changed the response URL outside Rarog redirect policy",
-            ));
-        }
+        validate_navigation_response_url(pending, response)?;
         let final_url = pending.requested_url.clone();
 
         match response.status() {
@@ -1170,7 +1202,7 @@ impl View {
             300..=399 => {
                 return Err(NavigationError::new(
                     NavigationErrorKind::RedirectUnsupported,
-                    "HTTP redirect requires Rarog-owned redirect processing",
+                    "HTTP redirect cannot complete the document without a supported follow-up",
                 ));
             }
             _ => {}

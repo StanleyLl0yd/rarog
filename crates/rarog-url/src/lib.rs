@@ -154,9 +154,12 @@ impl WebUrl {
     }
 
     pub fn without_fragment(&self) -> Self {
-        let mut inner = self.inner.clone();
-        inner.set_fragment(None);
-        Self { inner }
+        self.clone().with_fragment(None)
+    }
+
+    pub fn with_fragment(mut self, fragment: Option<&str>) -> Self {
+        self.inner.set_fragment(fragment);
+        self
     }
 
     /// Replace the query with UTF-8 application/x-www-form-urlencoded form data.

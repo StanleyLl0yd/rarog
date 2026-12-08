@@ -8,7 +8,7 @@ Rarog already owns canonical URL/origin primitives and the Fetch request/respons
 
 That workaround would move Web navigation semantics into the embedder, duplicate navigation identities, and create a path around Rarog-owned Fetch and Host capability boundaries. It would also make supersession and stale network completion depend on browser-product state rather than the engine transaction that owns the document commit.
 
-The current HTML parser accepts Unicode text, not encoded response bytes, and the current Fetch foundation does not yet implement redirect following or HTML encoding sniffing. Those missing Web semantics must remain explicit rather than being guessed by the transport or embedder.
+The HTML parser accepts Unicode text. The Fetch transport performs individual exchanges. Rarog owns navigation decisions and response decoding above that boundary.
 
 ## Decision
 
@@ -20,9 +20,9 @@ The engine configures document navigation as `RequestMode::Navigate`, `Credentia
 
 The embedder/Host maps that navigation identity to its authorized Host-owned network operation. When a newer valid navigation begins, the engine returns the superseded navigation identity and rejects any later completion for it. Explicit cancellation removes the pending transaction and likewise makes later completion stale. A View owner can cancel its pending transaction before destroying the View and then cancel the mapped Host operation.
 
-A matching `FetchResponse` is consumed only by the current transaction. The response must identify the transport response URL, and that URL must exactly match the fragment-free URL projected in the current `NetworkRequest`; a missing or different URL is rejected because it could hide redirect/final-URL policy below Rarog. For a successful non-redirect navigation, the committed document URL restores the fragment from the canonical requested navigation URL while the transport comparison remains fragment-free. Redirect responses are explicit failures until Rarog-owned redirect processing issues the next transport request.
+A matching `FetchResponse` is consumed only by the transaction's current exchange. The response URL must exactly match the fragment-free URL projected in the current `NetworkRequest`. `complete_navigation_exchange` can produce a follow-up transport request for 301, 302, 303, 307 or 308 on a top-level GET. It resolves a single `Location` against the current document target, inherits an omitted fragment, checks exact origin and Host policy, and rejects URL credentials, repeated transport URLs and chains longer than 20 redirects. Each exchange has its own identity within the navigation so a stale response or transport error cannot consume a later hop. `complete_navigation` retains the single-exchange API for embedders that reject redirects.
 
-The first completion slice commits only bounded `text/html; charset=utf-8` responses whose bodies are valid UTF-8, with an optional UTF-8 BOM. Informational responses, 204/205 no-document responses, redirects, missing/unsupported media types, missing/non-UTF-8 charsets, invalid UTF-8 and oversized document bodies fail explicitly without replacing the current document. Full HTML byte encoding sniffing and redirect processing extend this engine-owned boundary later.
+The final exchange commits only bounded `text/html; charset=utf-8` responses whose bodies are valid UTF-8, with an optional UTF-8 BOM. The committed URL includes the final fragment and supplies the base for subresources. Informational responses, 204/205 no-document responses, rejected redirects, missing or unsupported media types, missing or non-UTF-8 charsets, invalid UTF-8 and oversized document bodies leave the current document available. HTML byte encoding sniffing remains engine-owned follow-up work.
 
 Navigation lifecycle changes are observable through UI-neutral `ViewEvent` values. These events carry Rarog identities and canonical URLs but no platform UI type or privileged transport authority.
 

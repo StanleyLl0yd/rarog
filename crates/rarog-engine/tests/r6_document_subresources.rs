@@ -1,7 +1,8 @@
 use rarog_engine::{
     DocumentSubresourceError, Engine, EngineError, FormInputOutcome, HostPolicy,
-    NavigationCompletion, NavigationId, NavigationRequest, NavigationStartOutcome,
-    RequestDestination, ResourceBudget, ResourceRequest, View, ViewId, ViewOptions,
+    NavigationCancelOutcome, NavigationCompletion, NavigationErrorKind, NavigationId,
+    NavigationProgress, NavigationRequest, NavigationStartOutcome, RequestDestination,
+    ResourceBudget, ResourceRequest, View, ViewId, ViewOptions,
 };
 use rarog_fetch::{
     CredentialsMode, FetchError, FetchResponse, HeaderList, NetworkCapability, NetworkPoll,
@@ -141,6 +142,178 @@ fn commit_fixture(view: &mut View, html: &str) {
         NavigationCompletion::Committed(_)
     ));
     view.render(VIEWPORT).unwrap();
+}
+
+fn redirect(url: &str, status: u16, locations: &[&str]) -> FetchResponse {
+    let mut headers = HeaderList::default();
+    for &location in locations {
+        headers.append("location", location).unwrap();
+    }
+    FetchResponse::try_new(
+        Some(WebUrl::parse(url).unwrap()),
+        status,
+        headers,
+        Vec::new(),
+        1,
+    )
+    .unwrap()
+}
+
+#[test]
+fn redirect_keeps_the_navigation_and_distinguishes_stale_exchanges() {
+    let mut view = new_view(ResourceBudget::default());
+    let NavigationStartOutcome::Started(start) = view
+        .begin_navigation(
+            NavigationRequest::new(format!("{URL}#section")).with_user_initiated(true),
+        )
+        .unwrap()
+    else {
+        panic!("expected a navigation transaction");
+    };
+    let first = start.transport().exchange();
+    let NavigationProgress::Follow(next) =
+        view.complete_navigation_exchange(first, redirect(URL, 302, &["../assets/details.html"]))
+    else {
+        panic!("expected an authorized redirect");
+    };
+    let target = "https://app.example.test/assets/details.html";
+    assert_eq!(next.request().url().as_str(), target);
+    assert_eq!(next.request().method().as_str(), "GET");
+    assert_eq!(next.navigation(), start.transport().navigation());
+    assert_ne!(next.exchange(), first);
+    assert_eq!(
+        view.cancel_navigation_exchange(first),
+        NavigationCancelOutcome::Stale
+    );
+    assert_eq!(
+        view.complete_navigation_exchange(first, response(URL, "text/html; charset=utf-8", b"old")),
+        NavigationProgress::Complete(NavigationCompletion::Stale)
+    );
+    assert_eq!(
+        view.complete_navigation(
+            next.navigation(),
+            response(target, "text/html; charset=utf-8", b"old API")
+        ),
+        NavigationCompletion::Stale
+    );
+    let NavigationProgress::Complete(NavigationCompletion::Committed(commit)) = view
+        .complete_navigation_exchange(
+            next.exchange(),
+            response(
+                target,
+                "text/html; charset=utf-8",
+                b"<title>New document</title>",
+            ),
+        )
+    else {
+        panic!("expected the current exchange to commit");
+    };
+    assert_eq!(commit.url().as_str(), format!("{target}#section"));
+    assert_eq!(view.document_url(), Some(commit.url()));
+}
+
+#[test]
+fn rejected_redirects_leave_the_committed_document_available() {
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(&mut view, "<!doctype html><p>Keep this page</p>");
+    let before = view.render(VIEWPORT).unwrap().framebuffer.stable_hash64();
+    use NavigationErrorKind as Kind;
+    for (response_url, status, locations, expected) in [
+        (URL, 302, &[][..], Kind::InvalidRedirectLocation),
+        (
+            URL,
+            301,
+            &["next.html", "other.html"],
+            Kind::InvalidRedirectLocation,
+        ),
+        (
+            URL,
+            302,
+            &["https://outside.example.test/next"],
+            Kind::RedirectBlocked,
+        ),
+        (
+            URL,
+            303,
+            &["https://app.example.test:8443/next"],
+            Kind::RedirectBlocked,
+        ),
+        (
+            URL,
+            307,
+            &["https://user@app.example.test/next"],
+            Kind::RedirectBlocked,
+        ),
+        (URL, 308, &["/assets/details.html"], Kind::RedirectBlocked),
+        (URL, 302, &["#same-transport"], Kind::RedirectLoop),
+        (URL, 304, &["next.html"], Kind::RedirectUnsupported),
+        (
+            "https://app.example.test/wrong",
+            302,
+            &["next.html"],
+            Kind::UnexpectedResponseUrl,
+        ),
+    ] {
+        let NavigationStartOutcome::Started(start) =
+            view.begin_navigation(NavigationRequest::new(URL)).unwrap()
+        else {
+            panic!("expected a navigation transaction");
+        };
+        let NavigationProgress::Complete(NavigationCompletion::Failed(error)) = view
+            .complete_navigation_exchange(
+                start.transport().exchange(),
+                redirect(response_url, status, locations),
+            )
+        else {
+            panic!("expected redirect rejection");
+        };
+        assert_eq!(error.kind(), expected);
+        assert_eq!(view.document_url().unwrap().as_str(), URL);
+        assert_eq!(
+            view.render(VIEWPORT).unwrap().framebuffer.stable_hash64(),
+            before
+        );
+        assert!(view.pending_navigation().is_none());
+    }
+}
+
+#[test]
+fn redirects_detect_a_cycle_and_cap_a_chain_of_distinct_urls() {
+    let mut view = new_view(ResourceBudget::default());
+    for (max_hops, final_location, expected) in [
+        (1, URL, NavigationErrorKind::RedirectLoop),
+        (20, "final.html", NavigationErrorKind::RedirectLimitExceeded),
+    ] {
+        let NavigationStartOutcome::Started(start) =
+            view.begin_navigation(NavigationRequest::new(URL)).unwrap()
+        else {
+            panic!("expected a navigation transaction");
+        };
+        let mut current = start.into_parts().0;
+        for index in 0..max_hops {
+            let NavigationProgress::Follow(next) = view.complete_navigation_exchange(
+                current.exchange(),
+                redirect(
+                    current.request().url().as_str(),
+                    308,
+                    &[&format!("step-{index}.html")],
+                ),
+            ) else {
+                panic!("redirect {index} should remain eligible");
+            };
+            current = next;
+        }
+        let NavigationProgress::Complete(NavigationCompletion::Failed(error)) = view
+            .complete_navigation_exchange(
+                current.exchange(),
+                redirect(current.request().url().as_str(), 302, &[final_location]),
+            )
+        else {
+            panic!("expected a repeated or over-limit redirect to fail");
+        };
+        assert_eq!(error.kind(), expected);
+        assert!(view.pending_navigation().is_none());
+    }
 }
 
 #[test]
