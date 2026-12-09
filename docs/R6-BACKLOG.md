@@ -20,6 +20,18 @@ R6 converts compatibility claims into reproducible evidence. It must not improve
 
 WebDriver/BiDi and physical Windows work remain R6 exit requirements and can progress independently once their dependencies are ready. See the [roadmap](ROADMAP.md) for release blockers and later work.
 
+## Prioritized remaining product work
+
+- [ ] Integrate the current coherent compatibility batch after exact-head checks and required reviews; verify merged main and keep follow-up PRs focused. Do not split or discard existing validated work merely for PR size.
+- [ ] Complete bounded UTF-8 encoding discovery, then prioritize general DOM/script bindings, lifecycle and DOM input events through the existing View/Host entry points. Cover failure, interruption, cancellation and ownership boundaries.
+- [ ] Expand standards-correct CSS/layout, hit testing, resources and navigation according to observed scenario blockers. Qualify cross-origin behavior and redirects only with the relevant origin/CSP/Fetch/capability protections; unsupported behavior remains explicit.
+- [ ] Expand the pinned WPT selection and real-Web corpus alongside fixes: documents with resources, interactive forms, script-driven DOM updates and asynchronous interactions as supported. Distinguish controlled regressions from external live observations; preserve historical denominators and record every outcome.
+- [ ] Demonstrate the declared Technical Preview scenario through a host-neutral runnable example and current Rust embedding API; use Zorya feedback without introducing premature stable ABI or browser-product work. Prepare locked artifacts and usage/limitations documentation; apply all applicable release gates, including the signing/provenance requirements in #349.
+- [ ] Record reproducible baseline resource measurements per METRICS.md; use observed bottlenecks to guide optimization. Keep comparisons limited to equivalent supported workloads.
+- [ ] Review open dependency updates by security and practical impact; integrate independently verified batches without unrelated API churn.
+
+These priorities supplement, not replace, all A–G qualification requirements. Physical Windows and WebDriver/BiDi work may proceed independently; unavailable hardware is not a pass and does not block unrelated safe development.
+
 ## A. WPT measurement and dashboard
 
 - [x] Deterministic `wptreport` ingestion, canonical dashboard output and synthetic regression coverage (#330).

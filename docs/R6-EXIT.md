@@ -86,6 +86,10 @@ Issue #345 / R6.8 defines the first canonical compatibility-profile payload from
 
 R6.9 independently verifies the canonical payload. R6.10 foundation (#353) implements offline Ed25519 signing and verification. Production signing is deferred to public-release preparation; neither a production key nor an authentic published signature currently exists. Continue compatibility improvements without waiting for key provisioning.
 
+## Technical Preview relationship
+
+Technical Preview is an intermediate product objective within R6, governed by the release acceptance table in ROADMAP.md. Qualify observable behavior via normal Engine/View entry points with a runnable embedding example, locked builds, explicit capability limits and reproducible evidence for its declared scope. Expand WPT and live-Web measurements alongside practical fixes, and record resource baselines according to METRICS.md. Integrate verified batches promptly through protected main. No preview acceptance, artifact publication, or successful subset of tests substitutes for any mandatory R6 exit item or applicable release security, review, signing and provenance gate. Production signing remains release preparation (#349), not an R6 exit prerequisite. Physical Windows results and WebDriver/BiDi qualification remain required for R6 closure.
+
 ## Non-goals
 
 R6 does not claim browser readiness, complete WPT conformance, general-Web compatibility, release-quality security/sandboxing, R7 embedding ABI stability or R8 reference-browser readiness.

@@ -217,6 +217,6 @@ Rarog is dual-licensed under **Apache-2.0 OR MIT**, at your option. See `LICENSE
 
 ## Project status
 
-**R0 — Ember through R5 — Web are complete. R6 — Compat is in progress.** The historical evidence covers a five-file WPT selection and one live document. Current work fixes measured engine behavior and develops an end-to-end embedding path for Technical Preview. See the [release criteria](docs/ROADMAP.md#engine-release-acceptance) and [active backlog](docs/R6-BACKLOG.md) for scope and verification. Rarog remains experimental and has no published release.
+**R0 — Ember through R5 — Web are complete. R6 — Compat is in progress.** The historical evidence covers a five-file WPT selection and one live document. The next product objective is Technical Preview: a runnable, host-neutral embedding example with bounded document loading, resources, scripting, navigation and input, backed by measured compatibility and documented limitations. The current R6 implementation batch is tracked in [#357](https://github.com/StanleyLl0yd/rarog/pull/357); its capabilities must not be attributed to protected main before integration. See the [development strategy](docs/DEVELOPMENT_STRATEGY.md) for priorities. Technical Preview does not replace the mandatory R6 exit criteria. See the [release criteria](docs/ROADMAP.md#engine-release-acceptance) and [active backlog](docs/R6-BACKLOG.md) for scope and verification. Rarog remains experimental and has no published release.
 
 Created by **Stanley Lloyd**. Contributions are welcome; see `CONTRIBUTING.md`.

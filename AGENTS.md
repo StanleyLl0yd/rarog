@@ -12,6 +12,8 @@ Rarog is Windows-first, not Windows-only. Windows 10/11 is the primary implement
 
 Zorya Browser is the reference host, not the only supported architectural host. Keep embedding a first-class boundary.
 
+Apply the product-first, compatibility-driven, embedding-oriented, security-by-design, evidence-based, autonomous and release-oriented strategy. Prefer standards-correct, observable end-to-end Web behavior through normal Engine/View entry points over isolated API presence, speculative abstractions or additional evidence machinery. Use Zorya as an embedding feedback source without moving Web semantics into the host or starting later browser milestones prematurely.
+
 Do not encode temporary milestone status into durable architecture rules. For current scope and milestone state, use `docs/ROADMAP.md` and the applicable exit, backlog, and ADR documents.
 
 Do not claim standards completeness, production security, browser readiness, or performance leadership beyond what the repository's current evidence supports.
@@ -220,7 +222,7 @@ Keep commits and pull requests focused on one coherent purpose. Separate behavio
 
 Do not force-push shared history, discard unrelated user changes, or weaken branch protection without explicit authorization.
 
-A pull request should merge only after the required checks pass. Remove obsolete topic branches after merge or intentional abandonment when practical.
+Integrate coherent, qualified vertical slices promptly instead of accumulating unrelated work in a long-lived PR. Do not reopen unchanged verification unless a required gate, changed dependency, integration or new evidence warrants it. A pull request should merge only after the required checks and applicable review/approval requirements pass. Remove obsolete topic branches after merge or intentional abandonment when practical.
 
 Never commit credentials, tokens, private keys, signing material, generated secrets, local environment data, or sensitive test data.
 

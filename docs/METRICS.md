@@ -93,6 +93,12 @@ These numbers remain diagnostic until the incremental architecture and benchmark
 - parser/render no-panic fuzz results
 - resource-budget rejections by category
 
+## Measurement cadence
+
+Record a reproducible baseline for the Technical Preview workload and refresh measurements at meaningful compatibility/release boundaries or after a change expected to affect resource use. Reuse unchanged results when the workload, environment and relevant implementation are unchanged. Start with the existing harness and ordinary embedding path; extend instrumentation only for a demonstrated need.
+
+Track cold/warm startup, first rendered content, input-to-frame latency, scroll frame misses, process/site RSS, CPU time and sustained workloads; measure energy where reliable instrumentation exists. Separate physical Windows from hosted CI and portability measurements. Report exact engine revision, workload, hardware, OS, sample count and distribution. Publish failures and unsupported scenarios alongside measured results; do not compare a reduced Rarog workload to a fully executed browser workload. Establish budgets from representative measurements before making efficiency claims or enforcing performance targets.
+
 ## Comparative benchmarks
 
 Comparisons with Chromium/Firefox/WebKit must use:
