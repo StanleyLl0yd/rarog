@@ -16,7 +16,8 @@
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
   <a href="docs/ROADMAP.md">Roadmap</a> ·
   <a href="docs/BRAND.md">Visual identity</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="https://stanleyll0yd.github.io/en/apps/rarog/">Official project page</a>
 </p>
 
 Rarog is an experimental, independent, Rust-first Web engine designed around four priorities:
