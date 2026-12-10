@@ -9,6 +9,8 @@ use rarog_dom::{Document, MutationKind, NodeId, NodeKind};
 use rarog_types::Color;
 use std::collections::{BTreeMap, BTreeSet};
 
+const MAX_FONT_SIZE_PX: f32 = 512.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeSizes {
     pub top: f32,
@@ -508,6 +510,7 @@ pub enum CssWideKeyword {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PropertyValue {
     Length(f32),
+    FontSizeScale(f32),
     Auto,
     NoneKeyword,
     Color(Color),
@@ -1013,6 +1016,10 @@ fn apply_property_value(style: &mut ComputedStyle, property: PropertyId, value: 
         }
         (PropertyId::Color, PropertyValue::Color(color)) => style.color = color,
         (PropertyId::FontSize, PropertyValue::Length(value)) => style.font_size = value,
+        (PropertyId::FontSize, PropertyValue::FontSizeScale(scale)) => {
+            // Until this declaration is applied, font_size is inherited from the parent.
+            style.font_size = (style.font_size * scale).min(MAX_FONT_SIZE_PX);
+        }
         (PropertyId::BackgroundColor, PropertyValue::Color(color)) => style.background = color,
         (PropertyId::BorderColor, PropertyValue::Color(color)) => style.border_color = color,
         (PropertyId::Display, PropertyValue::Display(display)) => {
@@ -1214,14 +1221,10 @@ fn append_property(output: &mut Vec<Declaration>, name: &str, value: &str, impor
             push_length(output, PropertyId::BorderLeftWidth, value, false, important)
         }
         "font-size" => {
-            let size = value
-                .strip_suffix("px")
-                .and_then(|value| value.parse::<f32>().ok())
-                .or_else(|| value.parse::<f32>().ok().filter(|size| *size == 0.0));
-            if let Some(size) = size.filter(|size| (0.0..=512.0).contains(size)) {
+            if let Some(value) = syntax::parse_font_size(value) {
                 output.push(Declaration {
                     property: PropertyId::FontSize,
-                    value: PropertyValue::Length(size),
+                    value,
                     important,
                 });
             }
@@ -2298,6 +2301,28 @@ mod tests {
             Some(&DirtyFlags::STYLE_LAYOUT_PAINT)
         );
         assert_eq!(invalidation.through_generation, document.generation());
+    }
+
+    #[test]
+    fn relative_font_sizes_use_the_parent_and_stay_within_the_render_limit() {
+        let (mut document, element) = document_with_element("div", &[("style", "font-size: 32px")]);
+        let mut attributes = BTreeMap::new();
+        attributes.insert("style".into(), "font-size: .5em; font-size: -1em".into());
+        let child = document
+            .append_new(
+                element,
+                NodeKind::Element(ElementData::html("span").with_attributes(attributes)),
+            )
+            .unwrap();
+        let styles = StyleSet::default();
+        assert_eq!(computed_style(&document, child, &styles).font_size, 16.0);
+        document
+            .set_attribute(child, "style", "font-size: 1e38em")
+            .unwrap();
+        assert_eq!(
+            computed_style(&document, child, &styles).font_size,
+            MAX_FONT_SIZE_PX
+        );
     }
 
     #[test]
