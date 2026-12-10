@@ -8,6 +8,10 @@ Canonical R6 starting baseline: `bd463d919190c4c49273b152ee27d852d0ab1e3d`.
 
 R6 converts compatibility claims into reproducible evidence. It must not improve reported results by shrinking denominators, hiding failures, conflating synthetic fixtures with real runs, or treating unmeasured scope as passing.
 
+## Technical Preview release gate
+
+- [ ] Verify readable Latin and Cyrillic document text, fallback, sizing, clipping and scrolling in the native window on physical Windows 10/11 using the protected Rarog revision and the matching Zorya pin. Both previews remain gated by this acceptance. [Zorya #235](https://github.com/StanleyLl0yd/zorya/issues/235).
+
 ## Product work in execution order
 
 - Fix the measured selected CSS failures and rerun the same five-file WPT denominator. The first slice covers HTML directionality, selector negation, named colors and suppression of document metadata in paint.

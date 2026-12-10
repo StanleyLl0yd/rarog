@@ -63,7 +63,7 @@ R1 uses `harfrust` in `rarog-text-opentype` behind the Rarog-owned shaping inter
 
 ### `skrifa` 0.46.2 and `zeno` 0.3.3
 
-The private adapter in `rarog-paint` uses `skrifa` for glyph outlines and `zeno` for the alpha mask of one edited line. Both use MIT or Apache-2.0 licensing. `skrifa` shares the `read-fonts` version used by HarfRust. The adapter opens the bundled, unmodified DejaVu Sans Mono 2.37 from Debian's `fonts-dejavu-core` package lazily per render session. The upstream license is distributed alongside the font in `crates/rarog-paint/assets`. [DejaVu 2.37 license](https://github.com/dejavu-fonts/dejavu-fonts/blob/version_2_37/LICENSE)
+`rarog-paint` uses `skrifa` to read bundled OpenType character maps, metrics and outlines and `zeno` to generate grayscale coverage masks for document text and edited form values. The adapters keep font and rasterizer types private. The bundled DejaVu Sans Mono and DejaVu Sans faces come from Debian packages `fonts-dejavu-mono` and `fonts-dejavu-core` at `2.37-8`. See the [DejaVu font license](../crates/rarog-paint/assets/LICENSE-DejaVu.txt).
 
 ### `mozjs` 0.21.6
 

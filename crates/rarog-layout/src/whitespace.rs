@@ -135,7 +135,7 @@ fn apply_text(node: &mut LayoutNode, output: &mut BTreeMap<LayoutNodeId, Collaps
         {
             let source_ranges = (!source_ranges.is_empty()).then_some(source_ranges);
             if run.text != text {
-                *run = TextRun::new(text);
+                *run = TextRun::with_font_size(text, node.style.font_size);
                 changed = true;
             }
             node.source_text_ranges = source_ranges;

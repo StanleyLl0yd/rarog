@@ -2468,6 +2468,7 @@ version = "0.1.0"
 dependencies = [
  "rarog-layout",
  "rarog-resources",
+ "rarog-text-opentype",
  "rarog-types",
  "skrifa",
  "zeno",

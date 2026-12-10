@@ -1111,6 +1111,10 @@ impl RenderSession {
                         || (parent_is_grid && grid_item_layout_changed(old_style, new_style))
                         || flex_container_changed
                         || grid_container_changed;
+                    if old_style.font_size != new_style.font_size {
+                        requires_full_rebuild = true;
+                        break;
+                    }
                     if layout_changed
                         && (!text_relayout_nodes.is_empty()
                             || old_style.display_inline
@@ -3848,14 +3852,15 @@ mod tests {
             second.deterministic_signature_hash()
         );
 
+        // The reference includes glyph outlines and the user-agent metadata display rules.
         assert_eq!(
             first.framebuffer.stable_hash64(),
-            18_007_819_523_596_154_863
+            11_109_257_220_101_835_114
         );
         // The UA inline and whitespace defaults change the stylesheet snapshot.
         assert_eq!(
             first.deterministic_signature_hash(),
-            7_004_041_769_385_280_219
+            8_907_967_249_204_857_762
         );
     }
 }

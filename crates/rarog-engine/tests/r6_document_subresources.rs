@@ -147,6 +147,19 @@ fn commit_fixture(view: &mut View, html: &str) {
 #[test]
 fn network_html_chooses_utf8_from_bom_http_or_an_early_meta_declaration() {
     let mut view = new_view(ResourceBudget::default());
+    let options = rarog_engine::RenderOptions {
+        viewport: VIEWPORT,
+        background: Color::WHITE,
+    };
+    let expected = rarog_engine::render_html("<!doctype html><p>Привет</p>", options)
+        .unwrap()
+        .framebuffer
+        .stable_hash64();
+    let other = rarog_engine::render_html("<!doctype html><p>Рарог!</p>", options)
+        .unwrap()
+        .framebuffer
+        .stable_hash64();
+    assert_ne!(expected, other);
     for (media, prefix) in [
         ("text/html", "\u{feff}<!doctype html>"),
         (
@@ -167,7 +180,7 @@ fn network_html_chooses_utf8_from_bom_http_or_an_early_meta_declaration() {
         ),
     ] {
         let (navigation, _) = navigate(&mut view, URL);
-        let page = format!("{prefix}<html class='café'><p>雪</p>");
+        let page = format!("{prefix}<html class='café'><p>Привет</p>");
         assert!(
             matches!(
                 view.complete_navigation(navigation, response(URL, media, page.as_bytes())),
@@ -175,7 +188,10 @@ fn network_html_chooses_utf8_from_bom_http_or_an_early_meta_declaration() {
             ),
             "{media} {prefix}"
         );
-        view.render(VIEWPORT).unwrap();
+        assert_eq!(
+            view.render(VIEWPORT).unwrap().framebuffer.stable_hash64(),
+            expected
+        );
         assert_eq!(view.document_element_class(), Some("café"));
     }
 }
@@ -1653,7 +1669,7 @@ fn authorized_document_stylesheet_and_raster_image_reach_the_framebuffer() {
         assert!(frame.image_resources.image(image.1).is_some());
         let commands = frame.display_list.commands();
         assert!(commands.iter().any(|command| matches!(command,
-            DisplayCommand::TextPlaceholder { color, .. } if *color == Color::rgb(255, 0, 0)
+            DisplayCommand::DrawText { color, .. } if *color == Color::rgb(255, 0, 0)
         )));
         let pixels = frame.framebuffer.to_rgba8();
         assert!(
@@ -1718,9 +1734,10 @@ fn invalid_cancelled_and_replaced_responses_cannot_install_resources() {
 
 #[test]
 fn response_budget_and_stylesheet_rebuild_failure_preserve_the_frame() {
+    let built_in_rules = rarog_css::StyleSet::for_document(&rarog_html::parse("")).rule_count();
     let mut view = new_view(ResourceBudget {
         max_document_source_bytes: 256,
-        max_css_rules: 30,
+        max_css_rules: built_in_rules + 1,
         ..ResourceBudget::default()
     });
     commit_fixture(
