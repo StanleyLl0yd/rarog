@@ -165,7 +165,7 @@ See `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, the milestone backlog/exit docume
 cargo run --locked -p rarog-shell -- --url https://example.com/ rarog.ppm
 ```
 
-The CLI accepts UTF-8 HTML declared by the server, eligible same-origin stylesheets and static PNG images. It reports how many discovered subresources rendered. HTTPS uses the platform trust store. Top-level GET navigation follows up to 20 same-origin redirects through the engine and Host. The shell uses a bounded response reader and decoder.
+The CLI accepts UTF-8 HTML, eligible same-origin stylesheets and static PNG images. For `text/html`, it selects UTF-8 using a BOM, the HTTP charset or an HTML declaration detected within the first 1,024 bytes. It reports how many discovered subresources rendered. HTTPS uses the platform trust store. Top-level GET navigation follows up to 20 same-origin redirects through the engine and Host. The shell uses a bounded response reader and decoder.
 
 Pass `--follow LINK_ID` after the URL or output path to follow one same-origin HTML link by its `id` and write the destination frame. For example, on a controlled fixture with `<a id="details" href="details.html">`, use `--url URL destination.ppm --follow details`.
 

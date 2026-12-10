@@ -29,6 +29,7 @@ use std::sync::{
 };
 
 mod activation;
+mod document_encoding;
 mod focus;
 mod forms;
 mod redirects;
@@ -1219,19 +1220,7 @@ impl View {
             ));
         }
 
-        require_utf8_html_content_type(response)?;
-        let body = response
-            .body()
-            .strip_prefix(&[0xEF, 0xBB, 0xBF])
-            .unwrap_or(response.body());
-        let source = std::str::from_utf8(body)
-            .map_err(|error| {
-                NavigationError::new(
-                    NavigationErrorKind::InvalidDocumentEncoding,
-                    format!("document response is not valid UTF-8: {error}"),
-                )
-            })?
-            .to_owned();
+        let source = document_encoding::html_source(response)?.to_owned();
         let origin = final_url.origin().map_err(|error| {
             NavigationError::new(
                 NavigationErrorKind::InvalidUrl,
@@ -1588,51 +1577,6 @@ fn navigation_engine_error(error: EngineError) -> NavigationError {
             format!("navigation document commit failed: {other}"),
         ),
     }
-}
-
-fn require_utf8_html_content_type(response: &FetchResponse) -> Result<(), NavigationError> {
-    let value = response
-        .headers()
-        .get_first("content-type")
-        .ok_or_else(|| {
-            NavigationError::new(
-                NavigationErrorKind::UnsupportedContentType,
-                "document response is missing Content-Type",
-            )
-        })?;
-    let mut parts = value.split(';');
-    let media_type = parts.next().unwrap_or_default().trim();
-    if !media_type.eq_ignore_ascii_case("text/html") {
-        return Err(NavigationError::new(
-            NavigationErrorKind::UnsupportedContentType,
-            format!("document Content-Type '{media_type}' is not supported"),
-        ));
-    }
-
-    let mut charset = None;
-    for parameter in parts {
-        let Some((name, value)) = parameter.split_once('=') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("charset") {
-            let value = value.trim().trim_matches('"');
-            charset = Some(value);
-            break;
-        }
-    }
-    let Some(charset) = charset else {
-        return Err(NavigationError::new(
-            NavigationErrorKind::UnsupportedEncoding,
-            "HTML response must declare charset=utf-8 until HTML encoding sniffing is implemented",
-        ));
-    };
-    if !charset.eq_ignore_ascii_case("utf-8") {
-        return Err(NavigationError::new(
-            NavigationErrorKind::UnsupportedEncoding,
-            format!("HTML charset '{charset}' is not supported yet"),
-        ));
-    }
-    Ok(())
 }
 
 fn viewport_pixel_count(size: Size) -> Result<u64, RenderError> {
