@@ -1,0 +1,198 @@
+use rarog_dom::NodeKind;
+use rarog_engine::{
+    BaseUrl, Engine, IncrementalMode, RenderOptions, RenderSession, ViewOptions, render_html,
+    render_html_against,
+};
+use rarog_layout::fragments_for_dom;
+use rarog_paint::{DisplayCommand, DisplayItemId, DisplayList, Framebuffer};
+use rarog_types::{Color, Point, Rect, Size};
+
+const OPTIONS: RenderOptions = RenderOptions {
+    viewport: Size {
+        width: 144.0,
+        height: 56.0,
+    },
+    background: Color::WHITE,
+};
+
+fn ink(framebuffer: &Framebuffer) -> Vec<(usize, usize)> {
+    let width = OPTIONS.viewport.width as usize;
+    framebuffer
+        .to_rgba8()
+        .chunks_exact(4)
+        .enumerate()
+        .filter_map(|(index, pixel)| {
+            (pixel[..3] != [255; 3]).then_some((index % width, index / width))
+        })
+        .collect()
+}
+
+#[test]
+fn latin_and_cyrillic_produce_distinct_outlines_and_damage() {
+    for (before, after) in [("ABCD", "WXYZ"), ("Привет", "Рарог!")] {
+        let before = render_html(&format!("<p>{before}</p>"), OPTIONS).unwrap();
+        let after = render_html_against(
+            &format!("<p>{after}</p>"),
+            OPTIONS,
+            Some(&before.display_list),
+        )
+        .unwrap();
+        let old_ink = ink(&before.framebuffer);
+        let new_ink = ink(&after.framebuffer);
+        for pixels in [&old_ink, &new_ink] {
+            let &(x, y) = pixels.first().expect("visible glyphs");
+            assert!(pixels.iter().any(|&(other_x, _)| other_x > x + 5));
+            assert!(pixels.last().unwrap().1 >= y + 7);
+        }
+        assert_ne!(old_ink, new_ink);
+        assert_ne!(
+            before.display_list.snapshot(),
+            after.display_list.snapshot()
+        );
+        assert!(!after.damage.rects.is_empty());
+
+        let mut retained = before.framebuffer;
+        retained.rasterize_damage(&after.display_list, &after.damage, OPTIONS.background);
+        assert_eq!(retained.to_rgba8(), after.framebuffer.to_rgba8());
+    }
+}
+
+#[test]
+fn document_metadata_and_script_source_stay_out_of_the_frame() {
+    let visible = render_html("<p>Rarog Рарог</p>", OPTIONS).unwrap();
+    let page = render_html(
+        "<head><title>Metadata</title></head><body><script>scriptSource()</script><p>Rarog Рарог</p></body>",
+        OPTIONS,
+    )
+    .unwrap();
+    assert_eq!(ink(&page.framebuffer), ink(&visible.framebuffer));
+}
+
+#[test]
+fn inherited_pixel_size_changes_ink_and_respects_paint_clip() {
+    let small = render_html("<div><span>Ra Ра</span></div>", OPTIONS).unwrap();
+    let large = render_html(
+        "<div style='font-size:32px'><span>Ra Ра</span></div>",
+        OPTIONS,
+    )
+    .unwrap();
+    let small_ink = ink(&small.framebuffer);
+    let large_ink = ink(&large.framebuffer);
+    assert!(
+        large_ink.len() > small_ink.len() * 2,
+        "small {} pixels, large {} pixels\n{}",
+        small_ink.len(),
+        large_ink.len(),
+        large.display_list.snapshot(),
+    );
+
+    let command = large
+        .display_list
+        .commands()
+        .iter()
+        .find(|command| matches!(command, DisplayCommand::DrawText { .. }))
+        .unwrap();
+    let Some(rect) = command.bounds() else {
+        panic!("expected text bounds");
+    };
+    let left = rect.origin.x as usize + 3;
+    let top = rect.origin.y as usize + 10;
+    let right = left + 10;
+    let bottom = top + 8;
+    let clip = Rect::new(left as f32, top as f32, 10.0, 8.0);
+    let list = DisplayList::try_from_parts(
+        (0..3)
+            .map(|slot| DisplayItemId {
+                source: 0,
+                fragment: 0,
+                slot,
+            })
+            .collect(),
+        vec![
+            DisplayCommand::PushClip { rect: clip },
+            command.clone(),
+            DisplayCommand::PopClip,
+        ],
+    )
+    .unwrap();
+    let mut framebuffer = Framebuffer::try_new(OPTIONS.viewport, OPTIONS.background).unwrap();
+    framebuffer.rasterize(&list);
+    let expected = large_ink
+        .into_iter()
+        .filter(|&(x, y)| (left..right).contains(&x) && (top..bottom).contains(&y))
+        .collect::<Vec<_>>();
+    assert!(!expected.is_empty());
+    assert_eq!(ink(&framebuffer), expected);
+}
+
+#[test]
+fn inherited_size_mutation_reflows_and_matches_a_fresh_render() {
+    let source = "<div id='parent'><span>Rarog Рарог</span></div>";
+    let mut session = RenderSession::new(source, OPTIONS).unwrap();
+    let mut nodes = vec![session.document().root()];
+    let parent = loop {
+        let current = nodes.pop().expect("fixture has the parent element");
+        let node = session.document().node(current).unwrap();
+        if matches!(&node.kind, NodeKind::Element(element) if element.attributes.contains_key("id"))
+        {
+            break current;
+        }
+        nodes.extend(session.document().children(current).unwrap());
+    };
+    let initial_height = fragments_for_dom(&session.layout().fragments, parent)[0]
+        .boxes
+        .content_box
+        .size
+        .height;
+    session
+        .document_mut()
+        .set_attribute(parent, "style", "font-size:32px")
+        .unwrap();
+    assert_eq!(session.update().unwrap().mode, IncrementalMode::FullRebuild);
+    let new_height = fragments_for_dom(&session.layout().fragments, parent)[0]
+        .boxes
+        .content_box
+        .size
+        .height;
+    assert!(new_height > initial_height * 2.0);
+    let fresh = render_html(
+        "<div id='parent' style='font-size:32px'><span>Rarog Рарог</span></div>",
+        OPTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        session.framebuffer().to_rgba8(),
+        fresh.framebuffer.to_rgba8()
+    );
+}
+
+#[test]
+fn view_scrolls_existing_glyphs_through_the_viewport_edge() {
+    let engine = Engine::builder().build().unwrap();
+    let mut view = engine.create_view(ViewOptions::default()).unwrap();
+    view.load_html(
+        "<div style='height:140px'>Rarog Рарог</div>",
+        BaseUrl::about_blank(),
+    )
+    .unwrap();
+    let (before, revision) = {
+        let frame = view.render(OPTIONS.viewport).unwrap();
+        (ink(frame.framebuffer), frame.display_list_revision)
+    };
+    assert!(!before.is_empty());
+    let offset = before[before.len() / 2].1;
+    view.scroll_root_by(Point {
+        x: 0.0,
+        y: offset as f32,
+    })
+    .unwrap();
+    let after = view.render(OPTIONS.viewport).unwrap();
+    assert_eq!(after.display_list_revision, revision);
+    let expected = before
+        .iter()
+        .filter_map(|&(x, y)| y.checked_sub(offset).map(|y| (x, y)))
+        .collect::<Vec<_>>();
+    assert!(!expected.is_empty());
+    assert!(expected.len() < before.len());
+    assert_eq!(ink(after.framebuffer), expected);
+}

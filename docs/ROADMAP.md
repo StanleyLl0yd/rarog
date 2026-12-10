@@ -125,6 +125,8 @@ R6 begins from the fully verified post-R5 baseline and converts compatibility cl
 - WebDriver + BiDi;
 - Windows 10/11 real-machine compatibility runs.
 
+Readable document text is a release gate for both Rarog Technical Preview and Zorya Technical Preview. Acceptance requires Latin and Cyrillic text to remain readable at different sizes while scrolling and clipping through the native Windows window. See the [reported Windows failure](https://github.com/StanleyLl0yd/zorya/issues/235).
+
 ## R7 — View
 
 - stable Rarog View C ABI;

@@ -537,6 +537,10 @@ Line breaking now consumes explicit Unicode-aware break opportunities. R0 recogn
 
 Grapheme safety is enforced before shaping and line breaking: `TextRange` remains scalar-index based, while `GlyphCluster` may cover multiple scalar values. The deterministic R0 classifier keeps combining marks, variation selectors, emoji modifiers, CRLF, regional-indicator pairs, and basic emoji ZWJ sequences indivisible. This is a UAX #29-oriented bootstrap subset rather than full conformance.
 
+Document text fragments carry the text assigned to each line, its used layout advance and its baseline. Paint selects bundled OpenType faces per grapheme using their character maps and uses the existing script, bidi and HarfRust shaping contracts. `DrawText` retains the positioned glyphs so edits with the same geometry still invalidate their pixels. The software framebuffer clips and composites grayscale glyph masks for both full and damage-scoped rendering. The Windows compositor uploads this same raster output through its existing GPU staging path.
+
+The preview uses fixed layout cell widths and supports inherited absolute pixel `font-size` values through 512px. It uses DejaVu Sans Mono with DejaVu Sans fallback. CSS family matching, proportional layout metrics, downloadable fonts and system font selection for document text remain outside this slice. Bundled font data is immutable and shared. Raster scratch masks are limited to 256 × 256 pixels per tile, and document glyph runs follow the existing fragment and display-list lifetime.
+
 Damage is computed by comparing previous and current display lists by item ID:
 
 - unchanged item and command → no damage;

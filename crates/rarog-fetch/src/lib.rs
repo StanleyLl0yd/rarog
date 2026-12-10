@@ -412,15 +412,13 @@ impl FetchRequest {
                 "GET and HEAD requests cannot carry a fetch body",
             ));
         }
-        if let Some(body) = &body
-            && body.len() > self.limits.max_request_body_bytes
-        {
+        let body_bytes = body.as_ref().map_or(0, Vec::len);
+        if body_bytes > self.limits.max_request_body_bytes {
             return Err(FetchError::new(
                 FetchErrorKind::RequestBodyLimitExceeded,
                 format!(
                     "request body requires {} bytes; limit is {}",
-                    body.len(),
-                    self.limits.max_request_body_bytes
+                    body_bytes, self.limits.max_request_body_bytes
                 ),
             ));
         }

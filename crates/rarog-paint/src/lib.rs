@@ -3,6 +3,10 @@ use rarog_resources::{DecodedImage, ImageResourceRef, ImageResourceStore};
 use rarog_types::{Color, Point, Rect, Size};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
+
+mod glyphs;
+pub use glyphs::GlyphRun;
 
 pub const MAX_FRAMEBUFFER_PIXELS: u64 = 67_108_864;
 
@@ -115,26 +119,44 @@ enum StructuralScope {
     Opacity,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DisplayCommand {
-    FillRect { rect: Rect, color: Color },
-    TextPlaceholder { rect: Rect, color: Color },
-    DrawImage { rect: Rect, image: ImageResourceRef },
-    PushClip { rect: Rect },
+    FillRect {
+        rect: Rect,
+        color: Color,
+    },
+    DrawText {
+        rect: Rect,
+        color: Color,
+        run: Arc<GlyphRun>,
+    },
+    DrawImage {
+        rect: Rect,
+        image: ImageResourceRef,
+    },
+    PushClip {
+        rect: Rect,
+    },
     PopClip,
-    PushStackingContext { id: StackingContextId },
+    PushStackingContext {
+        id: StackingContextId,
+    },
     PopStackingContext,
-    PushTransform { transform: Transform2D },
+    PushTransform {
+        transform: Transform2D,
+    },
     PopTransform,
-    PushOpacity { opacity: Opacity },
+    PushOpacity {
+        opacity: Opacity,
+    },
     PopOpacity,
 }
 
 impl DisplayCommand {
-    pub fn bounds(self) -> Option<Rect> {
-        match self {
+    pub fn bounds(&self) -> Option<Rect> {
+        match *self {
             Self::FillRect { rect, .. }
-            | Self::TextPlaceholder { rect, .. }
+            | Self::DrawText { rect, .. }
             | Self::DrawImage { rect, .. }
             | Self::PushClip { rect } => Some(rect),
             Self::PopClip
@@ -147,10 +169,10 @@ impl DisplayCommand {
         }
     }
 
-    fn has_finite_geometry(self) -> bool {
-        match self {
+    fn has_finite_geometry(&self) -> bool {
+        match *self {
             Self::FillRect { rect, .. }
-            | Self::TextPlaceholder { rect, .. }
+            | Self::DrawText { rect, .. }
             | Self::DrawImage { rect, .. }
             | Self::PushClip { rect } => rect_is_finite(rect),
             Self::PushTransform { transform } => transform.is_finite(),
@@ -253,7 +275,6 @@ impl DisplayList {
         if self
             .commands
             .iter()
-            .copied()
             .any(|command| !command.has_finite_geometry())
         {
             return Err(DisplayListError::NonFiniteGeometry);
@@ -284,7 +305,7 @@ impl DisplayList {
     pub fn has_balanced_structure(&self) -> bool {
         let mut scopes = Vec::new();
         for command in &self.commands {
-            if !apply_scope_command(*command, &mut scopes) {
+            if !apply_scope_command(command, &mut scopes) {
                 return false;
             }
         }
@@ -310,7 +331,7 @@ impl DisplayList {
                     transforms.pop();
                 }
                 DisplayCommand::FillRect { rect, .. }
-                | DisplayCommand::TextPlaceholder { rect, .. }
+                | DisplayCommand::DrawText { rect, .. }
                 | DisplayCommand::DrawImage { rect, .. }
                 | DisplayCommand::PushClip { rect } => {
                     let current = *transforms.last().unwrap_or(&Transform2D::IDENTITY);
@@ -341,15 +362,24 @@ impl DisplayList {
                     color.b,
                     color.a
                 )),
-                DisplayCommand::TextPlaceholder { rect, color } => output.push_str(&format!(
-                    "{}|text-placeholder|{}|{:02x}{:02x}{:02x}{:02x}\n",
-                    display_item_id_snapshot(*id),
-                    rect_snapshot(*rect),
-                    color.r,
-                    color.g,
-                    color.b,
-                    color.a
-                )),
+                DisplayCommand::DrawText { rect, color, run } => {
+                    output.push_str(&format!(
+                        "{}|glyphs|{}|{:02x}{:02x}{:02x}{:02x}",
+                        display_item_id_snapshot(*id),
+                        rect_snapshot(*rect),
+                        color.r,
+                        color.g,
+                        color.b,
+                        color.a
+                    ));
+                    for (face, glyph, position) in run.snapshot() {
+                        output.push_str(&format!(
+                            "|{face}:{glyph}:{:.4}:{:.4}",
+                            position.x, position.y
+                        ));
+                    }
+                    output.push('\n');
+                }
                 DisplayCommand::DrawImage { rect, image } => output.push_str(&format!(
                     "{}|image|{}|{}:{}\n",
                     display_item_id_snapshot(*id),
@@ -501,7 +531,7 @@ fn replace_display_items(
     };
     let mut after_scopes = before_scopes.clone();
     for command in &list.commands[range.start..range.end] {
-        if !apply_scope_command(*command, &mut after_scopes) {
+        if !apply_scope_command(command, &mut after_scopes) {
             return false;
         }
     }
@@ -515,7 +545,7 @@ fn replace_display_items(
         .splice(range.start..range.end, current.command_ids.iter().copied());
     candidate
         .commands
-        .splice(range.start..range.end, current.commands.iter().copied());
+        .splice(range.start..range.end, current.commands.iter().cloned());
 
     if candidate.validate().is_err() {
         return false;
@@ -524,8 +554,8 @@ fn replace_display_items(
     true
 }
 
-fn apply_scope_command(command: DisplayCommand, scopes: &mut Vec<StructuralScope>) -> bool {
-    match command {
+fn apply_scope_command(command: &DisplayCommand, scopes: &mut Vec<StructuralScope>) -> bool {
+    match *command {
         DisplayCommand::PushClip { .. } => scopes.push(StructuralScope::Clip),
         DisplayCommand::PopClip => return scopes.pop() == Some(StructuralScope::Clip),
         DisplayCommand::PushStackingContext { .. } => scopes.push(StructuralScope::Stacking),
@@ -542,7 +572,7 @@ fn apply_scope_command(command: DisplayCommand, scopes: &mut Vec<StructuralScope
         DisplayCommand::PushOpacity { .. } => scopes.push(StructuralScope::Opacity),
         DisplayCommand::PopOpacity => return scopes.pop() == Some(StructuralScope::Opacity),
         DisplayCommand::FillRect { .. }
-        | DisplayCommand::TextPlaceholder { .. }
+        | DisplayCommand::DrawText { .. }
         | DisplayCommand::DrawImage { .. } => {}
     }
     true
@@ -554,7 +584,7 @@ fn scope_stack_at(commands: &[DisplayCommand], boundary: usize) -> Option<Vec<St
     }
     let mut scopes = Vec::new();
     for command in &commands[..boundary] {
-        if !apply_scope_command(*command, &mut scopes) {
+        if !apply_scope_command(command, &mut scopes) {
             return None;
         }
     }
@@ -577,19 +607,21 @@ fn collect(fragment: &Fragment, list: &mut DisplayList) {
             collect_border(fragment, list);
         }
         FragmentKind::Text => {
-            let content = fragment.boxes.content_box;
-            list.push(
-                item_id(fragment, 0),
-                DisplayCommand::TextPlaceholder {
-                    rect: Rect::new(
-                        content.origin.x,
-                        content.origin.y + 5.0,
-                        content.size.width,
-                        3.0,
-                    ),
-                    color: fragment.style.color,
-                },
-            );
+            let rect = fragment.boxes.content_box;
+            if let Some(run) = fragment
+                .text
+                .as_ref()
+                .and_then(|text| GlyphRun::shape(text, rect, fragment.style.font_size))
+            {
+                list.push(
+                    item_id(fragment, 0),
+                    DisplayCommand::DrawText {
+                        rect,
+                        color: fragment.style.color,
+                        run,
+                    },
+                );
+            }
         }
     }
 
@@ -674,9 +706,14 @@ pub struct DamageRegion {
     pub rects: Vec<Rect>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum EffectivePaintVisual {
     Solid(Color),
+    Text {
+        destination: Rect,
+        color: Color,
+        run: Arc<GlyphRun>,
+    },
     Image {
         destination: Rect,
         image: ImageResourceRef,
@@ -684,7 +721,7 @@ enum EffectivePaintVisual {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct EffectivePaintItem {
     ordinal: usize,
     bounds: Option<Rect>,
@@ -698,15 +735,9 @@ fn effective_indexed_paint(list: &DisplayList) -> BTreeMap<DisplayItemId, Effect
     let mut opacities = vec![Opacity::ONE];
     let mut ordinal = 0usize;
 
-    for (id, command) in list
-        .command_ids
-        .iter()
-        .copied()
-        .zip(list.commands.iter().copied())
-    {
-        match command {
-            DisplayCommand::FillRect { rect, color }
-            | DisplayCommand::TextPlaceholder { rect, color } => {
+    for (id, command) in list.command_ids.iter().copied().zip(&list.commands) {
+        match *command {
+            DisplayCommand::FillRect { rect, color } => {
                 let destination =
                     transform_rect(rect, *transforms.last().expect("transform state"));
                 let bounds = match *clips.last().expect("clip state") {
@@ -720,6 +751,32 @@ fn effective_indexed_paint(list: &DisplayList) -> BTreeMap<DisplayItemId, Effect
                         ordinal,
                         bounds,
                         visual: EffectivePaintVisual::Solid(color),
+                    },
+                );
+                ordinal = ordinal.saturating_add(1);
+            }
+            DisplayCommand::DrawText {
+                rect,
+                color,
+                ref run,
+            } => {
+                let destination =
+                    transform_rect(rect, *transforms.last().expect("transform state"));
+                let bounds = match *clips.last().expect("clip state") {
+                    Some(clip) => intersection(destination, clip),
+                    None => Some(destination),
+                };
+                let color = apply_opacity(color, *opacities.last().expect("opacity state"));
+                output.insert(
+                    id,
+                    EffectivePaintItem {
+                        ordinal,
+                        bounds,
+                        visual: EffectivePaintVisual::Text {
+                            destination,
+                            color,
+                            run: Arc::clone(run),
+                        },
                     },
                 );
                 ordinal = ordinal.saturating_add(1);
@@ -816,8 +873,8 @@ impl DamageRegion {
             .collect::<BTreeSet<_>>();
 
         for id in ids {
-            let before = previous_items.get(&id).copied();
-            let after = current_items.get(&id).copied();
+            let before = previous_items.get(&id);
+            let after = current_items.get(&id);
             if before == after {
                 continue;
             }
@@ -1057,8 +1114,7 @@ impl Framebuffer {
         let mut opacities = vec![Opacity::ONE];
         for command in &list.commands {
             match *command {
-                DisplayCommand::FillRect { rect, color }
-                | DisplayCommand::TextPlaceholder { rect, color } => {
+                DisplayCommand::FillRect { rect, color } => {
                     let rect = translate_rect(
                         transform_rect(rect, *transforms.last().expect("transform state")),
                         translation,
@@ -1066,6 +1122,22 @@ impl Framebuffer {
                     if let Some(clipped) = intersection(rect, *clips.last().expect("clip stack")) {
                         let color = apply_opacity(color, *opacities.last().expect("opacity stack"));
                         self.fill_rect(clipped, color);
+                    }
+                }
+                DisplayCommand::DrawText {
+                    rect,
+                    color,
+                    ref run,
+                } => {
+                    let destination = translate_rect(
+                        transform_rect(rect, *transforms.last().expect("transform state")),
+                        translation,
+                    );
+                    if let Some(clipped) =
+                        intersection(destination, *clips.last().expect("clip stack"))
+                    {
+                        let color = apply_opacity(color, *opacities.last().expect("opacity stack"));
+                        self.draw_text(destination, clipped, run, color);
                     }
                 }
                 DisplayCommand::DrawImage { rect, image } => {
@@ -1775,7 +1847,7 @@ mod tests {
         };
         let before = DisplayList {
             command_ids: vec![DisplayItemId::test(1), DisplayItemId::test(2)],
-            commands: vec![a, b],
+            commands: vec![a.clone(), b.clone()],
         };
         let after = DisplayList {
             command_ids: vec![DisplayItemId::test(2), DisplayItemId::test(1)],
@@ -1870,8 +1942,8 @@ mod tests {
                 DisplayCommand::PushClip {
                     rect: Rect::new(0.0, 0.0, 10.0, 10.0),
                 },
-                first_command,
-                second_command,
+                first_command.clone(),
+                second_command.clone(),
                 DisplayCommand::PopClip,
                 DisplayCommand::PopStackingContext,
             ],
@@ -1886,7 +1958,7 @@ mod tests {
         };
         let current = DisplayList {
             command_ids: vec![second],
-            commands: vec![replacement],
+            commands: vec![replacement.clone()],
         };
 
         assert!(replace_display_items(&mut list, &previous, &current));
@@ -2082,7 +2154,7 @@ mod tests {
         };
         let previous = DisplayList {
             command_ids: vec![DisplayItemId::test(1), DisplayItemId::test(3)],
-            commands: vec![list.commands[0], list.commands[2]],
+            commands: vec![list.commands[0].clone(), list.commands[2].clone()],
         };
         let current = previous.clone();
         assert!(!replace_display_items(&mut list, &previous, &current));
@@ -2106,7 +2178,7 @@ mod tests {
         let original = list.clone();
         let previous = DisplayList {
             command_ids: vec![DisplayItemId::test(1)],
-            commands: vec![list.commands[0]],
+            commands: vec![list.commands[0].clone()],
         };
         let current = DisplayList {
             command_ids: vec![DisplayItemId::test(2)],
@@ -2160,7 +2232,11 @@ mod tests {
                 middle.command_ids[0],
                 last.command_ids[0],
             ],
-            commands: vec![first.commands[0], middle.commands[0], last.commands[0]],
+            commands: vec![
+                first.commands[0].clone(),
+                middle.commands[0].clone(),
+                last.commands[0].clone(),
+            ],
         };
         let replacement = single_fill(2, Rect::new(5.0, 0.0, 4.0, 4.0), Color::BLACK);
 
@@ -2196,7 +2272,7 @@ mod tests {
         let after = DisplayList {
             command_ids: before.command_ids.clone(),
             commands: vec![
-                before.commands[0],
+                before.commands[0].clone(),
                 DisplayCommand::FillRect {
                     rect: Rect::new(5.0, 0.0, 3.0, 4.0),
                     color: Color::rgb(30, 20, 10),
@@ -2383,14 +2459,14 @@ mod display_identity_hardening_tests {
         };
 
         assert_eq!(
-            DisplayList::try_from_parts(vec![id], vec![command, command]),
+            DisplayList::try_from_parts(vec![id], vec![command.clone(), command.clone()]),
             Err(DisplayListError::LengthMismatch {
                 ids: 1,
                 commands: 2
             })
         );
         assert_eq!(
-            DisplayList::try_from_parts(vec![id, id], vec![command, command]),
+            DisplayList::try_from_parts(vec![id, id], vec![command.clone(), command]),
             Err(DisplayListError::DuplicateIds)
         );
         assert_eq!(
