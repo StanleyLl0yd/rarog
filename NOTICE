@@ -3,3 +3,7 @@ Copyright 2026 Stanley Lloyd and Rarog contributors
 
 Rarog is dual-licensed under the Apache License, Version 2.0 and the MIT License.
 You may choose either license when using or redistributing the project.
+
+The bundled DejaVu font faces carry their own terms in
+crates/rarog-paint/assets/LICENSE-DejaVu.txt. Distributions containing the
+bundled faces must include those terms.

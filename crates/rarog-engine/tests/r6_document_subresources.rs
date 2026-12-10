@@ -1544,7 +1544,7 @@ fn authorized_document_stylesheet_and_raster_image_reach_the_framebuffer() {
         assert!(frame.image_resources.image(image.1).is_some());
         let commands = frame.display_list.commands();
         assert!(commands.iter().any(|command| matches!(command,
-            DisplayCommand::TextPlaceholder { color, .. } if *color == Color::rgb(255, 0, 0)
+            DisplayCommand::DrawText { color, .. } if *color == Color::rgb(255, 0, 0)
         )));
         let pixels = frame.framebuffer.to_rgba8();
         assert!(
@@ -1609,9 +1609,10 @@ fn invalid_cancelled_and_replaced_responses_cannot_install_resources() {
 
 #[test]
 fn response_budget_and_stylesheet_rebuild_failure_preserve_the_frame() {
+    let built_in_rules = rarog_css::StyleSet::for_document(&rarog_html::parse("")).rule_count();
     let mut view = new_view(ResourceBudget {
         max_document_source_bytes: 256,
-        max_css_rules: 30,
+        max_css_rules: built_in_rules + 1,
         ..ResourceBudget::default()
     });
     commit_fixture(

@@ -581,10 +581,24 @@ impl TextRun {
     }
 
     pub fn with_fallback(text: String, fallback: &FontFallbackChain) -> Self {
-        let shaper = FixedTextShaper::default();
+        Self::with_fallback_at_size(text, fallback, 16.0)
+    }
+
+    fn with_font_size(text: String, size: f32) -> Self {
+        Self::with_fallback_at_size(text, &FontFallbackChain::default(), size)
+    }
+
+    fn with_fallback_at_size(text: String, fallback: &FontFallbackChain, size: f32) -> Self {
+        let default = FixedTextShaper::default();
+        let scale = size / 16.0;
+        let metrics = FontMetrics {
+            ascent: default.metrics.ascent * scale,
+            descent: default.metrics.descent * scale,
+            line_gap: default.metrics.line_gap * scale,
+        };
         let characters = text.chars().collect::<Vec<_>>();
         let boundaries = grapheme_boundaries(&text);
-        let shaped = shape_fixed_text(&characters, &boundaries, shaper.advance, shaper.metrics);
+        let shaped = shape_fixed_text(&characters, &boundaries, default.advance * scale, metrics);
         let font_runs = font_runs_for_segments(&characters, &boundaries, fallback);
         Self {
             text,
@@ -623,18 +637,18 @@ impl TextRun {
     }
 
     pub fn advance_for_range(&self, range: TextRange) -> f32 {
-        self.shaped
-            .clusters
+        let clusters = &self.shaped.clusters;
+        let first = clusters.partition_point(|cluster| cluster.source.start < range.start);
+        clusters[first..]
             .iter()
-            .filter(|cluster| {
-                cluster.source.start >= range.start && cluster.source.end <= range.end
-            })
+            .take_while(|cluster| cluster.source.end <= range.end)
             .map(|cluster| cluster.advance)
             .sum()
     }
 
     pub fn intrinsic_sizes(&self) -> IntrinsicSizes {
-        let advance = FixedTextShaper::default().advance;
+        let default = FixedTextShaper::default();
+        let advance = default.advance * self.line_height / default.metrics.line_height();
         let longest_word = self
             .text
             .split_whitespace()
@@ -700,6 +714,11 @@ impl ShapingRun {
 pub fn shaping_runs(text: &str, fallback: &FontFallbackChain) -> Vec<ShapingRun> {
     let fonts = font_runs(text, fallback);
     shaping_runs_for_font_runs(text, &fonts)
+}
+
+/// Preserve the line's bidi and script boundaries after a font adapter selects its faces.
+pub fn shaping_requests_with_font_runs(text: &str, fonts: &[FontRun]) -> Vec<ShapingRequest> {
+    shaping_requests_for_runs(text, &shaping_runs_for_font_runs(text, fonts))
 }
 
 fn shaping_runs_for_font_runs(text: &str, fonts: &[FontRun]) -> Vec<ShapingRun> {
@@ -1276,8 +1295,26 @@ pub struct Fragment {
     pub boxes: BoxModel,
     pub style: ComputedStyle,
     pub text_range: Option<TextRange>,
+    pub text: Option<FragmentText>,
     pub line_box: Option<LineBox>,
     pub children: Vec<Fragment>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FragmentText {
+    pub value: String,
+    pub advance: f32,
+    pub baseline: f32,
+}
+
+impl FragmentText {
+    fn new(run: &TextRun, characters: &[char], range: TextRange, advance: f32) -> Self {
+        Self {
+            value: characters[range.start..range.end].iter().collect(),
+            advance,
+            baseline: run.shaped.metrics.ascent,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1395,7 +1432,10 @@ fn refresh_text_node_recursive(node: &mut LayoutNode, dom_node: NodeId, text: &s
         if !matches!(node.kind, LayoutNodeKind::Text(_)) {
             return false;
         }
-        node.kind = LayoutNodeKind::Text(TextRun::new(text.to_owned()));
+        node.kind = LayoutNodeKind::Text(TextRun::with_font_size(
+            text.to_owned(),
+            node.style.font_size,
+        ));
         node.source_text_ranges = None;
         node.intrinsic = intrinsic_sizes_for_node(&node.kind, node.style, &node.children);
         return true;
@@ -2010,10 +2050,13 @@ impl<'a> LayoutTreeBuilder<'a> {
         let dom_node = doc.node(node)?;
         let (kind, style) = match &dom_node.kind {
             NodeKind::Document => (LayoutNodeKind::Root, ComputedStyle::default()),
-            NodeKind::Text(text) => (
-                LayoutNodeKind::Text(TextRun::new(text.clone())),
-                computed_style_with_parent(doc, node, self.styles, parent_style),
-            ),
+            NodeKind::Text(text) => {
+                let style = computed_style_with_parent(doc, node, self.styles, parent_style);
+                (
+                    LayoutNodeKind::Text(TextRun::with_font_size(text.clone(), style.font_size)),
+                    style,
+                )
+            }
             NodeKind::Element(_) => {
                 let mut style = computed_style_with_parent(doc, node, self.styles, parent_style);
                 if style.display_none {
@@ -2247,11 +2290,13 @@ struct InlineTextContainerFlow<'a> {
 
 struct InlineStreamPiece<'leaf, 'tree> {
     leaf: &'leaf FragmentingInlineTextLeaf<'tree>,
+    characters: &'leaf [char],
     owner_spans: &'leaf std::collections::BTreeMap<LayoutNodeId, (usize, usize)>,
     leaf_index: usize,
     leaf_ordinal: u32,
     text_range: TextRange,
     content_width: f32,
+    text_advance: f32,
     is_first_leaf_piece: bool,
     is_last_leaf_piece: bool,
     cursor_y: f32,
@@ -2349,6 +2394,7 @@ impl FragmentBuilder {
                 boxes: BoxModel::single(viewport_rect),
                 style: tree.root.style,
                 text_range: None,
+                text: None,
                 line_box: None,
                 children,
             },
@@ -2638,6 +2684,7 @@ impl FragmentBuilder {
                         boxes,
                         style,
                         text_range: None,
+                        text: None,
                         line_box: None,
                         children: Vec::new(),
                     });
@@ -2671,19 +2718,21 @@ impl FragmentBuilder {
                     - nested_terminal_reserve
                     - root_terminal_reserve)
                     .max(0.0);
-                let advance = leaf.run.advance_for_range(text_range);
+                let text_advance = leaf.run.advance_for_range(text_range);
                 let content_width = if white_space == WhiteSpace::Pre {
-                    advance
+                    text_advance
                 } else {
-                    advance.min(available_content)
+                    text_advance.min(available_content)
                 };
                 let piece = InlineStreamPiece {
                     leaf,
+                    characters: &characters,
                     owner_spans: &owner_spans,
                     leaf_index,
                     leaf_ordinal: leaf_ordinal as u32,
                     text_range,
                     content_width,
+                    text_advance,
                     is_first_leaf_piece,
                     is_last_leaf_piece,
                     cursor_y: *cursor_y,
@@ -2749,6 +2798,12 @@ impl FragmentBuilder {
                 boxes: BoxModel::single(rect),
                 style: piece.leaf.text_node.style,
                 text_range: Some(source_range),
+                text: Some(FragmentText::new(
+                    piece.leaf.run,
+                    piece.characters,
+                    piece.text_range,
+                    piece.text_advance,
+                )),
                 line_box: Some(LineBox {
                     ordinal: piece.leaf_ordinal,
                     rect,
@@ -2803,6 +2858,7 @@ impl FragmentBuilder {
                 boxes,
                 style,
                 text_range: None,
+                text: None,
                 line_box: None,
                 children: Vec::new(),
             });
@@ -2898,6 +2954,7 @@ impl FragmentBuilder {
                 boxes: BoxModel::single(rect),
                 style: node.style,
                 text_range: Some(source_range),
+                text: Some(FragmentText::new(run, &characters, text_range, advance)),
                 line_box: Some(line_box),
                 children: Vec::new(),
             });
@@ -2937,16 +2994,18 @@ impl FragmentBuilder {
         };
         let line_breaker = UnicodeLineBreaker;
         let ranges = line_breaker.break_text(run, available_width);
+        let characters = run.text.chars().collect::<Vec<_>>();
         let mut fragments = Vec::with_capacity(ranges.len());
         for (ordinal, text_range) in ranges.into_iter().enumerate() {
-            let width = run.advance_for_range(text_range).min(available_width);
+            let advance = run.advance_for_range(text_range);
+            let width = advance.min(available_width);
             let rect = Rect::new(containing_block.origin.x, *cursor_y, width, run.line_height);
             *cursor_y += run.line_height;
-            let text_range = node.source_range(text_range);
+            let source_range = node.source_range(text_range);
             let line_box = LineBox {
                 ordinal: ordinal as u32,
                 rect,
-                text_range,
+                text_range: source_range,
             };
             fragments.push(Fragment {
                 id: self.allocate_id(),
@@ -2956,7 +3015,8 @@ impl FragmentBuilder {
                 kind: FragmentKind::Text,
                 boxes: BoxModel::single(rect),
                 style: node.style,
-                text_range: Some(text_range),
+                text_range: Some(source_range),
+                text: Some(FragmentText::new(run, &characters, text_range, advance)),
                 line_box: Some(line_box),
                 children: Vec::new(),
             });
@@ -3058,6 +3118,7 @@ impl FragmentBuilder {
             },
             style,
             text_range: None,
+            text: None,
             line_box: None,
             children,
         }
@@ -3168,6 +3229,7 @@ impl FragmentBuilder {
             },
             style,
             text_range: None,
+            text: None,
             line_box: None,
             children,
         }
@@ -3634,6 +3696,7 @@ impl FragmentBuilder {
             },
             style,
             text_range: None,
+            text: None,
             line_box: None,
             children,
         }
@@ -4010,6 +4073,7 @@ impl FragmentBuilder {
             },
             style,
             text_range: None,
+            text: None,
             line_box: None,
             children,
         }
