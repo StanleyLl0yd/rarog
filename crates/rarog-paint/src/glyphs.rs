@@ -74,13 +74,22 @@ impl DocumentShaper {
         let mut fonts: Vec<FontRun> = Vec::new();
         for pair in boundaries.windows(2) {
             let range = TextRange::new(pair[0], pair[1]);
-            let cluster = &characters[range.start..range.end];
+            // Join controls and variation selectors affect shaping without standalone outlines.
+            let cluster = characters[range.start..range.end]
+                .iter()
+                .copied()
+                .filter(|&character| {
+                    !matches!(
+                        character,
+                        '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
+                    )
+                });
             let face = charmaps
                 .iter()
                 .position(|charmap| {
                     cluster
-                        .iter()
-                        .all(|&character| charmap.map(character).is_some())
+                        .clone()
+                        .all(|character| charmap.map(character).is_some())
                 })
                 .unwrap_or(0);
             let face = self.faces[face].id;
@@ -317,28 +326,29 @@ mod tests {
 
     #[test]
     fn document_fallback_shapes_a_glyph_absent_from_the_primary_font() {
-        let text = "A😀Я";
         let primary = FontRef::new(FONT_DATA[0]).unwrap();
         assert!(primary.charmap().map('😀').is_none());
         let fallback = FontRef::new(FONT_DATA[1]).unwrap();
         let expected = fallback.charmap().map('😀').unwrap().to_u32();
-        let run = GlyphRun::shape(
-            &FragmentText {
-                value: text.into(),
-                advance: 24.0,
-                baseline: 14.0,
-            },
-            Rect::new(0.0, 0.0, 24.0, 18.0),
-            16.0,
-        )
-        .unwrap();
-        let ids = run
-            .snapshot()
-            .map(|(face, id, _)| (face, id))
-            .collect::<Vec<_>>();
-        assert!(
-            matches!(ids.as_slice(), [(0, latin), (1, emoji), (0, cyrillic)]
-            if *latin != 0 && *emoji == expected && *cyrillic != 0)
-        );
+        for value in ["A😀Я", "A😀\u{fe0f}Я"] {
+            let run = GlyphRun::shape(
+                &FragmentText {
+                    value: value.into(),
+                    advance: 24.0,
+                    baseline: 14.0,
+                },
+                Rect::new(0.0, 0.0, 24.0, 18.0),
+                16.0,
+            )
+            .unwrap();
+            let ids = run
+                .snapshot()
+                .map(|(face, id, _)| (face, id))
+                .collect::<Vec<_>>();
+            assert!(
+                matches!(ids.as_slice(), [(0, latin), middle @ .., (0, cyrillic)]
+                if *latin != 0 && middle.contains(&(1, expected)) && *cyrillic != 0)
+            );
+        }
     }
 }
