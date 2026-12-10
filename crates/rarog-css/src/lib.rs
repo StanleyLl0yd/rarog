@@ -220,6 +220,7 @@ pub struct ComputedStyle {
     pub border_width: EdgeSizes,
     pub padding: EdgeSizes,
     pub color: Color,
+    pub font_size: f32,
     pub background: Color,
     pub border_color: Color,
     pub display_none: bool,
@@ -261,6 +262,7 @@ impl Default for ComputedStyle {
             border_width: EdgeSizes::ZERO,
             padding: EdgeSizes::ZERO,
             color: Color::BLACK,
+            font_size: 16.0,
             background: Color::TRANSPARENT,
             border_color: Color::TRANSPARENT,
             display_none: false,
@@ -459,6 +461,7 @@ pub enum PropertyId {
     PaddingBottom,
     PaddingLeft,
     Color,
+    FontSize,
     BackgroundColor,
     BorderColor,
     Display,
@@ -586,7 +589,8 @@ impl StyleSet {
         let mut set = Self::default();
         set.stylesheets.push(Stylesheet::parse(
             StyleSource::user_agent(),
-            "body { margin: 8px; background-color: white; } style { display: none; }",
+            "body { margin: 8px; background-color: white; }
+             head, script, style, title { display: none; }",
         ));
 
         let mut author_sources = Vec::new();
@@ -788,6 +792,7 @@ fn inherited_style(parent_style: Option<ComputedStyle>) -> ComputedStyle {
     let mut style = ComputedStyle::default();
     if let Some(parent) = parent_style {
         style.color = parent.color;
+        style.font_size = parent.font_size;
     }
     style
 }
@@ -882,7 +887,7 @@ fn apply_css_wide(
 }
 
 fn is_inherited_property(property: PropertyId) -> bool {
-    property == PropertyId::Color
+    matches!(property, PropertyId::Color | PropertyId::FontSize)
 }
 
 fn copy_property_from_parent(
@@ -922,6 +927,7 @@ fn copy_property_from_style(
         PropertyId::PaddingBottom => style.padding.bottom = source.padding.bottom,
         PropertyId::PaddingLeft => style.padding.left = source.padding.left,
         PropertyId::Color => style.color = source.color,
+        PropertyId::FontSize => style.font_size = source.font_size,
         PropertyId::BackgroundColor => style.background = source.background,
         PropertyId::BorderColor => style.border_color = source.border_color,
         PropertyId::Display => {
@@ -1006,6 +1012,7 @@ fn apply_property_value(style: &mut ComputedStyle, property: PropertyId, value: 
             style.padding.left = value.max(0.0)
         }
         (PropertyId::Color, PropertyValue::Color(color)) => style.color = color,
+        (PropertyId::FontSize, PropertyValue::Length(value)) => style.font_size = value,
         (PropertyId::BackgroundColor, PropertyValue::Color(color)) => style.background = color,
         (PropertyId::BorderColor, PropertyValue::Color(color)) => style.border_color = color,
         (PropertyId::Display, PropertyValue::Display(display)) => {
@@ -1205,6 +1212,19 @@ fn append_property(output: &mut Vec<Declaration>, name: &str, value: &str, impor
         ),
         "border-left-width" => {
             push_length(output, PropertyId::BorderLeftWidth, value, false, important)
+        }
+        "font-size" => {
+            let size = value
+                .strip_suffix("px")
+                .and_then(|value| value.parse::<f32>().ok())
+                .or_else(|| value.parse::<f32>().ok().filter(|size| *size == 0.0));
+            if let Some(size) = size.filter(|size| (0.0..=512.0).contains(size)) {
+                output.push(Declaration {
+                    property: PropertyId::FontSize,
+                    value: PropertyValue::Length(size),
+                    important,
+                });
+            }
         }
         "color" => {
             if let Some(color) = parse_color(value) {
@@ -1546,6 +1566,7 @@ fn push_css_wide(
         "border-bottom-width" => &[PropertyId::BorderBottomWidth],
         "border-left-width" => &[PropertyId::BorderLeftWidth],
         "color" => &[PropertyId::Color],
+        "font-size" => &[PropertyId::FontSize],
         "background" | "background-color" => &[PropertyId::BackgroundColor],
         "border-color" => &[PropertyId::BorderColor],
         "display" => &[PropertyId::Display],

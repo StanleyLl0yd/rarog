@@ -57,6 +57,10 @@ R2 pins `url` 2.5.7 and `psl` 2.1.226 inside `rarog-url`. External URL and publi
 
 R1 uses `harfrust` in `rarog-text-opentype` behind the Rarog-owned shaping interfaces. Font fallback, source ranges, bidi state, shaping requests and fragment identity remain engine-owned; the adapter consumes registered OpenType bytes and returns Rarog-owned shaped glyph data.
 
+### `skrifa` 0.46.2 and `zeno` 0.3.3
+
+`rarog-paint` uses `skrifa` to read bundled OpenType character maps, metrics and outlines and `zeno` to generate grayscale coverage masks in bounded tiles. The adapters keep font and rasterizer types private. The bundled DejaVu Sans Mono and DejaVu Sans faces carry the [DejaVu font license](../crates/rarog-paint/assets/LICENSE-DejaVu.txt).
+
 ### `mozjs` 0.21.6
 
 R2 pins optional `mozjs` 0.21.6 in the isolated `rarog-script-spidermonkey` crate. Ordinary engine crates depend only on `rarog-script`. SpiderMonkey builds are exercised through dedicated Linux and Windows feature lanes; the adapter is the intentional narrow exception to the workspace-wide no-`unsafe` policy.
