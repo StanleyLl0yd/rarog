@@ -1,6 +1,7 @@
 mod identity;
 pub use identity::*;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
@@ -149,6 +150,12 @@ impl WebUrl {
         self.inner.fragment()
     }
 
+    /// Decode the fragment as UTF-8 while retaining literal plus signs.
+    pub fn decoded_fragment(&self) -> Option<Cow<'_, str>> {
+        self.fragment()
+            .map(|fragment| percent_encoding::percent_decode_str(fragment).decode_utf8_lossy())
+    }
+
     pub fn cannot_be_a_base(&self) -> bool {
         self.inner.cannot_be_a_base()
     }
@@ -253,6 +260,13 @@ mod tests {
         let error = WebUrl::parse("../relative").unwrap_err();
         assert_eq!(error.kind, UrlErrorKind::RelativeWithoutBase);
         assert!(!error.message.is_empty());
+    }
+
+    #[test]
+    fn fragment_decoding_preserves_plus_and_the_canonical_url() {
+        let url = WebUrl::parse("https://example.test/guide#x+%2B%20%D1%8F%FF%q").unwrap();
+        assert_eq!(url.decoded_fragment().as_deref(), Some("x++ я�%q"));
+        assert_eq!(url.fragment(), Some("x+%2B%20%D1%8F%FF%q"));
     }
 
     #[test]

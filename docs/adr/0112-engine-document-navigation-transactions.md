@@ -24,6 +24,8 @@ A matching `FetchResponse` is consumed only by the transaction's current exchang
 
 The final exchange commits only bounded `text/html; charset=utf-8` responses whose bodies are valid UTF-8, with an optional UTF-8 BOM. The committed URL includes the final fragment and supplies the base for subresources. Informational responses, 204/205 no-document responses, rejected redirects, missing or unsupported media types, missing or non-UTF-8 charsets, invalid UTF-8 and oversized document bodies leave the current document available. HTML byte encoding sniffing remains engine-owned follow-up work.
 
+On the initial frame of a committed network document, the View looks for the first matching ID in DOM tree order, then an HTML named anchor. It consults the raw fragment before its UTF-8 percent-decoded value. If the selected element has a layout box, the View uses the existing root scroll bounds to position the frame. Later viewport rebuilds keep the user's scroll position subject to those bounds. A local `load_html` base URL supplies no document fragment for this step. [HTML fragment selection](https://html.spec.whatwg.org/multipage/browsing-the-web.html#the-indicated-part-of-the-document)
+
 Navigation lifecycle changes are observable through UI-neutral `ViewEvent` values. These events carry Rarog identities and canonical URLs but no platform UI type or privileged transport authority.
 
 ## Consequences
