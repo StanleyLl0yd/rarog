@@ -549,6 +549,8 @@ The preview uses fixed layout cell widths. The cascade computes `font-size` in C
 
 Each line of a supported fragmented inline stream aligns its nested text to the tallest ascent on that line. Inline boxes follow their positioned children so backgrounds and painted hit testing use the same geometry as the glyphs.
 
+The cascade inherits numeric `font-weight` and resolves relative weights against the parent. Paint matches each weight to a bundled regular or bold DejaVu Sans Mono face with the corresponding DejaVu Sans fallback. Weight alone keeps the existing line geometry. Retained style updates propagate it to descendant text, and glyph face identity makes the new outlines participate in damage.
+
 Damage is computed by comparing previous and current display lists by item ID:
 
 - unchanged item and command → no damage;

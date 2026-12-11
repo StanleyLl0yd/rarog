@@ -282,3 +282,80 @@ fn view_scrolls_existing_glyphs_through_the_viewport_edge() {
     assert!(expected.len() < before.len());
     assert_eq!(ink(after.framebuffer), expected);
 }
+
+#[test]
+fn document_font_weight_changes_outlines_and_preserves_line_geometry() {
+    let regular = render_html("<h1 style='font-weight:normal'>Ra Ра 😀</h1>", OPTIONS).unwrap();
+    let semantic = render_html("<h1>Ra Ра 😀</h1>", OPTIONS).unwrap();
+    let authored = render_html("<h1 style='font-weight:650'>Ra Ра 😀</h1>", OPTIONS).unwrap();
+    assert!(!ink(&regular.framebuffer).is_empty());
+    assert!(ink(&authored.framebuffer).len() > ink(&regular.framebuffer).len());
+    assert_eq!(ink(&semantic.framebuffer), ink(&authored.framebuffer));
+    let text_bounds = |list: &DisplayList| {
+        list.commands()
+            .iter()
+            .find_map(|command| match command {
+                DisplayCommand::DrawText { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        text_bounds(&regular.display_list),
+        text_bounds(&authored.display_list)
+    );
+    assert_ne!(
+        regular.display_list.snapshot(),
+        authored.display_list.snapshot()
+    );
+}
+
+#[test]
+fn inherited_font_weight_mutation_repaints_and_matches_a_fresh_render() {
+    let source = "<div id='parent'><span>Rarog Рарог</span></div>";
+    let mut session = RenderSession::new(source, OPTIONS).unwrap();
+    let mut nodes = vec![session.document().root()];
+    let parent = loop {
+        let current = nodes.pop().expect("fixture has the parent element");
+        let node = session.document().node(current).unwrap();
+        if matches!(&node.kind, NodeKind::Element(element) if element.attributes.contains_key("id"))
+        {
+            break current;
+        }
+        nodes.extend(session.document().children(current).unwrap());
+    };
+    let before = session.framebuffer().to_rgba8();
+    session
+        .document_mut()
+        .set_attribute(parent, "style", "font-weight:bold")
+        .unwrap();
+    assert_eq!(
+        session.update().unwrap().mode,
+        IncrementalMode::PaintOnlyReuse
+    );
+    let fresh = render_html(
+        "<div id='parent' style='font-weight:bold'><span>Rarog Рарог</span></div>",
+        OPTIONS,
+    )
+    .unwrap();
+    assert_ne!(before, fresh.framebuffer.to_rgba8());
+    assert_eq!(
+        session.framebuffer().to_rgba8(),
+        fresh.framebuffer.to_rgba8()
+    );
+
+    session
+        .document_mut()
+        .set_attribute(parent, "style", "font-weight:normal; font-size:12px")
+        .unwrap();
+    assert_eq!(session.update().unwrap().mode, IncrementalMode::FullRebuild);
+    let resized = render_html(
+        "<div id='parent' style='font-weight:normal; font-size:12px'><span>Rarog Рарог</span></div>",
+        OPTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        session.framebuffer().to_rgba8(),
+        resized.framebuffer.to_rgba8()
+    );
+}

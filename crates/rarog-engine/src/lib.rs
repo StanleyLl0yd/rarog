@@ -1088,7 +1088,9 @@ impl RenderSession {
                         formatting_relayout_nodes.insert(root);
                         continue;
                     }
-                    if old_style.color != new_style.color {
+                    if old_style.color != new_style.color
+                        || old_style.font_weight != new_style.font_weight
+                    {
                         collect_layout_descendant_dom_nodes(
                             &layout.tree.root,
                             node,
@@ -3852,15 +3854,15 @@ mod tests {
             second.deterministic_signature_hash()
         );
 
-        // The reference includes glyph outlines and the user-agent metadata display rules.
+        // The stylesheet snapshot includes the user-agent weights for headings and emphasis.
         assert_eq!(
             first.framebuffer.stable_hash64(),
             11_109_257_220_101_835_114
         );
-        // The UA inline and whitespace defaults change the stylesheet snapshot.
+        // The stylesheet snapshot includes the combined user-agent defaults.
         assert_eq!(
             first.deterministic_signature_hash(),
-            8_907_967_249_204_857_762
+            303_680_016_691_593_916
         );
     }
 }
