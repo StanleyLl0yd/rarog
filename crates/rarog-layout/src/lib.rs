@@ -2232,6 +2232,7 @@ struct BlockMarginProfile {
 struct InlineAlignmentItem {
     fragment_index: usize,
     vertical_align: VerticalAlign,
+    // Fragmented text streams resolve their offset after all pieces on the line are collected.
     baseline_offset: Option<f32>,
 }
 
@@ -2334,12 +2335,18 @@ impl FragmentBuilder {
         let mut baseline = 0.0f32;
         let mut descent = 0.0f32;
         let mut line_height = 0.0f32;
-        for item in &line.items {
-            let fragment = &fragments[item.fragment_index];
+        for item in &mut line.items {
+            let fragment = &mut fragments[item.fragment_index];
+            let offset = *item.baseline_offset.get_or_insert_with(|| {
+                let ascent = fragmented_inline_ascent(fragment);
+                let baseline_y = fragment.boxes.margin_box.origin.y + ascent;
+                align_fragmented_inline_text(fragment, baseline_y);
+                ascent
+            });
             let height = fragment.boxes.margin_box.size.height;
             line_height = line_height.max(height);
             if item.vertical_align == VerticalAlign::Baseline {
-                let offset = item.baseline_offset.unwrap_or(height).clamp(0.0, height);
+                let offset = offset.clamp(0.0, height);
                 baseline = baseline.max(offset);
                 descent = descent.max((height - offset).max(0.0));
             }
@@ -2465,11 +2472,7 @@ impl FragmentBuilder {
                     let fragment_index = fragments.len();
                     fragments.push(fragment);
                     line.x += width;
-                    line.record(
-                        fragment_index,
-                        node.style.vertical_align,
-                        (node.style.vertical_align == VerticalAlign::Baseline).then_some(height),
-                    );
+                    line.record(fragment_index, node.style.vertical_align, Some(height));
                 }
                 LayoutNodeKind::Box => {
                     self.flush_inline_line(&mut line, &mut fragments, cursor_y);
@@ -2689,11 +2692,7 @@ impl FragmentBuilder {
                         children: Vec::new(),
                     });
                     line.x = boxes.content_box.origin.x;
-                    line.record(
-                        index,
-                        root_style.vertical_align,
-                        Some(leaf.run.shaped.metrics.ascent),
-                    );
+                    line.record(index, root_style.vertical_align, None);
                     current_root_index = Some(index);
                     index
                 };
@@ -4212,23 +4211,50 @@ fn inline_right_edge(style: ComputedStyle) -> f32 {
     style.padding.right + style.border_width.right + style.margin.right
 }
 
+fn fragmented_inline_ascent(fragment: &Fragment) -> f32 {
+    if let Some(text) = &fragment.text {
+        return text.baseline;
+    }
+    fragment
+        .children
+        .iter()
+        .map(fragmented_inline_ascent)
+        .fold(0.0, f32::max)
+}
+
+fn align_fragmented_inline_text(fragment: &mut Fragment, baseline_y: f32) {
+    if let Some(text) = &fragment.text {
+        let current_baseline = fragment.boxes.content_box.origin.y + text.baseline;
+        translate_fragment_y(fragment, baseline_y - current_baseline);
+        return;
+    }
+    for child in &mut fragment.children {
+        align_fragmented_inline_text(child, baseline_y);
+    }
+    refresh_inline_fragment_from_children(fragment);
+}
+
 fn refresh_inline_fragment_from_children(fragment: &mut Fragment) {
     let Some(first_child) = fragment.children.first() else {
         return;
     };
-    let content_origin = fragment.boxes.content_box.origin;
+    let content_x = fragment.boxes.content_box.origin.x;
+    let mut origin = fragment.boxes.margin_box.origin;
+    // Fragmented inline owner boxes have no vertical edges.
+    origin.y = first_child.boxes.margin_box.origin.y;
     let mut right = first_child.boxes.margin_box.origin.x + first_child.boxes.margin_box.size.width;
     let mut bottom =
         first_child.boxes.margin_box.origin.y + first_child.boxes.margin_box.size.height;
     for child in fragment.children.iter().skip(1) {
         right = right.max(child.boxes.margin_box.origin.x + child.boxes.margin_box.size.width);
+        origin.y = origin.y.min(child.boxes.margin_box.origin.y);
         bottom = bottom.max(child.boxes.margin_box.origin.y + child.boxes.margin_box.size.height);
     }
     fragment.boxes = inline_fragment_box_model(
-        fragment.boxes.margin_box.origin,
+        origin,
         fragment.style,
-        (right - content_origin.x).max(0.0),
-        (bottom - content_origin.y).max(0.0),
+        (right - content_x).max(0.0),
+        (bottom - origin.y).max(0.0),
     );
 }
 

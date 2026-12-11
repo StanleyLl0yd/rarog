@@ -96,6 +96,25 @@ fn linked_and_emphasized_text_keep_the_line_and_inherited_size() {
 }
 
 #[test]
+fn nested_mixed_size_glyphs_match_the_same_inline_siblings() {
+    let nested = render_html(
+        "<p>A <span><b>b </b><em style='font-size:2em'>В</em></span></p>",
+        OPTIONS,
+    )
+    .unwrap();
+    let siblings = render_html(
+        "<p>A <b>b </b><em style='font-size:2em'>В</em></p>",
+        OPTIONS,
+    )
+    .unwrap();
+    assert!(!ink(&siblings.framebuffer).is_empty());
+    assert_eq!(
+        nested.framebuffer.to_rgba8(),
+        siblings.framebuffer.to_rgba8()
+    );
+}
+
+#[test]
 fn inherited_pixel_size_changes_ink_and_respects_paint_clip() {
     let small = render_html("<div><span>Ra Ра</span></div>", OPTIONS).unwrap();
     let large = render_html(
@@ -174,8 +193,27 @@ fn inherited_pixel_size_changes_ink_and_respects_paint_clip() {
 }
 
 #[test]
+fn relative_and_point_font_sizes_match_their_pixel_equivalents() {
+    let relative = render_html(
+        "<div style='font-size:12PT'><p style='font-size:150%'>Rarog</p><p style='font-size:0.75EM'>Рарог</p></div>",
+        OPTIONS,
+    )
+    .unwrap();
+    let pixels = render_html(
+        "<div style='font-size:16px'><p style='font-size:24px'>Rarog</p><p style='font-size:12px'>Рарог</p></div>",
+        OPTIONS,
+    )
+    .unwrap();
+    assert_eq!(ink(&relative.framebuffer), ink(&pixels.framebuffer));
+    assert_eq!(
+        relative.display_list.snapshot(),
+        pixels.display_list.snapshot()
+    );
+}
+
+#[test]
 fn inherited_size_mutation_reflows_and_matches_a_fresh_render() {
-    let source = "<div id='parent'><span>Rarog Рарог</span></div>";
+    let source = "<div id='parent'><span style='font-size:125%'>Rarog Рарог</span></div>";
     let mut session = RenderSession::new(source, OPTIONS).unwrap();
     let mut nodes = vec![session.document().root()];
     let parent = loop {
@@ -204,7 +242,7 @@ fn inherited_size_mutation_reflows_and_matches_a_fresh_render() {
         .height;
     assert!(new_height > initial_height * 2.0);
     let fresh = render_html(
-        "<div id='parent' style='font-size:32px'><span>Rarog Рарог</span></div>",
+        "<div id='parent' style='font-size:32px'><span style='font-size:40px'>Rarog Рарог</span></div>",
         OPTIONS,
     )
     .unwrap();
