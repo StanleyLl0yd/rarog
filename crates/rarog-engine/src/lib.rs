@@ -919,7 +919,9 @@ impl RenderSession {
                         || (parent_is_grid && grid_item_layout_changed(old_style, new_style))
                         || flex_container_changed
                         || grid_container_changed;
-                    if old_style.font_size != new_style.font_size {
+                    if old_style.font_size != new_style.font_size
+                        || old_style.text_align != new_style.text_align
+                    {
                         requires_full_rebuild = true;
                         break;
                     }

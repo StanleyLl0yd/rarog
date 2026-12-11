@@ -4,7 +4,7 @@ use cssparser::{
     StyleSheetParser, Token, parse_important,
 };
 
-use super::{MAX_FONT_SIZE_PX, PropertyValue};
+use super::{MAX_FONT_SIZE_PX, PropertyValue, TextAlign};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParsedDeclaration {
@@ -78,6 +78,23 @@ pub(crate) fn parse_font_weight(value: &str) -> Option<PropertyValue> {
     };
     parser.expect_exhausted().ok()?;
     Some(weight)
+}
+
+pub(crate) fn parse_text_align(value: &str) -> Option<TextAlign> {
+    let mut input = ParserInput::new(value);
+    let mut parser = Parser::new(&mut input);
+    let keyword = parser.expect_ident().ok()?;
+    let alignment = if keyword.eq_ignore_ascii_case("left") {
+        TextAlign::Left
+    } else if keyword.eq_ignore_ascii_case("center") {
+        TextAlign::Center
+    } else if keyword.eq_ignore_ascii_case("right") {
+        TextAlign::Right
+    } else {
+        return None;
+    };
+    parser.expect_exhausted().ok()?;
+    Some(alignment)
 }
 
 struct StylesheetRuleParser;
