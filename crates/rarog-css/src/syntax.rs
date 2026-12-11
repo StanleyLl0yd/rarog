@@ -59,6 +59,27 @@ pub(crate) fn parse_font_size(value: &str) -> Option<PropertyValue> {
     }
 }
 
+pub(crate) fn parse_font_weight(value: &str) -> Option<PropertyValue> {
+    let mut input = ParserInput::new(value);
+    let mut parser = Parser::new(&mut input);
+    let weight = match parser.next().ok()? {
+        Token::Ident(keyword) if keyword.eq_ignore_ascii_case("normal") => {
+            PropertyValue::Number(400.0)
+        }
+        Token::Ident(keyword) if keyword.eq_ignore_ascii_case("bold") => {
+            PropertyValue::Number(700.0)
+        }
+        Token::Ident(keyword) if keyword.eq_ignore_ascii_case("bolder") => PropertyValue::Bolder,
+        Token::Ident(keyword) if keyword.eq_ignore_ascii_case("lighter") => PropertyValue::Lighter,
+        Token::Number { value, .. } if (1.0..=1000.0).contains(value) => {
+            PropertyValue::Number(*value)
+        }
+        _ => return None,
+    };
+    parser.expect_exhausted().ok()?;
+    Some(weight)
+}
+
 struct StylesheetRuleParser;
 
 impl<'i> AtRuleParser<'i> for StylesheetRuleParser {

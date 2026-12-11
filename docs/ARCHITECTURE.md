@@ -541,6 +541,8 @@ Document text fragments carry the text assigned to each line, its used layout ad
 
 The preview uses fixed layout cell widths. The cascade computes `font-size` in CSS pixels from `px`, `pt` and parent-relative `em` and percentage declarations. Absolute sizes are accepted through 512px, and relative sizes are capped at 512px after resolution. The resulting size controls inherited layout advances, baselines and glyph outlines. The preview uses DejaVu Sans Mono with DejaVu Sans fallback. CSS family matching, proportional layout metrics, downloadable fonts and system font selection for document text remain outside this slice. Bundled font data is immutable and shared. Raster scratch masks are limited to 256 × 256 pixels per tile, and document glyph runs follow the existing fragment and display-list lifetime.
 
+The cascade inherits numeric `font-weight` and resolves relative weights against the parent. Paint matches each weight to a bundled regular or bold DejaVu Sans Mono face with the corresponding DejaVu Sans fallback. Weight alone keeps the existing line geometry. Retained style updates propagate it to descendant text, and glyph face identity makes the new outlines participate in damage.
+
 Damage is computed by comparing previous and current display lists by item ID:
 
 - unchanged item and command → no damage;
