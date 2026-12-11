@@ -65,6 +65,14 @@ pub enum VerticalAlign {
     Bottom,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JustifyContent {
     Normal,
@@ -224,6 +232,7 @@ pub struct ComputedStyle {
     pub color: Color,
     pub font_size: f32,
     pub font_weight: f32,
+    pub text_align: TextAlign,
     pub background: Color,
     pub border_color: Color,
     pub display_none: bool,
@@ -267,6 +276,7 @@ impl Default for ComputedStyle {
             color: Color::BLACK,
             font_size: 16.0,
             font_weight: 400.0,
+            text_align: TextAlign::Left,
             background: Color::TRANSPARENT,
             border_color: Color::TRANSPARENT,
             display_none: false,
@@ -467,6 +477,7 @@ pub enum PropertyId {
     Color,
     FontSize,
     FontWeight,
+    TextAlign,
     BackgroundColor,
     BorderColor,
     Display,
@@ -533,6 +544,7 @@ pub enum PropertyValue {
     FlexWrap(FlexWrap),
     FlexDirection(FlexDirection),
     VerticalAlign(VerticalAlign),
+    TextAlign(TextAlign),
     CssWide(CssWideKeyword),
 }
 
@@ -804,6 +816,7 @@ fn inherited_style(parent_style: Option<ComputedStyle>) -> ComputedStyle {
         style.color = parent.color;
         style.font_size = parent.font_size;
         style.font_weight = parent.font_weight;
+        style.text_align = parent.text_align;
     }
     style
 }
@@ -900,7 +913,7 @@ fn apply_css_wide(
 fn is_inherited_property(property: PropertyId) -> bool {
     matches!(
         property,
-        PropertyId::Color | PropertyId::FontSize | PropertyId::FontWeight
+        PropertyId::Color | PropertyId::FontSize | PropertyId::FontWeight | PropertyId::TextAlign
     )
 }
 
@@ -943,6 +956,7 @@ fn copy_property_from_style(
         PropertyId::Color => style.color = source.color,
         PropertyId::FontSize => style.font_size = source.font_size,
         PropertyId::FontWeight => style.font_weight = source.font_weight,
+        PropertyId::TextAlign => style.text_align = source.text_align,
         PropertyId::BackgroundColor => style.background = source.background,
         PropertyId::BorderColor => style.border_color = source.border_color,
         PropertyId::Display => {
@@ -1049,6 +1063,7 @@ fn apply_property_value(style: &mut ComputedStyle, property: PropertyId, value: 
             }
         }
         (PropertyId::BackgroundColor, PropertyValue::Color(color)) => style.background = color,
+        (PropertyId::TextAlign, PropertyValue::TextAlign(value)) => style.text_align = value,
         (PropertyId::BorderColor, PropertyValue::Color(color)) => style.border_color = color,
         (PropertyId::Display, PropertyValue::Display(display)) => {
             style.display_none = display == DisplayValue::None;
@@ -1522,6 +1537,15 @@ fn append_property(output: &mut Vec<Declaration>, name: &str, value: &str, impor
                 });
             }
         }
+        "text-align" => {
+            if let Some(alignment) = syntax::parse_text_align(value) {
+                output.push(Declaration {
+                    property: PropertyId::TextAlign,
+                    value: PropertyValue::TextAlign(alignment),
+                    important,
+                });
+            }
+        }
         "vertical-align" => {
             let value = value.trim();
             let value = if value.eq_ignore_ascii_case("baseline") {
@@ -1608,6 +1632,7 @@ fn push_css_wide(
         "color" => &[PropertyId::Color],
         "font-size" => &[PropertyId::FontSize],
         "font-weight" => &[PropertyId::FontWeight],
+        "text-align" => &[PropertyId::TextAlign],
         "background" | "background-color" => &[PropertyId::BackgroundColor],
         "border-color" => &[PropertyId::BorderColor],
         "display" => &[PropertyId::Display],
@@ -2386,6 +2411,30 @@ mod tests {
                 computed_style(&document, child, &styles).font_weight,
                 expected,
                 "{declaration}",
+            );
+        }
+    }
+
+    #[test]
+    fn text_align_cascades_and_inherits_the_containing_alignment() {
+        let (mut document, parent) = document_with_element("div", &[("style", "text-align:RIGHT")]);
+        let child = document
+            .append_new(parent, NodeKind::Element(ElementData::html("p")))
+            .unwrap();
+        let styles = StyleSet::default();
+        for (declaration, alignment) in [
+            ("text-align: inherit", TextAlign::Right),
+            ("text-align: unset", TextAlign::Right),
+            ("text-align: initial", TextAlign::Left),
+            (
+                "text-align: /**/ CeNtEr; text-align: left right",
+                TextAlign::Center,
+            ),
+        ] {
+            document.set_attribute(child, "style", declaration).unwrap();
+            assert_eq!(
+                computed_style(&document, child, &styles).text_align,
+                alignment
             );
         }
     }
