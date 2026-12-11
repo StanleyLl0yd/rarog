@@ -51,7 +51,7 @@ R2 pins package `weedle2` 5.0.0 (imported as `weedle`) behind `rarog-webidl::Sta
 
 ### `url` 2.5.7 and `psl` 2.1.226
 
-R2 pins `url` 2.5.7 and `psl` 2.1.226 inside `rarog-url`. External URL and public-suffix representations do not cross the crate boundary; callers consume Rarog-owned URL, origin and site identity types. URL parsing/resolution has a dedicated fuzz target.
+R2 pins `url` 2.5.7 and `psl` 2.1.226 inside `rarog-url`. External URL and public-suffix representations do not cross the crate boundary; callers consume Rarog-owned URL, origin and site identity types. URL parsing/resolution has a dedicated fuzz target. Document fragment lookup uses `url`'s existing `percent-encoding` 2.3.2 dependency for UTF-8 decoding.
 
 ### `harfrust` 0.13.3
 

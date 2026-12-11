@@ -639,6 +639,7 @@ version = "0.1.0"
 name = "rarog-url"
 version = "0.1.0"
 dependencies = [
+ "percent-encoding",
  "psl",
  "url",
 ]
