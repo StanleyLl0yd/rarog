@@ -58,6 +58,79 @@ fn latin_and_cyrillic_produce_distinct_outlines_and_damage() {
 }
 
 #[test]
+fn glyph_overhang_survives_clipping_and_is_removed_by_damage_replay() {
+    let before = render_html("<div style='padding:16px;font-size:48px'>AЍ</div>", OPTIONS).unwrap();
+    let (command, line) = before
+        .display_list
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            DisplayCommand::DrawText { rect, .. } => Some((command, *rect)),
+            _ => None,
+        })
+        .unwrap();
+    let line_top = line.origin.y as usize;
+    let overhang = ink(&before.framebuffer)
+        .into_iter()
+        .filter(|&(_, y)| (line_top - 2..line_top).contains(&y))
+        .collect::<Vec<_>>();
+    assert!(
+        !overhang.is_empty(),
+        "the accent extends above the line box"
+    );
+
+    let clip = Rect::new(0.0, line.origin.y - 2.0, OPTIONS.viewport.width, 2.0);
+    let clipped = DisplayList::try_from_parts(
+        (0..3)
+            .map(|slot| DisplayItemId {
+                source: 0,
+                fragment: 0,
+                slot,
+            })
+            .collect(),
+        vec![
+            DisplayCommand::PushClip { rect: clip },
+            command.clone(),
+            DisplayCommand::PopClip,
+        ],
+    )
+    .unwrap();
+    let mut framebuffer = Framebuffer::try_new(OPTIONS.viewport, OPTIONS.background).unwrap();
+    framebuffer.rasterize(&clipped);
+    assert_eq!(ink(&framebuffer), overhang);
+
+    let mut scrolled = Framebuffer::try_new(OPTIONS.viewport, OPTIONS.background).unwrap();
+    scrolled.rasterize_with_translation(
+        &before.display_list,
+        Point {
+            x: 0.0,
+            y: -clip.origin.y,
+        },
+    );
+    assert_eq!(
+        ink(&scrolled)
+            .into_iter()
+            .filter(|&(_, y)| y < 2)
+            .collect::<Vec<_>>(),
+        overhang
+            .iter()
+            .map(|&(x, y)| (x, y + 2 - line_top))
+            .collect::<Vec<_>>()
+    );
+
+    let after = render_html_against(
+        "<div style='padding:16px;font-size:48px'>AИ</div>",
+        OPTIONS,
+        Some(&before.display_list),
+    )
+    .unwrap();
+    assert!(ink(&after.framebuffer).iter().all(|&(_, y)| y >= line_top));
+    let mut retained = before.framebuffer;
+    retained.rasterize_damage(&after.display_list, &after.damage, OPTIONS.background);
+    assert_eq!(retained.to_rgba8(), after.framebuffer.to_rgba8());
+}
+
+#[test]
 fn document_metadata_and_script_source_stay_out_of_the_frame() {
     let visible = render_html("<p>Rarog Рарог</p>", OPTIONS).unwrap();
     let page = render_html(
