@@ -8,7 +8,7 @@ Rarog already owns canonical URL/origin primitives and the Fetch request/respons
 
 That workaround would move Web navigation semantics into the embedder, duplicate navigation identities, and create a path around Rarog-owned Fetch and Host capability boundaries. It would also make supersession and stale network completion depend on browser-product state rather than the engine transaction that owns the document commit.
 
-The current HTML parser accepts Unicode text, not encoded response bytes, and the current Fetch foundation does not yet implement redirect following or HTML encoding sniffing. Those missing Web semantics must remain explicit rather than being guessed by the transport or embedder.
+The HTML parser constructs documents from Unicode text. The engine owns response encoding selection and validation, with the parser providing a bounded probe for an in-document declaration.
 
 ## Decision
 
@@ -24,7 +24,7 @@ A matching `FetchResponse` is consumed only by the current transaction. The resp
 
 On the initial frame of a committed network document, the View looks for the first matching ID in DOM tree order, then an HTML named anchor. It consults the raw fragment before its UTF-8 percent-decoded value. If the selected element has a layout box, the View uses the existing root scroll bounds to position the frame. Later viewport rebuilds keep the user's scroll position subject to those bounds. A local `load_html` base URL supplies no document fragment for this step. [HTML fragment selection](https://html.spec.whatwg.org/multipage/browsing-the-web.html#the-indicated-part-of-the-document)
 
-The first completion slice commits only bounded `text/html; charset=utf-8` responses whose bodies are valid UTF-8, with an optional UTF-8 BOM. Informational responses, 204/205 no-document responses, redirects, missing/unsupported media types, missing/non-UTF-8 charsets, invalid UTF-8 and oversized document bodies fail explicitly without replacing the current document. Full HTML byte encoding sniffing and redirect processing extend this engine-owned boundary later.
+The first completion slice commits bounded `text/html` responses after choosing UTF‑8 from a BOM, the HTTP charset, or a parser-recognized declaration within the first 1,024 bytes, in that order. The selected decoder validates the original response bytes before commit. Informational responses, 204/205 no-document responses, redirects, ambiguous or unsupported media and encoding declarations, invalid bytes and oversized bodies leave the current document available.
 
 Navigation lifecycle changes are observable through UI-neutral `ViewEvent` values. These events carry Rarog identities and canonical URLs but no platform UI type or privileged transport authority.
 

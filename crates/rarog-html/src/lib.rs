@@ -165,6 +165,15 @@ pub fn parse(input: &str) -> Document {
     parse_with_diagnostics(input).document
 }
 
+/// Probe the first 1,024 bytes for an encoding declaration recognized by the HTML parser.
+pub fn first_encoding_declaration(input: &[u8]) -> Option<String> {
+    const PREFIX_BYTES: usize = 1024;
+    // Replacement characters in the probe preserve the ASCII declaration syntax.
+    // The caller decodes the original bytes after selecting an encoding.
+    let prefix = String::from_utf8_lossy(&input[..input.len().min(PREFIX_BYTES)]);
+    standards::first_encoding_declaration(&prefix)
+}
+
 pub fn parse_with_diagnostics(input: &str) -> ParseOutput {
     let output = standards::parse(input);
     let diagnostics = if output.errors.is_empty() {
@@ -228,6 +237,31 @@ fn line_span(input: &str, line_starts: &[usize], line: u64) -> SourceSpan {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn encoding_probe_observes_markup_and_the_byte_boundary() {
+        use super::first_encoding_declaration;
+
+        let payload = br#"<!-- <meta charset=wrong> --><script>const text = '<meta charset=wrong>';</script><title><meta charset=wrong></title><META CHARSET='Utf-8'>"#;
+        assert_eq!(
+            first_encoding_declaration(payload).as_deref(),
+            Some("Utf-8")
+        );
+
+        let declaration = b"<meta charset=utf-8>";
+        let mut within = vec![b' '; 1024 - declaration.len()];
+        within.extend(declaration);
+        assert_eq!(
+            first_encoding_declaration(&within).as_deref(),
+            Some("utf-8")
+        );
+        within.insert(0, b' ');
+        assert_eq!(first_encoding_declaration(&within), None);
+
+        let mut multibyte = "é".repeat(512).into_bytes();
+        multibyte.extend(declaration);
+        assert_eq!(first_encoding_declaration(&multibyte), None);
+    }
+
     use super::*;
     use rarog_dom::NodeKind;
 
