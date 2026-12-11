@@ -74,6 +74,31 @@ fn tall_baseline_box_raises_text_and_expands_the_line() {
 }
 
 #[test]
+fn mixed_sizes_share_a_baseline_inside_a_nested_inline_stream() {
+    let mut document = Document::new();
+    let host = host(&mut document);
+    let sibling = append_text(&mut document, host, "A ");
+    let outer = append_box(&mut document, host, "display:inline");
+    let small = append_box(&mut document, outer, "display:inline;background:yellow");
+    let small_text = append_text(&mut document, small, "b ");
+    let large = append_box(&mut document, outer, "display:inline;font-size:2em");
+    let large_text = append_text(&mut document, large, "В");
+    let following = append_box(&mut document, host, "display:block;height:10px");
+
+    let output = layout(&document);
+    for node in [sibling, small_text, large_text] {
+        let fragment = fragment_for_dom(&output.fragments, node).unwrap();
+        let baseline = fragment.text.as_ref().unwrap().baseline;
+        assert_eq!(fragment.boxes.content_box.origin.y + baseline, 28.0);
+    }
+    let small = fragment_for_dom(&output.fragments, small).unwrap();
+    assert_eq!(small.boxes.border_box.origin.y, 14.0);
+    assert_eq!(small.boxes.border_box.size.height, 18.0);
+    let following = fragment_for_dom(&output.fragments, following).unwrap();
+    assert_eq!(following.boxes.border_box.origin.y, 36.0);
+}
+
+#[test]
 fn vertical_align_top_uses_the_line_top() {
     let mut document = Document::new();
     let host = host(&mut document);
