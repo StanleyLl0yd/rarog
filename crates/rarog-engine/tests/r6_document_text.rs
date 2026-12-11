@@ -359,3 +359,121 @@ fn inherited_font_weight_mutation_repaints_and_matches_a_fresh_render() {
         resized.framebuffer.to_rgba8()
     );
 }
+
+#[test]
+fn document_text_alignment_shifts_each_wrapped_line_and_its_pixels() {
+    let render = |alignment| {
+        render_html(
+            &format!(
+                "<div style='width:64px;padding-left:4px;text-align:{alignment}'><p>Rarog Рарог</p></div>"
+            ),
+            OPTIONS,
+        )
+        .unwrap()
+    };
+    let text_rects = |list: &DisplayList| {
+        list.commands()
+            .iter()
+            .filter_map(|command| match command {
+                DisplayCommand::DrawText { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let left = render("left");
+    let original = text_rects(&left.display_list);
+    let pixels = ink(&left.framebuffer);
+    assert_eq!(original.len(), 2);
+    assert!(!pixels.is_empty());
+
+    for (alignment, scale) in [("CENTER", 0.5), ("right", 1.0)] {
+        let aligned = render(alignment);
+        let expected = original
+            .iter()
+            .map(|&rect| {
+                let mut shifted = rect;
+                shifted.origin.x += (64.0 - rect.size.width) * scale;
+                shifted
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(text_rects(&aligned.display_list), expected, "{alignment}");
+        let shifted_pixels = pixels
+            .iter()
+            .map(|&(x, y)| {
+                let row = original
+                    .iter()
+                    .position(|rect| {
+                        (rect.origin.y as usize..(rect.origin.y + rect.size.height) as usize)
+                            .contains(&y)
+                    })
+                    .expect("painted pixel belongs to a text line");
+                let offset = expected[row].origin.x - original[row].origin.x;
+                (x + offset as usize, y)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ink(&aligned.framebuffer), shifted_pixels, "{alignment}");
+    }
+}
+
+#[test]
+fn aligned_inline_runs_keep_their_spacing_after_text_and_style_edits() {
+    let source = "<div id='target' style='width:96px;text-align:right'>Ra<span style='display:inline;text-align:left'>Ра</span></div>";
+    let mut session = RenderSession::new(source, OPTIONS).unwrap();
+    let mut nodes = vec![session.document().root()];
+    let target = loop {
+        let current = nodes.pop().expect("fixture has the target element");
+        let node = session.document().node(current).unwrap();
+        if matches!(&node.kind, NodeKind::Element(element) if element.attributes.contains_key("id"))
+        {
+            break current;
+        }
+        nodes.extend(session.document().children(current).unwrap());
+    };
+    let text = session.document().children(target).unwrap()[0];
+    let glyph_bounds = |list: &DisplayList| {
+        list.commands()
+            .iter()
+            .filter_map(|command| match command {
+                DisplayCommand::DrawText { rect, .. } => Some((rect.origin.x, rect.size.width)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        glyph_bounds(session.display_list()),
+        [(72.0, 16.0), (88.0, 16.0)]
+    );
+    session.document_mut().set_text(text, "Rarog").unwrap();
+    let update = session.update().unwrap();
+    assert_eq!(update.mode, IncrementalMode::FlowRelayout);
+    assert_eq!(
+        glyph_bounds(session.display_list()),
+        [(48.0, 40.0), (88.0, 16.0)]
+    );
+    let fresh = render_html(&source.replacen(">Ra<span", ">Rarog<span", 1), OPTIONS).unwrap();
+    assert_eq!(
+        session.framebuffer().to_rgba8(),
+        fresh.framebuffer.to_rgba8()
+    );
+
+    session
+        .document_mut()
+        .set_attribute(target, "style", "width:96px;text-align:center")
+        .unwrap();
+    assert_eq!(session.update().unwrap().mode, IncrementalMode::FullRebuild);
+    let fresh = render_html(
+        &source
+            .replacen("text-align:right", "text-align:center", 1)
+            .replacen(">Ra<span", ">Rarog<span", 1),
+        OPTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        glyph_bounds(session.display_list()),
+        [(28.0, 40.0), (68.0, 16.0)]
+    );
+    assert_eq!(
+        session.framebuffer().to_rgba8(),
+        fresh.framebuffer.to_rgba8()
+    );
+}

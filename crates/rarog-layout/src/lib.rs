@@ -29,7 +29,7 @@ use grid::{
 use rarog_css::{
     AlignContent, AlignItems, AlignSelf, ComputedStyle, EdgeSizes, FlexDirection, FlexWrap,
     GridTrackSize as CssGridTrackSize, JustifyContent, JustifyItems, JustifySelf, StyleSet,
-    VerticalAlign, WhiteSpace, computed_style_with_parent,
+    TextAlign, VerticalAlign, WhiteSpace, computed_style_with_parent,
 };
 use rarog_dom::{Document, NodeId, NodeKind};
 use rarog_types::{Point, Rect, Size};
@@ -1657,6 +1657,7 @@ pub fn relayout_fragment_flow(
     let (mut rebuilt, _) = builder.layout_siblings(
         &tree.root.children[start_index..],
         containing_block,
+        tree.root.style.text_align,
         &mut cursor_y,
         pending_margin,
         false,
@@ -2019,6 +2020,13 @@ fn relayout_fragment_child(
 
     for child in &mut parent.children {
         if child.dom_node == Some(dom_node) {
+            if parent.style.text_align != TextAlign::Left
+                && (layout_node.style.display_inline
+                    || matches!(layout_node.kind, LayoutNodeKind::Text(_)))
+            {
+                // Changing one inline item can reposition all items on its line.
+                return false;
+            }
             let mut cursor_y = child.boxes.border_box.origin.y;
             let mut replacement = builder.layout_node(layout_node, containing_block, &mut cursor_y);
             if replacement.len() != 1 {
@@ -2241,17 +2249,19 @@ struct InlineLineState {
     start_x: f32,
     right: f32,
     x: f32,
+    text_align: TextAlign,
     active: bool,
     items: Vec<InlineAlignmentItem>,
 }
 
 impl InlineLineState {
-    fn new(containing_block: ContainingBlock) -> Self {
+    fn new(containing_block: ContainingBlock, text_align: TextAlign) -> Self {
         let start_x = containing_block.origin.x;
         Self {
             start_x,
             right: start_x + containing_block.available.width.max(0.0),
             x: start_x,
+            text_align,
             active: false,
             items: Vec::new(),
         }
@@ -2353,6 +2363,12 @@ impl FragmentBuilder {
         }
         line_height = line_height.max(baseline + descent);
 
+        let remaining_width = line.remaining_width();
+        let x = match line.text_align {
+            TextAlign::Left => 0.0,
+            TextAlign::Center => remaining_width * 0.5,
+            TextAlign::Right => remaining_width,
+        };
         for item in &line.items {
             let fragment = &mut fragments[item.fragment_index];
             let height = fragment.boxes.margin_box.size.height;
@@ -2364,8 +2380,8 @@ impl FragmentBuilder {
                 VerticalAlign::Top => *cursor_y,
                 VerticalAlign::Bottom => *cursor_y + line_height - height,
             };
-            let delta = target_y - fragment.boxes.margin_box.origin.y;
-            translate_fragment_y(fragment, delta);
+            let y = target_y - fragment.boxes.margin_box.origin.y;
+            translate_fragment(fragment, Point { x, y });
         }
 
         *cursor_y += line_height;
@@ -2386,6 +2402,7 @@ impl FragmentBuilder {
         let (children, _) = self.layout_siblings(
             &tree.root.children,
             containing_block,
+            tree.root.style.text_align,
             &mut cursor_y,
             MarginStrut::default(),
             false,
@@ -2412,12 +2429,13 @@ impl FragmentBuilder {
         &mut self,
         nodes: &[LayoutNode],
         containing_block: ContainingBlock,
+        text_align: TextAlign,
         cursor_y: &mut f32,
         mut pending_margin: MarginStrut,
         mut suppress_leading_margin: bool,
     ) -> (Vec<Fragment>, MarginStrut) {
         let mut fragments = Vec::new();
-        let mut line = InlineLineState::new(containing_block);
+        let mut line = InlineLineState::new(containing_block, text_align);
 
         for node in nodes {
             if matches!(&node.kind, LayoutNodeKind::Text(run) if run.text.is_empty()) {
@@ -3071,6 +3089,7 @@ impl FragmentBuilder {
         let (children, trailing_margin) = self.layout_siblings(
             &node.children,
             child_containing_block,
+            style.text_align,
             &mut child_y,
             MarginStrut::default(),
             false,
@@ -4019,6 +4038,7 @@ impl FragmentBuilder {
         let (children, trailing_margin) = self.layout_siblings(
             &node.children,
             child_containing_block,
+            style.text_align,
             &mut child_y,
             MarginStrut::default(),
             profile.collapse_first_child,
@@ -4225,7 +4245,13 @@ fn fragmented_inline_ascent(fragment: &Fragment) -> f32 {
 fn align_fragmented_inline_text(fragment: &mut Fragment, baseline_y: f32) {
     if let Some(text) = &fragment.text {
         let current_baseline = fragment.boxes.content_box.origin.y + text.baseline;
-        translate_fragment_y(fragment, baseline_y - current_baseline);
+        translate_fragment(
+            fragment,
+            Point {
+                x: 0.0,
+                y: baseline_y - current_baseline,
+            },
+        );
         return;
     }
     for child in &mut fragment.children {
@@ -4297,16 +4323,22 @@ fn inline_fragment_box_model(
     }
 }
 
-fn translate_fragment_y(fragment: &mut Fragment, delta: f32) {
-    fragment.boxes.margin_box.origin.y += delta;
-    fragment.boxes.border_box.origin.y += delta;
-    fragment.boxes.padding_box.origin.y += delta;
-    fragment.boxes.content_box.origin.y += delta;
+fn translate_fragment(fragment: &mut Fragment, delta: Point) {
+    for rect in [
+        &mut fragment.boxes.margin_box,
+        &mut fragment.boxes.border_box,
+        &mut fragment.boxes.padding_box,
+        &mut fragment.boxes.content_box,
+    ] {
+        rect.origin.x += delta.x;
+        rect.origin.y += delta.y;
+    }
     if let Some(line_box) = &mut fragment.line_box {
-        line_box.rect.origin.y += delta;
+        line_box.rect.origin.x += delta.x;
+        line_box.rect.origin.y += delta.y;
     }
     for child in &mut fragment.children {
-        translate_fragment_y(child, delta);
+        translate_fragment(child, delta);
     }
 }
 

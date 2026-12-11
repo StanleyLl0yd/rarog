@@ -551,6 +551,8 @@ Each line of a supported fragmented inline stream aligns its nested text to the 
 
 The cascade inherits numeric `font-weight` and resolves relative weights against the parent. Paint matches each weight to a bundled regular or bold DejaVu Sans Mono face with the corresponding DejaVu Sans fallback. Weight alone keeps the existing line geometry. Retained style updates propagate it to descendant text, and glyph face identity makes the new outlines participate in damage.
 
+Normal flow supports the physical `text-align` values `left`, `center` and `right`. Layout distributes the available horizontal space after it wraps each line, translating its inline fragments, descendants and text ranges' line rectangles together. An alignment cascade change rebuilds layout so inherited alignment and line geometry are recomputed together.
+
 Damage is computed by comparing previous and current display lists by item ID:
 
 - unchanged item and command → no damage;
