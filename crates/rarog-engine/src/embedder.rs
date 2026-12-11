@@ -2187,18 +2187,140 @@ mod tests {
     }
 
     fn html_navigation_response(url: &str, body: &str) -> FetchResponse {
+        navigation_response(url, &["text/html; charset=utf-8"], body.as_bytes())
+    }
+
+    fn navigation_response(url: &str, content_types: &[&str], body: &[u8]) -> FetchResponse {
         let mut headers = rarog_fetch::HeaderList::default();
-        headers
-            .append("Content-Type", "text/html; charset=utf-8")
-            .unwrap();
+        for &value in content_types {
+            headers.append("Content-Type", value).unwrap();
+        }
         FetchResponse::try_new(
             Some(WebUrl::parse(url).unwrap()),
             200,
             headers,
-            body.as_bytes().to_vec(),
+            body.to_vec(),
             1024 * 1024,
         )
         .unwrap()
+    }
+
+    fn deliver_document(
+        view: &mut View,
+        url: &str,
+        response: FetchResponse,
+    ) -> NavigationCompletion {
+        let NavigationStartOutcome::Started(start) =
+            view.begin_navigation(NavigationRequest::new(url)).unwrap()
+        else {
+            panic!("expected a network request");
+        };
+        view.complete_navigation(start.transport().navigation(), response)
+    }
+
+    #[test]
+    fn network_html_encoding_renders_utf8_from_meta_bom_or_transport() {
+        let engine = Engine::builder().build().unwrap();
+        let mut view = engine.create_view(ViewOptions::default()).unwrap();
+        let options = RenderOptions {
+            viewport: Size {
+                width: 144.0,
+                height: 48.0,
+            },
+            background: Color::WHITE,
+        };
+        let expected = crate::render_html("<!doctype html><p>Привет</p>", options)
+            .unwrap()
+            .framebuffer
+            .to_rgba8();
+        let url = "https://example.test/guide";
+        for (content_type, prefix) in [
+            ("text/html", "<!doctype html><meta charset=UTF8>"),
+            (
+                "text/html",
+                "<!doctype html><meta content='text/html; charset=unicode-1-1-utf-8' http-equiv=Content-Type>",
+            ),
+            ("text/html; charset=windows-1252", "\u{feff}<!doctype html>"),
+            (
+                "TEXT/HTML; note=\"a;b\"; charset=\"UTF-8\"",
+                "<!doctype html><meta charset=windows-1252>",
+            ),
+        ] {
+            let source = format!("{prefix}<p>Привет</p>");
+            let result = deliver_document(
+                &mut view,
+                url,
+                navigation_response(url, &[content_type], source.as_bytes()),
+            );
+            assert!(
+                matches!(result, NavigationCompletion::Committed(_)),
+                "{result:?}"
+            );
+            assert_eq!(
+                view.render(options.viewport)
+                    .unwrap()
+                    .framebuffer
+                    .to_rgba8(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn network_html_encoding_failure_preserves_the_committed_document() {
+        use NavigationErrorKind as Kind;
+        let engine = Engine::builder().build().unwrap();
+        let mut view = engine.create_view(ViewOptions::default()).unwrap();
+        let original = "https://example.test/original";
+        assert!(matches!(
+            deliver_document(
+                &mut view,
+                original,
+                html_navigation_response(original, "<p>Existing</p>")
+            ),
+            NavigationCompletion::Committed(_)
+        ));
+        let viewport = Size {
+            width: 144.0,
+            height: 48.0,
+        };
+        let expected = view.render(viewport).unwrap().framebuffer.stable_hash64();
+        let url = "https://example.test/replacement";
+        for (content_types, body, kind) in [
+            (
+                &["text/html", "text/html; charset=utf-8"][..],
+                &b"<meta charset=utf-8>"[..],
+                Kind::UnsupportedContentType,
+            ),
+            (
+                &["text/html; charset=utf-8; charset=windows-1252"],
+                b"<meta charset=utf-8>",
+                Kind::UnsupportedEncoding,
+            ),
+            (
+                &["text/html; note=\"a; charset=utf-8\""],
+                b"<!-- <meta charset=utf-8> -->",
+                Kind::UnsupportedEncoding,
+            ),
+            (
+                &["text/html"],
+                b"<meta charset=utf-8><p>\xff</p>",
+                Kind::InvalidDocumentEncoding,
+            ),
+        ] {
+            let response = navigation_response(url, content_types, body);
+            let NavigationCompletion::Failed(error) = deliver_document(&mut view, url, response)
+            else {
+                panic!("expected encoding rejection for {content_types:?}");
+            };
+            assert_eq!(error.kind(), kind);
+            assert_eq!(view.document_url().map(WebUrl::as_str), Some(original));
+            assert_eq!(view.pending_navigation(), None);
+            assert_eq!(
+                view.render(viewport).unwrap().framebuffer.stable_hash64(),
+                expected
+            );
+        }
     }
 
     #[test]

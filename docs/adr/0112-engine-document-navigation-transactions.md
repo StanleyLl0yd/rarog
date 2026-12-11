@@ -8,7 +8,7 @@ Rarog already owns canonical URL/origin primitives and the Fetch request/respons
 
 That workaround would move Web navigation semantics into the embedder, duplicate navigation identities, and create a path around Rarog-owned Fetch and Host capability boundaries. It would also make supersession and stale network completion depend on browser-product state rather than the engine transaction that owns the document commit.
 
-The HTML parser accepts Unicode text. The Fetch transport performs individual exchanges. Rarog owns navigation decisions and response decoding above that boundary.
+The HTML parser constructs documents from Unicode text. The engine owns response encoding selection and validation, with the parser providing a bounded probe for an in-document declaration.
 
 ## Decision
 
