@@ -8,7 +8,7 @@ Rarog already owns canonical URL/origin primitives and the Fetch request/respons
 
 That workaround would move Web navigation semantics into the embedder, duplicate navigation identities, and create a path around Rarog-owned Fetch and Host capability boundaries. It would also make supersession and stale network completion depend on browser-product state rather than the engine transaction that owns the document commit.
 
-The HTML parser accepts Unicode text. The Fetch transport performs individual exchanges. Rarog owns navigation decisions and response decoding above that boundary.
+The HTML parser constructs documents from Unicode text. The engine owns response encoding selection and validation, with the parser providing a bounded probe for an in-document declaration.
 
 ## Decision
 
@@ -22,7 +22,7 @@ The embedder/Host maps that navigation identity to its authorized Host-owned net
 
 A matching `FetchResponse` is consumed only by the transaction's current exchange. The response URL must exactly match the fragment-free URL projected in the current `NetworkRequest`. `complete_navigation_exchange` can produce a follow-up transport request for 301, 302, 303, 307 or 308 on a top-level GET. It resolves a single `Location` against the current document target, inherits an omitted fragment, checks exact origin and Host policy, and rejects URL credentials, repeated transport URLs and chains longer than 20 redirects. Each exchange has its own identity within the navigation so a stale response or transport error cannot consume a later hop. `complete_navigation` retains the single-exchange API for embedders that reject redirects.
 
-The final exchange commits only bounded `text/html; charset=utf-8` responses whose bodies are valid UTF-8, with an optional UTF-8 BOM. The committed URL includes the final fragment and supplies the base for subresources. Informational responses, 204/205 no-document responses, rejected redirects, missing or unsupported media types, missing or non-UTF-8 charsets, invalid UTF-8 and oversized document bodies leave the current document available. HTML byte encoding sniffing remains engine-owned follow-up work.
+The final exchange commits bounded `text/html` responses that identify UTF-8 by a BOM, an HTTP charset label, or a parser-recognized declaration within the first 1,024 bytes, in that order. The selected UTF-8 decoder validates the full original response before commit. The committed URL includes the final fragment and supplies the base for subresources. Informational responses, 204/205 no-document responses, rejected redirects, unsupported or ambiguous media and encoding declarations, invalid bytes and oversized bodies leave the current document available. Other encodings and the full HTML encoding algorithm remain follow-up work.
 
 On the initial frame of a committed network document, the View looks for the first matching ID in DOM tree order, then an HTML named anchor. It consults the raw fragment before its UTF-8 percent-decoded value. If the selected element has a layout box, the View uses the existing root scroll bounds to position the frame. Later viewport rebuilds keep the user's scroll position subject to those bounds. A local `load_html` base URL supplies no document fragment for this step. [HTML fragment selection](https://html.spec.whatwg.org/multipage/browsing-the-web.html#the-indicated-part-of-the-document)
 
