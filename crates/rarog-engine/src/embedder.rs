@@ -32,6 +32,7 @@ mod activation;
 mod document_encoding;
 mod focus;
 mod forms;
+mod fragment_navigation;
 mod redirects;
 mod subresources;
 pub use forms::FormInputOutcome;
@@ -1364,6 +1365,25 @@ impl View {
             }
         }
 
+        if status == FrameStatus::Initial {
+            let session = self
+                .session
+                .as_ref()
+                .expect("initial render establishes a session");
+            let position = self.document_url().and_then(|url| {
+                fragment_navigation::initial_scroll_position(session, url, viewport.width)
+            });
+            if let Some(position) = position {
+                let tree = self
+                    .scroll_tree
+                    .as_mut()
+                    .expect("initial render establishes scrolling");
+                if let Some(damage) = tree.scroll_to(tree.root(), position)?.damage {
+                    self.pending_scroll_damage.rects.push(damage);
+                }
+            }
+        }
+
         self.reveal_keyboard_focus(viewport)?;
         let scroll_offset = self.root_scroll_offset();
         let viewport_translation = Point {
@@ -2179,6 +2199,53 @@ mod tests {
             1024 * 1024,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn network_fragment_positions_the_first_frame_without_reapplying_after_user_scroll() {
+        let engine = Engine::builder().build().unwrap();
+        let mut view = engine.create_view(ViewOptions::default()).unwrap();
+        let url = "https://example.test/guide#раздел";
+        let NavigationStartOutcome::Started(start) =
+            view.begin_navigation(NavigationRequest::new(url)).unwrap()
+        else {
+            panic!("expected a network request");
+        };
+        assert_eq!(
+            start.transport().request().url().as_str(),
+            "https://example.test/guide"
+        );
+        let source = "<div style='height:128px;background:#aa0000'></div><div id='раздел' style='height:36px;background:#2468ac'>Раздел</div><div style='height:150px'></div>";
+        let NavigationCompletion::Committed(commit) = view.complete_navigation(
+            start.transport().navigation(),
+            html_navigation_response("https://example.test/guide", source),
+        ) else {
+            panic!("expected a committed document");
+        };
+        assert_eq!(commit.url(), &WebUrl::parse(url).unwrap());
+
+        let viewport = Size {
+            width: 96.0,
+            height: 64.0,
+        };
+        let frame = view.render(viewport).unwrap();
+        assert_eq!(frame.status, FrameStatus::Initial);
+        assert_eq!(frame.viewport_translation, Point { x: 0.0, y: -136.0 });
+        assert_eq!(
+            &frame.framebuffer.to_rgba8()[40..44],
+            &[0x24, 0x68, 0xac, 255]
+        );
+
+        view.scroll_root_to(Point::default()).unwrap();
+        let frame = view
+            .render(Size {
+                width: 88.0,
+                ..viewport
+            })
+            .unwrap();
+        assert_eq!(frame.status, FrameStatus::ViewportRebuild);
+        assert_eq!(frame.viewport_translation, Point::default());
+        assert_eq!(view.document_url(), Some(commit.url()));
     }
 
     #[test]

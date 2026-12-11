@@ -51,7 +51,7 @@ R2 pins package `weedle2` 5.0.0 (imported as `weedle`) behind `rarog-webidl::Sta
 
 ### `url` 2.5.9 and `psl` 2.1.226
 
-`rarog-url` pins the patched `url` 2.5.9 and `psl` 2.1.226. Callers consume Rarog-owned URL, origin and site identity types. URL parsing and resolution have a dedicated fuzz target. The workspace and fuzz locks use the same Rust 1.85-compatible IDNA adapter and ICU releases.
+`rarog-url` pins the patched `url` 2.5.9 and `psl` 2.1.226. Callers consume Rarog-owned URL, origin and site identity types. URL parsing and resolution have a dedicated fuzz target. The workspace and fuzz locks use the same Rust 1.85-compatible IDNA adapter and ICU releases. Document fragment lookup uses `url`'s existing `percent-encoding` 2.3.2 dependency for UTF-8 decoding.
 
 ### `ureq` 3.5.2 and `png` 0.18.1
 
