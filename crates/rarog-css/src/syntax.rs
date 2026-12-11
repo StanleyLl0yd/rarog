@@ -4,6 +4,8 @@ use cssparser::{
     StyleSheetParser, Token, parse_important,
 };
 
+use super::{MAX_FONT_SIZE_PX, PropertyValue};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParsedDeclaration {
     pub name: String,
@@ -30,6 +32,31 @@ pub(crate) fn parse_declarations(input: &str) -> Vec<ParsedDeclaration> {
     let mut input_state = ParserInput::new(input);
     let mut input = Parser::new(&mut input_state);
     parse_declaration_body(&mut input)
+}
+
+pub(crate) fn parse_font_size(value: &str) -> Option<PropertyValue> {
+    let mut input = ParserInput::new(value);
+    let mut parser = Parser::new(&mut input);
+    let size = match parser.next().ok()? {
+        Token::Number { value: 0.0, .. } => PropertyValue::Length(0.0),
+        Token::Dimension { value, unit, .. } if unit.eq_ignore_ascii_case("px") => {
+            PropertyValue::Length(*value)
+        }
+        Token::Dimension { value, unit, .. } if unit.eq_ignore_ascii_case("pt") => {
+            PropertyValue::Length(*value * (96.0 / 72.0))
+        }
+        Token::Dimension { value, unit, .. } if unit.eq_ignore_ascii_case("em") => {
+            PropertyValue::FontSizeScale(*value)
+        }
+        Token::Percentage { unit_value, .. } => PropertyValue::FontSizeScale(*unit_value),
+        _ => return None,
+    };
+    parser.expect_exhausted().ok()?;
+    match size {
+        PropertyValue::Length(value) if (0.0..=MAX_FONT_SIZE_PX).contains(&value) => Some(size),
+        PropertyValue::FontSizeScale(value) if value.is_finite() && value >= 0.0 => Some(size),
+        _ => None,
+    }
 }
 
 struct StylesheetRuleParser;
@@ -159,6 +186,21 @@ fn parse_declaration_body<'i>(input: &mut Parser<'i, '_>) -> Vec<ParsedDeclarati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_size_requires_a_single_finite_supported_css_value() {
+        assert_eq!(parse_font_size("12PT"), Some(PropertyValue::Length(16.0)));
+        assert_eq!(
+            parse_font_size("/**/125%"),
+            Some(PropertyValue::FontSizeScale(1.25))
+        );
+        assert_eq!(parse_font_size("0"), Some(PropertyValue::Length(0.0)));
+        for value in [
+            "1 em", "2em 3px", "-12pt", "-50%", "1e1000em", "513px", "32",
+        ] {
+            assert_eq!(parse_font_size(value), None, "{value}");
+        }
+    }
 
     #[test]
     fn parser_respects_nested_css_syntax_boundaries() {
