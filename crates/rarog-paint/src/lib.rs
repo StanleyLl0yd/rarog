@@ -696,11 +696,14 @@ fn collect(
         }
         FragmentKind::Text => {
             let rect = fragment.boxes.content_box;
-            if let Some(run) = fragment
-                .text
-                .as_ref()
-                .and_then(|text| GlyphRun::shape(text, rect, fragment.style.font_size))
-            {
+            if let Some(run) = fragment.text.as_ref().and_then(|text| {
+                GlyphRun::shape(
+                    text,
+                    rect,
+                    fragment.style.font_size,
+                    fragment.style.font_weight,
+                )
+            }) {
                 list.push(
                     item_id(fragment, 0),
                     DisplayCommand::DrawText {

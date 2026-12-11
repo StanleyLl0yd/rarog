@@ -14,9 +14,12 @@ use zeno::{Command, Mask};
 
 const SHAPING_SIZE: f32 = 16.0;
 const MASK_TILE: u32 = 256;
-const FONT_DATA: [&[u8]; 2] = [
+const BOLD_FACE_START: usize = 2;
+const FONT_DATA: [&[u8]; 4] = [
     include_bytes!("../assets/DejaVuSansMono.ttf"),
     include_bytes!("../assets/DejaVuSans.ttf"),
+    include_bytes!("../assets/DejaVuSansMono-Bold.ttf"),
+    include_bytes!("../assets/DejaVuSans-Bold.ttf"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,6 +34,7 @@ struct Glyph {
 pub struct GlyphRun {
     glyphs: Box<[Glyph]>,
     font_size: f32,
+    first_face: usize,
     horizontal_scale: f32,
     layout_width: f32,
     layout_height: f32,
@@ -38,13 +42,19 @@ pub struct GlyphRun {
 
 struct DocumentShaper {
     backend: OpenTypeShapingBackend,
-    faces: [FontFace; 2],
+    faces: [FontFace; 4],
 }
 
 impl DocumentShaper {
     fn new() -> Option<Self> {
         let mut backend = OpenTypeShapingBackend::default();
-        let faces = [(0, "DejaVu Sans Mono"), (1, "DejaVu Sans")].map(|(id, name)| FontFace {
+        let faces = [
+            (0, "DejaVu Sans Mono"),
+            (1, "DejaVu Sans"),
+            (2, "DejaVu Sans Mono Bold"),
+            (3, "DejaVu Sans Bold"),
+        ]
+        .map(|(id, name)| FontFace {
             id: FontFaceId::new(id),
             family: FontFamily(name.into()),
             coverage: FontCoverage::LastResort,
@@ -63,10 +73,10 @@ impl DocumentShaper {
         Some(Self { backend, faces })
     }
 
-    fn shape(&self, text: &str) -> Option<Vec<ShapedRun>> {
+    fn shape(&self, text: &str, first_face: usize) -> Option<Vec<ShapedRun>> {
         let fonts = [
-            FontRef::new(FONT_DATA[0]).ok()?,
-            FontRef::new(FONT_DATA[1]).ok()?,
+            FontRef::new(FONT_DATA[first_face]).ok()?,
+            FontRef::new(FONT_DATA[first_face + 1]).ok()?,
         ];
         let charmaps = fonts.each_ref().map(|font| font.charmap());
         let characters = text.chars().collect::<Vec<_>>();
@@ -92,7 +102,7 @@ impl DocumentShaper {
                         .all(|character| charmap.map(character).is_some())
                 })
                 .unwrap_or(0);
-            let face = self.faces[face].id;
+            let face = self.faces[first_face + face].id;
             if let Some(last) = fonts.last_mut().filter(|last| last.face == face) {
                 last.range.end = range.end;
             } else {
@@ -130,7 +140,12 @@ impl DocumentShaper {
 }
 
 impl GlyphRun {
-    pub(super) fn shape(fragment: &FragmentText, rect: Rect, font_size: f32) -> Option<Arc<Self>> {
+    pub(super) fn shape(
+        fragment: &FragmentText,
+        rect: Rect,
+        font_size: f32,
+        font_weight: f32,
+    ) -> Option<Arc<Self>> {
         if !(font_size > 0.0 && rect.size.width > 0.0 && rect.size.height > 0.0) {
             return None;
         }
@@ -140,12 +155,18 @@ impl GlyphRun {
         if text.chars().all(char::is_whitespace) {
             return None;
         }
-        // The shared data contains two immutable bundled fonts and no document state.
+        // With faces at 400 and 700, CSS matches requests above 500 to the bold face.
+        let first_face = if font_weight > 500.0 {
+            BOLD_FACE_START
+        } else {
+            0
+        };
+        // The shared data contains immutable bundled fonts and no document state.
         static SHAPER: OnceLock<Option<DocumentShaper>> = OnceLock::new();
         let shaped = SHAPER
             .get_or_init(DocumentShaper::new)
             .as_ref()?
-            .shape(text)?;
+            .shape(text, first_face)?;
         let advance: f32 = shaped.iter().map(|run| run.advance).sum();
         if !advance.is_finite() || advance <= 0.0 {
             return None;
@@ -188,6 +209,7 @@ impl GlyphRun {
         Some(Arc::new(Self {
             glyphs: glyphs.into_boxed_slice(),
             font_size,
+            first_face,
             horizontal_scale: x_scale / y_scale,
             layout_width: rect.size.width,
             layout_height: rect.size.height,
@@ -207,8 +229,11 @@ impl GlyphRun {
         surface: (u32, u32),
         mut visit: impl FnMut(u32, u32, usize, &[u8]) -> bool,
     ) -> bool {
-        let (Ok(primary), Ok(fallback)) = (FontRef::new(FONT_DATA[0]), FontRef::new(FONT_DATA[1]))
-        else {
+        let first_face = self.first_face;
+        let (Ok(primary), Ok(fallback)) = (
+            FontRef::new(FONT_DATA[first_face]),
+            FontRef::new(FONT_DATA[first_face + 1]),
+        ) else {
             return false;
         };
         let scale_x = destination.size.width / self.layout_width;
@@ -223,7 +248,7 @@ impl GlyphRun {
             .map(|font| font.glyph_metrics(size, location));
 
         for glyph in &self.glyphs {
-            let face = usize::from(glyph.face.value());
+            let face = usize::from(glyph.face.value()) - first_face;
             let id = GlyphId::new(glyph.id);
             let Some(bounds) = metrics[face].bounds(id) else {
                 continue;
@@ -364,29 +389,34 @@ mod tests {
 
     #[test]
     fn document_fallback_shapes_a_glyph_absent_from_the_primary_font() {
-        let primary = FontRef::new(FONT_DATA[0]).unwrap();
-        assert!(primary.charmap().map('😀').is_none());
-        let fallback = FontRef::new(FONT_DATA[1]).unwrap();
-        let expected = fallback.charmap().map('😀').unwrap().to_u32();
-        for value in ["A😀Я", "A😀\u{fe0f}Я"] {
-            let run = GlyphRun::shape(
-                &FragmentText {
-                    value: value.into(),
-                    advance: 24.0,
-                    baseline: 14.0,
-                },
-                Rect::new(0.0, 0.0, 24.0, 18.0),
-                16.0,
-            )
-            .unwrap();
-            let ids = run
-                .snapshot()
-                .map(|(face, id, _)| (face, id))
-                .collect::<Vec<_>>();
-            assert!(
-                matches!(ids.as_slice(), [(0, latin), middle @ .., (0, cyrillic)]
-                if *latin != 0 && middle.contains(&(1, expected)) && *cyrillic != 0)
-            );
+        for (weight, primary_id) in [(500.0, 0u16), (501.0, 2)] {
+            let primary = FontRef::new(FONT_DATA[usize::from(primary_id)]).unwrap();
+            assert!(primary.charmap().map('😀').is_none());
+            let fallback_id = primary_id + 1;
+            let fallback = FontRef::new(FONT_DATA[usize::from(fallback_id)]).unwrap();
+            let expected = fallback.charmap().map('😀').unwrap().to_u32();
+            for value in ["A😀Я", "A😀\u{fe0f}Я"] {
+                let run = GlyphRun::shape(
+                    &FragmentText {
+                        value: value.into(),
+                        advance: 24.0,
+                        baseline: 14.0,
+                    },
+                    Rect::new(0.0, 0.0, 24.0, 18.0),
+                    16.0,
+                    weight,
+                )
+                .unwrap();
+                let ids = run
+                    .snapshot()
+                    .map(|(face, id, _)| (face, id))
+                    .collect::<Vec<_>>();
+                assert!(
+                    matches!(ids.as_slice(), [(first, latin), middle @ .., (last, cyrillic)]
+                    if *first == primary_id && *last == primary_id
+                        && *latin != 0 && middle.contains(&(fallback_id, expected)) && *cyrillic != 0)
+                );
+            }
         }
     }
 }

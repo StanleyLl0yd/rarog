@@ -223,6 +223,7 @@ pub struct ComputedStyle {
     pub padding: EdgeSizes,
     pub color: Color,
     pub font_size: f32,
+    pub font_weight: f32,
     pub background: Color,
     pub border_color: Color,
     pub display_none: bool,
@@ -266,6 +267,7 @@ impl Default for ComputedStyle {
             padding: EdgeSizes::ZERO,
             color: Color::BLACK,
             font_size: 16.0,
+            font_weight: 400.0,
             background: Color::TRANSPARENT,
             border_color: Color::TRANSPARENT,
             display_none: false,
@@ -476,6 +478,7 @@ pub enum PropertyId {
     PaddingLeft,
     Color,
     FontSize,
+    FontWeight,
     BackgroundColor,
     BorderColor,
     Display,
@@ -532,6 +535,8 @@ pub enum CssWideKeyword {
 pub enum PropertyValue {
     Length(f32),
     FontSizeScale(f32),
+    Bolder,
+    Lighter,
     Auto,
     NoneKeyword,
     Color(Color),
@@ -622,7 +627,9 @@ impl StyleSet {
         let mut set = Self::default();
         set.stylesheets.push(Stylesheet::parse(
             StyleSource::user_agent(),
-            "body { margin: 8px; background-color: white; }
+            "b, strong { font-weight: bolder; }
+             h1, h2, h3, h4, h5, h6 { font-weight: bold; }
+             body { margin: 8px; background-color: white; }
              area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp,
              script, style, template, title { display: none; }
              a, abbr, b, cite, code, em, i, kbd, samp, small, span, strong, var { display: inline; }
@@ -831,6 +838,7 @@ fn inherited_style(parent_style: Option<ComputedStyle>) -> ComputedStyle {
         style.color = parent.color;
         style.white_space = parent.white_space;
         style.font_size = parent.font_size;
+        style.font_weight = parent.font_weight;
     }
     style
 }
@@ -927,7 +935,7 @@ fn apply_css_wide(
 fn is_inherited_property(property: PropertyId) -> bool {
     matches!(
         property,
-        PropertyId::Color | PropertyId::FontSize | PropertyId::WhiteSpace
+        PropertyId::Color | PropertyId::FontSize | PropertyId::FontWeight | PropertyId::WhiteSpace
     )
 }
 
@@ -969,6 +977,7 @@ fn copy_property_from_style(
         PropertyId::PaddingLeft => style.padding.left = source.padding.left,
         PropertyId::Color => style.color = source.color,
         PropertyId::FontSize => style.font_size = source.font_size,
+        PropertyId::FontWeight => style.font_weight = source.font_weight,
         PropertyId::BackgroundColor => style.background = source.background,
         PropertyId::BorderColor => style.border_color = source.border_color,
         PropertyId::Display => {
@@ -1058,6 +1067,22 @@ fn apply_property_value(style: &mut ComputedStyle, property: PropertyId, value: 
         (PropertyId::FontSize, PropertyValue::FontSizeScale(scale)) => {
             // Until this declaration is applied, font_size is inherited from the parent.
             style.font_size = (style.font_size * scale).min(MAX_FONT_SIZE_PX);
+        }
+        (PropertyId::FontWeight, PropertyValue::Number(weight)) => style.font_weight = weight,
+        (PropertyId::FontWeight, PropertyValue::Bolder) => {
+            style.font_weight = match style.font_weight {
+                weight if weight < 350.0 => 400.0,
+                weight if weight < 550.0 => 700.0,
+                weight => weight.max(900.0),
+            }
+        }
+        (PropertyId::FontWeight, PropertyValue::Lighter) => {
+            style.font_weight = match style.font_weight {
+                weight if weight < 350.0 => weight.min(100.0),
+                weight if weight < 550.0 => 100.0,
+                weight if weight < 750.0 => 400.0,
+                _ => 700.0,
+            }
         }
         (PropertyId::BackgroundColor, PropertyValue::Color(color)) => style.background = color,
         (PropertyId::BorderColor, PropertyValue::Color(color)) => style.border_color = color,
@@ -1271,6 +1296,15 @@ fn append_property(output: &mut Vec<Declaration>, name: &str, value: &str, impor
             if let Some(value) = syntax::parse_font_size(value) {
                 output.push(Declaration {
                     property: PropertyId::FontSize,
+                    value,
+                    important,
+                });
+            }
+        }
+        "font-weight" => {
+            if let Some(value) = syntax::parse_font_weight(value) {
+                output.push(Declaration {
+                    property: PropertyId::FontWeight,
                     value,
                     important,
                 });
@@ -1630,6 +1664,7 @@ fn push_css_wide(
         "border-left-width" => &[PropertyId::BorderLeftWidth],
         "color" => &[PropertyId::Color],
         "font-size" => &[PropertyId::FontSize],
+        "font-weight" => &[PropertyId::FontWeight],
         "background" | "background-color" => &[PropertyId::BackgroundColor],
         "border-color" => &[PropertyId::BorderColor],
         "display" => &[PropertyId::Display],
@@ -2452,6 +2487,33 @@ mod tests {
             computed_style(&document, child, &styles).font_size,
             MAX_FONT_SIZE_PX
         );
+    }
+
+    #[test]
+    fn font_weight_cascades_and_resolves_relative_and_css_wide_values() {
+        let (mut document, parent) =
+            document_with_element("div", &[("style", "font-weight: 537.5")]);
+        let child = document
+            .append_new(parent, NodeKind::Element(ElementData::html("strong")))
+            .unwrap();
+        let styles = StyleSet::for_document(&document);
+        assert_eq!(computed_style(&document, child, &styles).font_weight, 700.0);
+        for (declaration, expected) in [
+            ("font-weight: inherit", 537.5),
+            ("font-weight: unset", 537.5),
+            ("font-weight: initial", 400.0),
+            ("font-weight: lighter", 100.0),
+            ("font-weight: 800; font-weight: 1001", 800.0),
+            ("font-weight: bold; font-weight: 10px", 700.0),
+            ("font-weight: normal; font-weight: 500 700", 400.0),
+        ] {
+            document.set_attribute(child, "style", declaration).unwrap();
+            assert_eq!(
+                computed_style(&document, child, &styles).font_weight,
+                expected,
+                "{declaration}",
+            );
+        }
     }
 
     #[test]
