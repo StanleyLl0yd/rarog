@@ -866,8 +866,8 @@ mod tests {
             Reply {
                 path: "/catalog/index.html",
                 status: "200 OK",
-                headers: "Content-Type: text/html; charset=utf-8",
-                body: b"<base href=/shop/><link rel=stylesheet href=old.css><a id=details href=item.html?sku=42#details>Details</a>",
+                headers: "Content-Type: text/html",
+                body: b"\xef\xbb\xbf<base href=/shop/><link rel=stylesheet href=old.css><a id=details href=item.html?sku=42#details>Details</a>",
             },
             Reply {
                 path: "/shop/old.css",
@@ -878,8 +878,8 @@ mod tests {
             Reply {
                 path: "/shop/item.html?sku=42",
                 status: "200 OK",
-                headers: "Content-Type: text/html; charset=utf-8",
-                body: b"<link rel=stylesheet href=item.css><p id=details>Item</p><img src=item.png>",
+                headers: "Content-Type: text/html",
+                body: b"<meta charset=utf-8><link rel=stylesheet href=item.css><p id=details>Cr\xc3\xa8me</p><img src=item.png>",
             },
             Reply {
                 path: "/shop/item.css",
