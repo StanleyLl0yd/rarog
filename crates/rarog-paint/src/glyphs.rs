@@ -7,6 +7,7 @@ use rarog_layout::{
 use rarog_text_opentype::OpenTypeShapingBackend;
 use rarog_types::{Color, Point, Rect};
 use skrifa::instance::{LocationRef, Size};
+use skrifa::metrics::GlyphMetrics;
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::sync::{Arc, OnceLock};
@@ -38,6 +39,7 @@ pub struct GlyphRun {
     horizontal_scale: f32,
     layout_width: f32,
     layout_height: f32,
+    local_paint_bounds: Rect,
 }
 
 struct DocumentShaper {
@@ -73,11 +75,12 @@ impl DocumentShaper {
         Some(Self { backend, faces })
     }
 
-    fn shape(&self, text: &str, first_face: usize) -> Option<Vec<ShapedRun>> {
-        let fonts = [
-            FontRef::new(FONT_DATA[first_face]).ok()?,
-            FontRef::new(FONT_DATA[first_face + 1]).ok()?,
-        ];
+    fn shape(
+        &self,
+        text: &str,
+        first_face: usize,
+        fonts: &[FontRef<'_>; 2],
+    ) -> Option<Vec<ShapedRun>> {
         let charmaps = fonts.each_ref().map(|font| font.charmap());
         let characters = text.chars().collect::<Vec<_>>();
         let boundaries = grapheme_boundaries(text);
@@ -161,12 +164,16 @@ impl GlyphRun {
         } else {
             0
         };
+        let fonts = [
+            FontRef::new(FONT_DATA[first_face]).ok()?,
+            FontRef::new(FONT_DATA[first_face + 1]).ok()?,
+        ];
         // The shared data contains immutable bundled fonts and no document state.
         static SHAPER: OnceLock<Option<DocumentShaper>> = OnceLock::new();
         let shaped = SHAPER
             .get_or_init(DocumentShaper::new)
             .as_ref()?
-            .shape(text, first_face)?;
+            .shape(text, first_face, &fonts)?;
         let advance: f32 = shaped.iter().map(|run| run.advance).sum();
         if !advance.is_finite() || advance <= 0.0 {
             return None;
@@ -175,6 +182,7 @@ impl GlyphRun {
         // horizontal scale for shaped advances, offsets and the font outlines.
         let x_scale = fragment.advance / advance;
         let y_scale = font_size / SHAPING_SIZE;
+        let horizontal_scale = x_scale / y_scale;
         let mut glyphs = Vec::new();
         let mut pen = 0.0;
         for visual in visual_bidi_runs(text) {
@@ -206,14 +214,45 @@ impl GlyphRun {
                 runs.iter().for_each(&mut append);
             }
         }
+        // Layout uses advances, which exclude ink that overhangs the cells.
+        let metrics = fonts
+            .each_ref()
+            .map(|font| font.glyph_metrics(Size::new(font_size), LocationRef::default()));
+        let local_paint_bounds = glyphs
+            .iter()
+            .filter_map(|glyph| {
+                glyph_bounds(
+                    &metrics[usize::from(glyph.face.value()) - first_face],
+                    GlyphId::new(glyph.id),
+                    glyph.position,
+                    horizontal_scale,
+                )
+            })
+            .fold(
+                Rect::new(0.0, 0.0, rect.size.width, rect.size.height),
+                union_bounds,
+            );
         Some(Arc::new(Self {
             glyphs: glyphs.into_boxed_slice(),
             font_size,
             first_face,
-            horizontal_scale: x_scale / y_scale,
+            horizontal_scale,
             layout_width: rect.size.width,
             layout_height: rect.size.height,
+            local_paint_bounds,
         }))
+    }
+
+    pub(super) fn paint_bounds(&self, destination: Rect) -> Rect {
+        let bounds = self.local_paint_bounds;
+        let scale_x = destination.size.width / self.layout_width;
+        let scale_y = destination.size.height / self.layout_height;
+        Rect::new(
+            destination.origin.x + bounds.origin.x * scale_x,
+            destination.origin.y + bounds.origin.y * scale_y,
+            bounds.size.width * scale_x,
+            bounds.size.height * scale_y,
+        )
     }
 
     pub(super) fn snapshot(&self) -> impl Iterator<Item = (u16, u32, Point)> + '_ {
@@ -250,18 +289,11 @@ impl GlyphRun {
         for glyph in &self.glyphs {
             let face = usize::from(glyph.face.value()) - first_face;
             let id = GlyphId::new(glyph.id);
-            let Some(bounds) = metrics[face].bounds(id) else {
-                continue;
-            };
             let x = destination.origin.x + glyph.position.x * scale_x;
             let y = destination.origin.y + glyph.position.y * scale_y;
-            let rect = Rect::new(
-                x + bounds.x_min * outline_x,
-                y - bounds.y_max,
-                (bounds.x_max - bounds.x_min) * outline_x,
-                bounds.y_max - bounds.y_min,
-            );
-            let Some(rect) = intersection(clipped, rect) else {
+            let Some(rect) = glyph_bounds(&metrics[face], id, Point { x, y }, outline_x)
+                .and_then(|rect| intersection(clipped, rect))
+            else {
                 continue;
             };
             let Some(outline) = outlines[face].get(id) else {
@@ -310,6 +342,29 @@ impl GlyphRun {
                     .any(|&coverage| coverage_alpha(coverage, alpha) != 0)
             })
     }
+}
+
+fn glyph_bounds(
+    metrics: &GlyphMetrics<'_>,
+    id: GlyphId,
+    position: Point,
+    outline_x: f32,
+) -> Option<Rect> {
+    let bounds = metrics.bounds(id)?;
+    Some(Rect::new(
+        position.x + bounds.x_min * outline_x,
+        position.y - bounds.y_max,
+        (bounds.x_max - bounds.x_min) * outline_x,
+        bounds.y_max - bounds.y_min,
+    ))
+}
+
+fn union_bounds(a: Rect, b: Rect) -> Rect {
+    let left = a.origin.x.min(b.origin.x);
+    let top = a.origin.y.min(b.origin.y);
+    let right = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+    let bottom = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+    Rect::new(left, top, right - left, bottom - top)
 }
 
 fn coverage_alpha(coverage: u8, alpha: u8) -> u8 {
