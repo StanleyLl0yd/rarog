@@ -183,8 +183,8 @@ pub enum DisplayCommand {
 impl DisplayCommand {
     pub fn bounds(&self) -> Option<Rect> {
         match *self {
+            Self::DrawText { rect, ref run, .. } => Some(run.paint_bounds(rect)),
             Self::FillRect { rect, .. }
-            | Self::DrawText { rect, .. }
             | Self::DrawImage { rect, .. }
             | Self::PushClip { rect } => Some(rect),
             Self::PopClip
@@ -199,8 +199,10 @@ impl DisplayCommand {
 
     fn has_finite_geometry(&self) -> bool {
         match *self {
+            Self::DrawText { rect, ref run, .. } => {
+                rect_is_finite(rect) && rect_is_finite(run.paint_bounds(rect))
+            }
             Self::FillRect { rect, .. }
-            | Self::DrawText { rect, .. }
             | Self::DrawImage { rect, .. }
             | Self::PushClip { rect } => rect_is_finite(rect),
             Self::PushTransform { transform } => transform.is_finite(),
@@ -387,8 +389,16 @@ impl DisplayList {
                     }
                     transforms.pop();
                 }
+                DisplayCommand::DrawText { rect, ref run, .. } => {
+                    let current = *transforms.last().unwrap_or(&Transform2D::IDENTITY);
+                    let destination = transform_rect(rect, current);
+                    if !rect_is_finite(destination)
+                        || !rect_is_finite(run.paint_bounds(destination))
+                    {
+                        return false;
+                    }
+                }
                 DisplayCommand::FillRect { rect, .. }
-                | DisplayCommand::DrawText { rect, .. }
                 | DisplayCommand::DrawImage { rect, .. }
                 | DisplayCommand::PushClip { rect } => {
                     let current = *transforms.last().unwrap_or(&Transform2D::IDENTITY);
@@ -869,9 +879,10 @@ fn visit_effective_paint(
                     transform_rect(rect, *transforms.last().expect("transform state")),
                     translation,
                 );
+                let paint_bounds = run.paint_bounds(destination);
                 let bounds = match *clips.last().expect("clip state") {
-                    Some(clip) => intersection(destination, clip),
-                    None => Some(destination),
+                    Some(clip) => intersection(paint_bounds, clip),
+                    None => Some(paint_bounds),
                 };
                 let color = apply_opacity(color, *opacities.last().expect("opacity state"));
                 visit(
