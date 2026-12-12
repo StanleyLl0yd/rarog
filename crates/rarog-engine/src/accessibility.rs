@@ -1,4 +1,4 @@
-use super::{IncrementalMode, IncrementalReport, RenderError, RenderSession};
+use super::{ControlPresentation, IncrementalMode, IncrementalReport, RenderError, RenderSession};
 use rarog_accessibility::{
     AccessibilityAction, AccessibilityActionError, AccessibilityActionExecutor,
     AccessibilityActionResult, AccessibilityEvent, AccessibilityInvalidation, AccessibilityNodeId,
@@ -194,16 +194,31 @@ impl RenderSession {
     }
 
     pub fn resize(&mut self, viewport: Size) -> Result<(), RenderError> {
-        self.resize_render_state(viewport)?;
+        self.resize_with_controls(viewport, self.controls.clone())
+    }
+
+    pub(crate) fn resize_with_controls(
+        &mut self,
+        viewport: Size,
+        controls: ControlPresentation,
+    ) -> Result<(), RenderError> {
+        self.resize_render_state_with_controls(viewport, controls)?;
         self.accessibility
             .note_resize(&self.document, &self.layout.fragments);
         Ok(())
     }
 
     pub fn update(&mut self) -> Result<IncrementalReport, RenderError> {
+        self.update_with_controls(self.controls.clone())
+    }
+
+    pub(crate) fn update_with_controls(
+        &mut self,
+        controls: ControlPresentation,
+    ) -> Result<IncrementalReport, RenderError> {
         let invalidation =
             accessibility_invalidation_since(&self.document, self.dirty.through_generation());
-        let report = self.update_render_state()?;
+        let report = self.update_render_state(controls)?;
         self.accessibility.note_update(
             &self.document,
             &self.layout.fragments,

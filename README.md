@@ -155,9 +155,39 @@ The first reference browser, **Zorya Browser**, is also planned for Windows firs
 - `rarog-platform-windows` — safe Windows-specific font, input, IME, clipboard, Site/Storage process lifecycle, media and UI Automation accessibility adapters
 - `rarog-platform-windows-native` — isolated low-level Win32 process creation/mitigation/Job Object and native adapter boundary
 - `rarog-engine` — rendering, persistent incremental session, accessibility derivation, event-loop bridge, observability and embedder boundary
-- `rarog-shell` — minimal CLI test shell
+- `rarog-shell` — CLI test shell and Windows GPU window
 
 See `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, the milestone backlog/exit documents under `docs/`, and `docs/adr/`.
+
+## Render a network document
+
+```sh
+cargo run --locked -p rarog-shell -- --url https://example.com/ rarog.ppm
+```
+
+The CLI accepts UTF-8 HTML declared by the server, eligible same-origin stylesheets and static PNG images. It reports how many discovered subresources rendered. HTTPS uses the platform trust store. Top-level GET navigation follows up to 20 same-origin redirects through the engine and Host. The shell uses a bounded response reader and decoder.
+
+Pass `--follow LINK_ID` after the URL or output path to follow one same-origin HTML link by its `id` and write the destination frame. For example, on a controlled fixture with `<a id="details" href="details.html">`, use `--url URL destination.ppm --follow details`.
+
+Pass `--click X Y` to select the same-origin link owning the topmost painted pixel at viewport coordinates `X Y`. Render the source page first to locate the link in the frame, then pass the coordinates to write the destination frame.
+
+For a simple same-origin GET form, pass `--submit FIELD_ID TEXT X Y`. The engine uses `TEXT` for the text input with that HTML `id` and activates the painted submit button at viewport coordinates `X Y`. The output is the result page's frame.
+
+Use `--edit TEXT X Y` to focus the painted text input at `X Y`, append `TEXT` to its current value and write the source frame with the edited value and caret. Use `--enter TEXT X Y` to submit the same edit with Enter and write the same-origin GET result.
+
+Both modes accept editing steps after the coordinates. Use `ArrowLeft` and `ArrowRight` to move the caret, `Shift+ArrowLeft` and `Shift+ArrowRight` to extend the highlight, `Backspace` to delete, and `Text=TEXT` to commit more text. For example, `--edit 'abc' 10 8 ArrowLeft Shift+ArrowLeft Text=x` selects `b` and replaces it with `x`.
+
+Use `Click=X,Y` to place the caret and `Drag=X1,Y1,X2,Y2` to select text using viewport coordinates from the field's rendered frame.
+
+On Windows, open a network document in the GPU window with `cargo run --locked -p rarog-shell --bin rarog-window -- --url URL`. Use Tab and Shift+Tab to move the visible focus among links and supported form controls. Edit the focused text field and press Enter to follow a link or submit a supported same-origin GET form. Mouse navigation and editing are also available. The window accepts a local HTML file path.
+
+For controlled script qualification on Windows, build with the same attested SpiderMonkey archive policy as CI. `--deferred-script` runs one eligible same-origin external classic `defer` script after the ordinary resources. The script can update `document.documentElement.className`. Script evaluation is disabled by default.
+
+```powershell
+$env:MOZJS_ARCHIVE = 'https://github.com/servo/mozjs/releases'
+$env:MOZJS_ATTESTATION = 'strict'
+cargo run --locked -p rarog-shell --features spidermonkey-qualification --bin rarog-window -- --url URL --deferred-script
+```
 
 ## Development checks
 
@@ -187,6 +217,6 @@ Rarog is dual-licensed under **Apache-2.0 OR MIT**, at your option. See `LICENSE
 
 ## Project status
 
-**R0 — Ember, R1 — Flame, R2 — Flight, R3 — Wings, R4 — Sky and R5 — Web are complete. R6 — Compat is in progress.** R6 starts with deterministic compatibility-evidence tooling and will add measured WPT, real-Web, profile, WebDriver/BiDi and Windows real-machine evidence incrementally. The current R6 tooling foundation is not itself a compatibility claim. Rarog remains experimental and does not claim browser readiness, AppContainer isolation or Chromium-equivalent sandbox maturity.
+**R0 — Ember through R5 — Web are complete. R6 — Compat is in progress.** The historical evidence covers a five-file WPT selection and one live document. The next product objective is Technical Preview: a runnable, host-neutral embedding example with bounded document loading, resources, scripting, navigation and input, backed by measured compatibility and documented limitations. The current R6 implementation batch is tracked in [#357](https://github.com/StanleyLl0yd/rarog/pull/357); its capabilities must not be attributed to protected main before integration. See the [development strategy](docs/DEVELOPMENT_STRATEGY.md) for priorities. Technical Preview does not replace the mandatory R6 exit criteria. See the [release criteria](docs/ROADMAP.md#engine-release-acceptance) and [active backlog](docs/R6-BACKLOG.md) for scope and verification. Rarog remains experimental and has no published release.
 
 Created by **Stanley Lloyd**. Contributions are welcome; see `CONTRIBUTING.md`.

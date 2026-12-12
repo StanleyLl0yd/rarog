@@ -1,21 +1,16 @@
-mod document_encoding;
-mod fragment_navigation;
-
 use super::{
-    DEFAULT_MAX_CSS_RULES, DEFAULT_MAX_DISPLAY_COMMANDS, DEFAULT_MAX_DOM_DEPTH,
-    DEFAULT_MAX_DOM_NODES, DEFAULT_MAX_FRAGMENTS, DEFAULT_MAX_TEXT_SCALARS, ImageDecodeCompletion,
-    IncrementalReport, RenderError, RenderLimits, RenderObservability, RenderOptions,
-    RenderSession, validate_viewport_size,
+    ControlPresentation, DEFAULT_MAX_CSS_RULES, DEFAULT_MAX_DISPLAY_COMMANDS,
+    DEFAULT_MAX_DOM_DEPTH, DEFAULT_MAX_DOM_NODES, DEFAULT_MAX_FRAGMENTS, DEFAULT_MAX_TEXT_SCALARS,
+    ImageDecodeCompletion, IncrementalReport, RenderError, RenderLimits, RenderObservability,
+    RenderOptions, RenderSession, validate_viewport_size,
 };
 use rarog_compositor::{
     DisplayListRevision, FrameCause, FrameDecision, FramePlanner, FramePlannerError,
     FrameRequestId, FrameRequestReasons, FrameScheduler, FrameSchedulerError,
     ScheduledFrameRequest, SurfaceSize,
 };
-use rarog_fetch::{
-    CredentialsMode, FetchLimits, FetchRequest, FetchResponse, NetworkRequest, RedirectMode,
-    RequestDestination as FetchRequestDestination, RequestMode,
-};
+use rarog_dom::{Document, ElementData, Namespace, NodeId, NodeKind};
+use rarog_fetch::{FetchLimits, FetchRequest, FetchResponse, NetworkRequest};
 use rarog_paint::{
     DamageRegion, DisplayList, Framebuffer, FramebufferError, MAX_FRAMEBUFFER_PIXELS,
 };
@@ -32,6 +27,17 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+
+mod activation;
+mod document_encoding;
+mod focus;
+mod forms;
+mod fragment_navigation;
+mod redirects;
+mod subresources;
+pub use forms::FormInputOutcome;
+use redirects::{document_fetch_request, validate_navigation_response_url};
+pub use subresources::{DocumentSubresource, DocumentSubresourceError, DocumentSubresourceId};
 
 pub const DEFAULT_MAX_DOCUMENT_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -129,13 +135,17 @@ impl NavigationId {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavigationTransportRequest {
-    navigation: NavigationId,
+    exchange: NavigationExchangeId,
     request: NetworkRequest,
 }
 
 impl NavigationTransportRequest {
     pub const fn navigation(&self) -> NavigationId {
-        self.navigation
+        self.exchange.navigation
+    }
+
+    pub const fn exchange(&self) -> NavigationExchangeId {
+        self.exchange
     }
 
     pub fn request(&self) -> &NetworkRequest {
@@ -143,8 +153,27 @@ impl NavigationTransportRequest {
     }
 
     pub fn into_parts(self) -> (NavigationId, NetworkRequest) {
-        (self.navigation, self.request)
+        (self.exchange.navigation, self.request)
     }
+}
+
+/// Identifies one exchange of an active navigation, including its initial request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NavigationExchangeId {
+    navigation: NavigationId,
+    hop: usize,
+}
+
+impl NavigationExchangeId {
+    pub const fn is_initial(self) -> bool {
+        self.hop == 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavigationProgress {
+    Complete(NavigationCompletion),
+    Follow(NavigationTransportRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,6 +213,10 @@ pub enum NavigationErrorKind {
     InformationalResponse,
     NoDocumentResponse,
     RedirectUnsupported,
+    InvalidRedirectLocation,
+    RedirectBlocked,
+    RedirectLoop,
+    RedirectLimitExceeded,
     UnsupportedContentType,
     UnsupportedEncoding,
     InvalidDocumentEncoding,
@@ -570,6 +603,10 @@ impl Engine {
             document_origin: None,
             next_navigation_id: 1,
             pending_navigation: None,
+            document_subresources: subresources::DocumentSubresources::default(),
+            form_text_input: None,
+            activation_press: None,
+            keyboard_focus: None,
             viewport: None,
             session: None,
             scroll_tree: None,
@@ -597,12 +634,24 @@ struct LoadedDocument {
     source: String,
     base_url: BaseUrl,
     document_url: Option<WebUrl>,
+    has_enforcing_csp_header: bool,
 }
 
 struct PendingNavigation {
     id: NavigationId,
     requested_url: WebUrl,
     fetch_request: FetchRequest,
+    user_initiated: bool,
+    visited: Vec<WebUrl>,
+}
+
+impl PendingNavigation {
+    fn exchange_id(&self) -> NavigationExchangeId {
+        NavigationExchangeId {
+            navigation: self.id,
+            hop: self.visited.len(),
+        }
+    }
 }
 
 pub struct View {
@@ -613,6 +662,10 @@ pub struct View {
     document_origin: Option<Origin>,
     next_navigation_id: u64,
     pending_navigation: Option<PendingNavigation>,
+    document_subresources: subresources::DocumentSubresources,
+    form_text_input: Option<forms::FormTextInput>,
+    activation_press: Option<activation::ActivationPress>,
+    keyboard_focus: Option<focus::KeyboardFocus>,
     viewport: Option<Size>,
     session: Option<RenderSession>,
     scroll_tree: Option<ScrollTree>,
@@ -713,6 +766,7 @@ impl View {
         if !delta.changed() {
             return Ok(());
         }
+        self.cancel_pointer_activation();
         let session = self
             .session
             .as_mut()
@@ -796,7 +850,12 @@ impl View {
         let source = source.into();
         self.validate_document_source(&source)?;
         self.cancel_pending_navigation();
-        self.install_document(source, base_url.into(), None)?;
+        self.install_document(LoadedDocument {
+            source,
+            base_url: base_url.into(),
+            document_url: None,
+            has_enforcing_csp_header: false,
+        })?;
         self.document_origin = None;
         Ok(())
     }
@@ -819,6 +878,97 @@ impl View {
                 });
             RequestDisposition::Blocked
         }
+    }
+
+    /// Begin user-requested navigation through a named HTML link in the current rendered
+    /// network document. An absent or unsupported link leaves pending navigation intact.
+    pub fn begin_named_link_navigation(
+        &mut self,
+        element_id: &str,
+    ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        self.begin_user_navigation(self.named_link_target(element_id))
+    }
+
+    /// Activate the HTML link owning the topmost painted item at a viewport point.
+    /// An absent or unsupported target leaves pending navigation intact.
+    pub fn begin_painted_link_navigation(
+        &mut self,
+        point: Point,
+    ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        self.begin_user_navigation(self.painted_link_target(point))
+    }
+
+    fn begin_user_navigation(
+        &mut self,
+        target: Option<WebUrl>,
+    ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        target
+            .map(|url| {
+                self.begin_navigation(
+                    NavigationRequest::new(url.as_str()).with_user_initiated(true),
+                )
+            })
+            .transpose()
+    }
+
+    fn named_link_target(&self, element_id: &str) -> Option<WebUrl> {
+        let document = self.session.as_ref()?.document();
+        let (_, element) = html_elements(document).find(|(_, element)| {
+            element.attributes.get("id").map(String::as_str) == Some(element_id)
+        })?;
+        self.link_target(document, element)
+    }
+
+    fn painted_activation_path(
+        &self,
+        point: Point,
+    ) -> Option<impl Iterator<Item = (NodeId, &ElementData)> + Clone> {
+        let session = self.painted_session()?;
+        let document = session.document();
+        let item = session.framebuffer().painted_item_at(
+            session.display_list(),
+            session.image_resources(),
+            session.viewport_translation(),
+            point,
+        )?;
+        let hit = item.fragment_in(&session.layout().fragments)?.dom_node?;
+        let path = html_ancestor_path(document, hit);
+        if path
+            .clone()
+            .any(|(_, element)| element.attributes.contains_key("inert"))
+        {
+            return None;
+        }
+        Some(path)
+    }
+
+    fn painted_session(&self) -> Option<&RenderSession> {
+        let session = self.session.as_ref()?;
+        (!self.document_subresources.presentation_pending
+            && self.pending_scroll_damage.rects.is_empty()
+            && session.dirty.through_generation() == session.document().generation()
+            && session.pending_image_refreshes.is_empty())
+        .then_some(session)
+    }
+
+    fn link_target(&self, document: &Document, element: &ElementData) -> Option<WebUrl> {
+        let document_url = self.document_url()?;
+        let origin = self.document_origin.as_ref()?;
+        let attributes = &element.attributes;
+        if element.tag_name.as_str() != "a" || attributes.contains_key("download") {
+            return None;
+        }
+        if !targets_current_context(document, element) {
+            return None;
+        }
+        let href = attributes.get("href")?;
+        let url = document_base_url(document, document_url).join(href).ok()?;
+        if !is_same_origin_http(&url, origin)
+            || url.without_fragment() == document_url.without_fragment()
+        {
+            return None;
+        }
+        Some(url)
     }
 
     pub fn begin_navigation(
@@ -876,21 +1026,18 @@ impl View {
             .max_response_body_bytes
             .min(self.shared.budget.max_document_source_bytes);
         let requested_url = target.clone();
-        let mut fetch_request = FetchRequest::try_new(target, origin, limits).map_err(|error| {
-            NavigationError::new(NavigationErrorKind::FetchPolicy, error.to_string())
-        })?;
-        fetch_request.set_mode(RequestMode::Navigate);
-        fetch_request.set_credentials(CredentialsMode::Include);
-        fetch_request.set_redirect(RedirectMode::Manual);
-        fetch_request.set_destination(FetchRequestDestination::Document);
+        let fetch_request = document_fetch_request(target, origin, limits)?;
 
         let navigation = self.allocate_navigation_id()?;
+        self.cancel_pointer_activation();
         let superseded = self
             .pending_navigation
             .replace(PendingNavigation {
                 id: navigation,
                 requested_url: requested_url.clone(),
                 fetch_request: fetch_request.clone(),
+                user_initiated: request.user_initiated,
+                visited: Vec::new(),
             })
             .map(|pending| {
                 self.shared
@@ -913,7 +1060,7 @@ impl View {
 
         Ok(NavigationStartOutcome::Started(Box::new(NavigationStart {
             transport: NavigationTransportRequest {
-                navigation,
+                exchange: NavigationExchangeId { navigation, hop: 0 },
                 request: fetch_request.network_request(),
             },
             superseded,
@@ -940,14 +1087,23 @@ impl View {
         Some(pending.id)
     }
 
+    /// Complete a single exchange without following redirects.
     pub fn complete_navigation(
         &mut self,
         navigation: NavigationId,
         response: FetchResponse,
     ) -> NavigationCompletion {
-        if self.pending_navigation() != Some(navigation) {
+        if self.active_exchange() != Some(NavigationExchangeId { navigation, hop: 0 }) {
             return NavigationCompletion::Stale;
         }
+        self.finish_navigation(navigation, response)
+    }
+
+    fn finish_navigation(
+        &mut self,
+        navigation: NavigationId,
+        response: FetchResponse,
+    ) -> NavigationCompletion {
         let pending = self
             .pending_navigation
             .take()
@@ -958,21 +1114,26 @@ impl View {
             Ok((source, final_url, origin)) => {
                 let source_bytes = response.body().len();
                 let status = response.status();
-                let base_url = BaseUrl::new(final_url.as_str());
-                if let Err(error) = self.install_document(source, base_url, Some(final_url.clone()))
-                {
-                    let error = navigation_engine_error(error);
-                    self.shared
-                        .event_sink
-                        .on_event(&ViewEvent::NavigationFailed {
-                            view: self.id,
-                            navigation,
-                            url: target,
-                            error: error.clone(),
-                        });
-                    return NavigationCompletion::Failed(error);
+                let has_enforcing_csp_header = response
+                    .headers()
+                    .get_first("content-security-policy")
+                    .is_some();
+                if let Err(error) = self.install_document(LoadedDocument {
+                    source,
+                    base_url: BaseUrl::new(final_url.as_str()),
+                    document_url: Some(final_url.clone()),
+                    has_enforcing_csp_header,
+                }) {
+                    return self.navigation_failed(
+                        navigation,
+                        target,
+                        navigation_engine_error(error),
+                    );
                 }
                 self.document_origin = Some(origin);
+                if !has_enforcing_csp_header {
+                    self.document_subresources.navigation = Some(navigation);
+                }
                 let commit = NavigationCommit {
                     navigation,
                     url: final_url,
@@ -987,18 +1148,25 @@ impl View {
                     });
                 NavigationCompletion::Committed(commit)
             }
-            Err(error) => {
-                self.shared
-                    .event_sink
-                    .on_event(&ViewEvent::NavigationFailed {
-                        view: self.id,
-                        navigation,
-                        url: target,
-                        error: error.clone(),
-                    });
-                NavigationCompletion::Failed(error)
-            }
+            Err(error) => self.navigation_failed(navigation, target, error),
         }
+    }
+
+    fn navigation_failed(
+        &self,
+        navigation: NavigationId,
+        url: WebUrl,
+        error: NavigationError,
+    ) -> NavigationCompletion {
+        self.shared
+            .event_sink
+            .on_event(&ViewEvent::NavigationFailed {
+                view: self.id,
+                navigation,
+                url,
+                error: error.clone(),
+            });
+        NavigationCompletion::Failed(error)
     }
 
     fn allocate_navigation_id(&mut self) -> Result<NavigationId, NavigationError> {
@@ -1017,19 +1185,7 @@ impl View {
         pending: &PendingNavigation,
         response: &FetchResponse,
     ) -> Result<(String, WebUrl, Origin), NavigationError> {
-        let transport_url = pending.fetch_request.url();
-        let response_url = response.url().ok_or_else(|| {
-            NavigationError::new(
-                NavigationErrorKind::MissingResponseUrl,
-                "document response must identify the transport response URL",
-            )
-        })?;
-        if response_url != transport_url {
-            return Err(NavigationError::new(
-                NavigationErrorKind::UnexpectedResponseUrl,
-                "network backend changed the response URL outside Rarog redirect policy",
-            ));
-        }
+        validate_navigation_response_url(pending, response)?;
         let final_url = pending.requested_url.clone();
 
         match response.status() {
@@ -1048,7 +1204,7 @@ impl View {
             300..=399 => {
                 return Err(NavigationError::new(
                     NavigationErrorKind::RedirectUnsupported,
-                    "HTTP redirect requires Rarog-owned redirect processing",
+                    "HTTP redirect cannot complete the document without a supported follow-up",
                 ));
             }
             _ => {}
@@ -1087,26 +1243,21 @@ impl View {
         Ok(())
     }
 
-    fn install_document(
-        &mut self,
-        source: String,
-        base_url: BaseUrl,
-        document_url: Option<WebUrl>,
-    ) -> Result<(), EngineError> {
-        self.validate_document_source(&source)?;
+    fn install_document(&mut self, document: LoadedDocument) -> Result<(), EngineError> {
+        self.validate_document_source(&document.source)?;
 
         self.shared.event_sink.on_event(&ViewEvent::DocumentLoaded {
             view: self.id,
-            base_url: base_url.clone(),
-            source_bytes: source.len(),
+            base_url: document.base_url.clone(),
+            source_bytes: document.source.len(),
         });
-        self.loaded = Some(LoadedDocument {
-            source,
-            base_url,
-            document_url,
-        });
+        self.loaded = Some(document);
         self.viewport = None;
         self.session = None;
+        self.document_subresources = subresources::DocumentSubresources::default();
+        self.form_text_input = None;
+        self.keyboard_focus = None;
+        self.cancel_pointer_activation();
         self.scroll_tree = None;
         self.pending_scroll_damage = DamageRegion::default();
         self.frame_scheduler = FrameScheduler::new();
@@ -1149,13 +1300,20 @@ impl View {
         if self.loaded.is_none() {
             return Err(EngineError::NoDocumentLoaded);
         }
+        if self.viewport != Some(viewport) {
+            self.cancel_pointer_activation();
+        }
 
+        let controls = ControlPresentation {
+            form_text: self.form_text_paint(),
+            focus: self.keyboard_focus.map(|focus| focus.node),
+        };
         let status = match self.session.as_mut() {
             Some(session) if self.viewport != Some(viewport) => {
-                session.resize(viewport)?;
+                session.resize_with_controls(viewport, controls)?;
                 FrameStatus::ViewportRebuild
             }
-            Some(session) => FrameStatus::Incremental(session.update()?),
+            Some(session) => FrameStatus::Incremental(session.update_with_controls(controls)?),
             None => {
                 let loaded = self.loaded.as_ref().ok_or(EngineError::NoDocumentLoaded)?;
                 self.session = Some(RenderSession::new_with_limits(
@@ -1226,6 +1384,7 @@ impl View {
             }
         }
 
+        self.reveal_keyboard_focus(viewport)?;
         let scroll_offset = self.root_scroll_offset();
         let viewport_translation = Point {
             x: -scroll_offset.x,
@@ -1262,6 +1421,9 @@ impl View {
         damage
             .rects
             .extend(std::mem::take(&mut self.pending_scroll_damage).rects);
+        if std::mem::take(&mut self.document_subresources.presentation_pending) {
+            damage.rects.push(viewport_rect);
+        }
 
         let session = self
             .session
@@ -1292,6 +1454,92 @@ impl View {
         }
         Ok(())
     }
+}
+
+fn document_base_url(document: &Document, document_url: &WebUrl) -> WebUrl {
+    html_elements(document)
+        .find_map(|(_, element)| {
+            (element.tag_name.as_str() == "base")
+                .then(|| element.attributes.get("href"))
+                .flatten()
+        })
+        .and_then(|href| document_url.join(href).ok())
+        .unwrap_or_else(|| document_url.clone())
+}
+
+fn is_same_origin_http(url: &WebUrl, origin: &Origin) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.origin().as_ref() == Ok(origin)
+}
+
+fn html_ancestor_path(
+    document: &Document,
+    node: NodeId,
+) -> impl Iterator<Item = (NodeId, &ElementData)> + Clone {
+    std::iter::successors(Some(node), |&id| document.node(id)?.parent).filter_map(|id| {
+        match &document.node(id)?.kind {
+            NodeKind::Element(element) if element.namespace == Namespace::Html => {
+                Some((id, element))
+            }
+            _ => None,
+        }
+    })
+}
+
+fn has_meta_csp(document: &Document) -> bool {
+    html_elements(document).any(|(_, element)| {
+        element.tag_name.as_str() == "meta"
+            && element
+                .attributes
+                .get("http-equiv")
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("content-security-policy"))
+    })
+}
+
+fn targets_current_context(document: &Document, element: &ElementData) -> bool {
+    element
+        .attributes
+        .get("target")
+        .or_else(|| {
+            html_elements(document).find_map(|(_, element)| {
+                (element.tag_name.as_str() == "base")
+                    .then(|| element.attributes.get("target"))
+                    .flatten()
+            })
+        })
+        .is_none_or(|target| target.is_empty() || target.eq_ignore_ascii_case("_self"))
+}
+
+fn html_elements(document: &Document) -> impl Iterator<Item = (NodeId, &ElementData)> {
+    html_elements_from(document, document.root(), |tag| {
+        matches!(tag, "template" | "picture" | "noscript")
+    })
+}
+
+fn html_elements_from(
+    document: &Document,
+    root: NodeId,
+    skip: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = (NodeId, &ElementData)> {
+    let mut stack = vec![root];
+    std::iter::from_fn(move || {
+        while let Some(id) = stack.pop() {
+            let node = document.node(id)?;
+            if let NodeKind::Element(element) = &node.kind {
+                if element.namespace == Namespace::Html {
+                    if !skip(element.tag_name.as_str()) {
+                        stack.extend(node.children.iter().rev().copied());
+                        return Some((id, element));
+                    }
+                    continue;
+                }
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        None
+    })
 }
 
 pub struct ViewFrame<'a> {

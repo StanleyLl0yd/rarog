@@ -26,7 +26,7 @@ fn append_text(document: &mut Document, parent: NodeId, text: &str) -> NodeId {
 
 fn host(document: &mut Document) -> NodeId {
     let root = document.root();
-    append_element(document, root, "")
+    append_element(document, root, "display:block")
 }
 
 fn layout(document: &Document, width: f32) -> rarog_layout::LayoutOutput {
@@ -126,7 +126,7 @@ fn following_block_starts_after_all_inline_container_fragments() {
     let host = host(&mut document);
     let inline = append_element(&mut document, host, "display:inline");
     append_text(&mut document, inline, "ab cd ef");
-    let block = append_element(&mut document, host, "height:10px");
+    let block = append_element(&mut document, host, "display:block;height:10px");
 
     let output = layout(&document, 32.0);
     let block = fragment_for_dom(&output.fragments, block).unwrap();

@@ -1,14 +1,20 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::marker::PhantomData;
 use std::ptr;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use mozjs::gc::RootedTraceableBox;
-use mozjs::jsapi::{Heap, JSObject, OnNewGlobalHookOption};
+use mozjs::jsapi::{Heap, JSContext, JSObject, OnNewGlobalHookOption};
 use mozjs::jsval::{JSVal, UndefinedValue};
 use mozjs::realm::AutoRealm;
 use mozjs::rooted;
-use mozjs::rust::wrappers2::JS_NewGlobalObject;
+use mozjs::rust::wrappers2::{
+    JS_AddInterruptCallback, JS_ClearPendingException, JS_NewGlobalObject,
+};
 use mozjs::rust::{
     CompileOptionsWrapper, JSEngine, RealmOptions, Runtime, SIMPLE_GLOBAL_CLASS,
     error_info_from_exception_stack_safe, evaluate_script,
@@ -19,8 +25,90 @@ use rarog_script::{
     ScriptRealmLimits, ScriptRuntime, ScriptSource,
 };
 
+mod document;
+
 type PersistentObject = RootedTraceableBox<Heap<*mut JSObject>>;
 type PersistentValue = RootedTraceableBox<Heap<JSVal>>;
+
+thread_local! {
+    // mozjs supports one live Runtime per JS thread.
+    static EVALUATION_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+struct ActiveEvaluation;
+
+impl Drop for ActiveEvaluation {
+    fn drop(&mut self) {
+        EVALUATION_DEADLINE.set(None);
+    }
+}
+
+fn evaluation_expired() -> bool {
+    EVALUATION_DEADLINE
+        .try_with(|deadline| deadline.get().is_some_and(|end| Instant::now() >= end))
+        .unwrap_or(false)
+}
+
+extern "C" fn check_evaluation_deadline(_context: *mut JSContext) -> bool {
+    !evaluation_expired()
+}
+
+fn evaluate_with_deadline<T>(
+    runtime: &mut Runtime,
+    budget: Duration,
+    evaluate: impl FnOnce(&mut Runtime) -> Result<T, ScriptError>,
+) -> Result<T, ScriptError> {
+    let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
+        ScriptError::new(
+            ScriptErrorKind::InvalidInput,
+            "script evaluation deadline is out of range",
+        )
+    })?;
+    let context = runtime.thread_safe_js_context();
+    thread::scope(|scope| {
+        let (done, completion) = mpsc::channel::<()>();
+        // Join before returning so an old watchdog cannot interrupt a later evaluation.
+        thread::Builder::new()
+            .name("rarog-js-deadline".into())
+            .spawn_scoped(scope, move || {
+                let mut wait = deadline.saturating_duration_since(Instant::now());
+                while completion.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
+                    context.request_interrupt_callback();
+                    // SpiderMonkey can retry user callbacks while reporting an exception.
+                    wait = Duration::from_millis(10);
+                }
+            })
+            .map_err(|error| {
+                ScriptError::new(
+                    ScriptErrorKind::Backend,
+                    format!("could not start script deadline watchdog: {error}"),
+                )
+            })?;
+        EVALUATION_DEADLINE.set(Some(deadline));
+        let _active = ActiveEvaluation;
+        let result = if evaluation_expired() {
+            Err(evaluation_timeout())
+        } else {
+            evaluate(runtime)
+        };
+        let expired = evaluation_expired();
+        drop(done);
+        if expired {
+            // SAFETY: this is the current thread's live context, after evaluation has unwound.
+            unsafe { JS_ClearPendingException(runtime.cx_no_gc()) };
+            Err(evaluation_timeout())
+        } else {
+            result
+        }
+    })
+}
+
+fn evaluation_timeout() -> ScriptError {
+    ScriptError::new(
+        ScriptErrorKind::ResourceLimit,
+        "script evaluation time limit exceeded",
+    )
+}
 
 pub struct SpiderMonkeyEngine {
     engine: JSEngine,
@@ -40,9 +128,18 @@ impl SpiderMonkeyEngine {
 
     pub fn create_runtime(&self) -> Result<SpiderMonkeyRuntime<'_>, ScriptError> {
         let realm_ids = RealmIdAllocator::new()?;
+        let runtime = Runtime::new(self.engine.handle());
+        // SAFETY: the live context belongs to this thread. The callback reads only thread-local time.
+        if !unsafe { JS_AddInterruptCallback(runtime.cx_no_gc(), Some(check_evaluation_deadline)) }
+        {
+            return Err(ScriptError::new(
+                ScriptErrorKind::Backend,
+                "SpiderMonkey could not register an evaluation interrupt callback",
+            ));
+        }
         Ok(SpiderMonkeyRuntime {
             realms: BTreeMap::new(),
-            runtime: Runtime::new(self.engine.handle()),
+            runtime,
             realm_ids,
             _engine: PhantomData,
         })
@@ -172,36 +269,40 @@ impl ScriptRuntime for SpiderMonkeyRuntime<'_> {
         state.ensure_root_capacity()?;
 
         rooted!(&in(runtime.cx()) let mut result = UndefinedValue());
-        let options = CompileOptionsWrapper::new(runtime.cx_no_gc(), filename, 1);
-        let evaluation = evaluate_script(
-            runtime.cx(),
-            state.global.handle(),
-            source.text(),
-            result.handle_mut(),
-            options,
-        );
-
-        let completion = match evaluation {
-            Ok(()) => ScriptCompletion::Normal(state.store_root(result.get())?),
-            Err(()) => {
-                let error = {
-                    let mut entered =
-                        AutoRealm::new_from_handle(runtime.cx(), state.global.handle());
-                    error_info_from_exception_stack_safe(&mut entered, result.handle_mut())
-                };
-                let Some(error) = error else {
-                    return Err(ScriptError::new(
-                        ScriptErrorKind::Backend,
-                        "SpiderMonkey evaluation failed without a pending exception",
-                    ));
-                };
-                let value = state.store_root(result.get())?;
-                ScriptCompletion::Throw(ScriptException {
-                    value,
-                    message: (!error.message.is_empty()).then_some(error.message),
-                    stack: None,
-                })
-            }
+        let exception =
+            evaluate_with_deadline(runtime, state.limits.max_evaluation_time(), |runtime| {
+                let options = CompileOptionsWrapper::new(runtime.cx_no_gc(), filename, 1);
+                match evaluate_script(
+                    runtime.cx(),
+                    state.global.handle(),
+                    source.text(),
+                    result.handle_mut(),
+                    options,
+                ) {
+                    Ok(()) => Ok(None),
+                    Err(()) if evaluation_expired() => Err(evaluation_timeout()),
+                    Err(()) => {
+                        let mut entered =
+                            AutoRealm::new_from_handle(runtime.cx(), state.global.handle());
+                        error_info_from_exception_stack_safe(&mut entered, result.handle_mut())
+                            .map(Some)
+                            .ok_or_else(|| {
+                                ScriptError::new(
+                                    ScriptErrorKind::Backend,
+                                    "SpiderMonkey evaluation failed without a pending exception",
+                                )
+                            })
+                    }
+                }
+            })?;
+        let value = state.store_root(result.get())?;
+        let completion = match exception {
+            None => ScriptCompletion::Normal(value),
+            Some(error) => ScriptCompletion::Throw(ScriptException {
+                value,
+                message: (!error.message.is_empty()).then_some(error.message),
+                stack: None,
+            }),
         };
 
         Ok(EvaluationOutcome {
@@ -256,6 +357,7 @@ mod tests {
 
     #[test]
     fn real_spidermonkey_runtime_obeys_the_script_contract() {
+        use rarog_script::DocumentScriptRuntime;
         let engine = SpiderMonkeyEngine::initialize().unwrap();
         let mut runtime = engine.create_runtime().unwrap();
         let realm = runtime.create_realm(limits()).unwrap();
@@ -313,5 +415,66 @@ mod tests {
                 .kind,
             ScriptErrorKind::InvalidRealm
         );
+
+        let limited = runtime
+            .create_realm(
+                ScriptRealmLimits::try_new(1024, 1)
+                    .unwrap()
+                    .with_max_evaluation_time(Duration::from_secs(1))
+                    .unwrap(),
+            )
+            .unwrap();
+        for (source, stage) in [
+            (
+                "globalThis.stage = 1; try { while (true) {} } catch (_) { stage = 0 }",
+                1,
+            ),
+            (
+                "throw new Proxy({ toString() { stage = 2; while (true) {} } }, { has() { stage = 3; while (true) {} } })",
+                3,
+            ),
+        ] {
+            let error = runtime
+                .evaluate(limited.id(), ScriptSource::new(source))
+                .unwrap_err();
+            assert_eq!(error, evaluation_timeout());
+
+            let recovery = format!("if (stage !== {stage}) throw new Error('wrong stage'); 40 + 2");
+            let recovered = runtime
+                .evaluate(limited.id(), ScriptSource::new(&recovery))
+                .unwrap();
+            assert!(matches!(recovered.completion, ScriptCompletion::Normal(_)));
+            runtime
+                .release_root(recovered.completion.rooted_value())
+                .unwrap();
+        }
+        runtime.destroy_realm(limited.id()).unwrap();
+
+        let initial = "\"\\\n雪 🦅";
+        let source = ScriptSource::new(
+            "const root = document.documentElement; root.className += ' changed';",
+        );
+        assert_eq!(
+            runtime
+                .evaluate_document_script(source, Some(initial))
+                .unwrap(),
+            Some(format!("{initial} changed")),
+        );
+        let thrown = ScriptSource::new(
+            "document.documentElement.className = 'discarded'; throw Error('abort');",
+        );
+        assert!(runtime.evaluate_document_script(thrown, None).is_err());
+        let long = ScriptSource::new("document.documentElement.className = 'x'.repeat(4097);");
+        assert!(runtime.evaluate_document_script(long, None).is_err());
+        assert_eq!(
+            runtime
+                .evaluate_document_script(
+                    ScriptSource::new("document.documentElement.className"),
+                    None
+                )
+                .unwrap(),
+            None,
+        );
+        assert!(runtime.realms.is_empty());
     }
 }

@@ -18,8 +18,10 @@ rarog-platform = { path = "../rarog-platform" }
 rarog-resources = { path = "../rarog-resources" }
 rarog-scroll = { path = "../rarog-scroll" }
 rarog-scheduler = { path = "../rarog-scheduler" }
+rarog-script = { path = "../rarog-script" }
 rarog-types = { path = "../rarog-types" }
 rarog-url = { path = "../rarog-url" }
+unicode-segmentation = "1.13.3"
 
 [dev-dependencies]
 rarog-broker = { path = "../rarog-broker" }

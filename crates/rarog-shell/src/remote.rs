@@ -1,0 +1,1596 @@
+use rarog_engine::{
+    DEFAULT_MAX_DOCUMENT_SOURCE_BYTES, DocumentSubresource, DocumentSubresourceId, Engine,
+    FormInputOutcome, NavigationCompletion, NavigationExchangeId, NavigationProgress,
+    NavigationRequest, NavigationStart, NavigationStartOutcome, NavigationTransportRequest,
+    RenderOptions, RequestDestination, View, ViewOptions,
+};
+use rarog_fetch::{
+    CredentialsMode, DEFAULT_MAX_HEADER_BYTES, FetchError, FetchErrorKind, FetchResponse,
+    HeaderList, NetworkCapability, NetworkPoll, NetworkRequest, NetworkTicket,
+};
+use rarog_host::{HostControlPlane, HostLimits, NavigationContextCapability};
+use rarog_platform::{
+    KeyState, KeyValue, KeyboardInputEvent, ModifierState, PhysicalKey, PlatformInputEvent,
+    PlatformPoint, PointerAction, PointerButton, PointerButtons, PointerInputEvent, PointerKind,
+    TextInputEvent,
+};
+use rarog_resources::{DecodedImage, ImageResourceLimits};
+#[cfg(feature = "spidermonkey-qualification")]
+use rarog_script_spidermonkey::SpiderMonkeyEngine;
+use rarog_types::{Color, Point, Size};
+use std::collections::VecDeque;
+use std::error::Error;
+use std::io::{self, Cursor, Read};
+use std::num::NonZeroU64;
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::time::{Duration, Instant};
+use ureq::tls::{RootCerts, TlsConfig};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub enum PageAction {
+    FollowLink(String),
+    ClickLink(Point),
+    SubmitGetForm {
+        field_id: String,
+        text: String,
+        point: Point,
+    },
+    EditText {
+        text: String,
+        point: Point,
+        edits: Vec<FormEdit>,
+        submit: bool,
+    },
+}
+
+pub enum FormEdit {
+    Input(PlatformInputEvent),
+    Mouse { start: Point, end: Option<Point> },
+}
+
+pub fn render_url(
+    url: &str,
+    output: &str,
+    selection: Option<PageAction>,
+) -> Result<(), Box<dyn Error>> {
+    let page = render_document(url, selection, &mut NetworkTransport::new()?)?;
+    std::fs::write(output, page.ppm)?;
+    println!("Rarog rendered network document -> {output}");
+    println!("display commands: {}", page.display_commands);
+    println!("subresources loaded: {}/{}", page.loaded, page.discovered);
+    Ok(())
+}
+
+fn agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(proxy)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .max_response_header_size(DEFAULT_MAX_HEADER_BYTES)
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into()
+}
+
+struct HttpNetwork {
+    agent: ureq::Agent,
+    deadline: Instant,
+    next_ticket: NonZeroU64,
+    pending: Option<(NetworkTicket, NetworkRequest)>,
+}
+
+impl HttpNetwork {
+    fn new(agent: ureq::Agent) -> Self {
+        Self {
+            agent,
+            deadline: Instant::now() + RENDER_TIMEOUT,
+            next_ticket: NonZeroU64::MIN,
+            pending: None,
+        }
+    }
+
+    fn take_request(&mut self, ticket: NetworkTicket) -> Result<NetworkRequest, FetchError> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(active, _)| *active == ticket)
+        {
+            if let Some((_, request)) = self.pending.take() {
+                return Ok(request);
+            }
+        }
+        Err(FetchError::new(
+            FetchErrorKind::InvalidNetworkTicket,
+            "unknown HTTP request ticket",
+        ))
+    }
+
+    fn exchange(&self, request: NetworkRequest) -> Result<FetchResponse, FetchError> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(FetchError::network("render network deadline exceeded"));
+        }
+        let mut wire_request = self
+            .agent
+            .get(request.url().as_str())
+            .config()
+            .timeout_global(Some(remaining.min(REQUEST_TIMEOUT)))
+            .build()
+            .header("Accept-Encoding", "identity");
+        for header in request.headers().iter() {
+            let forward = match header.name() {
+                "authorization" | "cookie" => request.credentials() == CredentialsMode::Include,
+                "accept" | "accept-language" | "user-agent" => true,
+                _ => false,
+            };
+            if forward {
+                wire_request = wire_request.header(header.name(), header.value());
+            }
+        }
+        let mut response = wire_request.call().map_err(http_error)?;
+        let status = response.status();
+        let mut headers = HeaderList::default();
+        for (name, value) in response.headers() {
+            let value = value.to_str().map_err(|_| {
+                FetchError::new(
+                    FetchErrorKind::InvalidHeaderValue,
+                    "non-ASCII HTTP response header",
+                )
+            })?;
+            headers.append(name.as_str(), value)?;
+        }
+        let limit = request
+            .max_response_body_bytes()
+            .min(DEFAULT_MAX_DOCUMENT_SOURCE_BYTES);
+        let mut body = Vec::new();
+        if !status.is_redirection() {
+            if headers
+                .values("content-encoding")
+                .any(|value| !value.eq_ignore_ascii_case("identity"))
+            {
+                return Err(FetchError::policy("unsupported HTTP response encoding"));
+            }
+            response
+                .body_mut()
+                .as_reader()
+                .take(limit as u64 + 1)
+                .read_to_end(&mut body)
+                .map_err(|error| {
+                    FetchError::network(format!("HTTP response body failed: {}", error.kind()))
+                })?;
+        }
+        FetchResponse::try_new(
+            Some(request.url().clone()),
+            status.as_u16(),
+            headers,
+            body,
+            limit,
+        )
+    }
+}
+
+impl NetworkCapability for HttpNetwork {
+    fn start(&mut self, request: NetworkRequest) -> Result<NetworkTicket, FetchError> {
+        if request.method().as_str() != "GET"
+            || request.body().is_some()
+            || !matches!(request.url().scheme(), "http" | "https")
+            || !request.url().username().is_empty()
+            || request.url().password().is_some()
+        {
+            return Err(FetchError::policy(
+                "shell transport requires a bodyless HTTP(S) GET without URL credentials",
+            ));
+        }
+        if self.pending.is_some() {
+            return Err(FetchError::policy(
+                "shell transport already has a pending request",
+            ));
+        }
+        let ticket = NetworkTicket::new(self.next_ticket);
+        self.next_ticket = self
+            .next_ticket
+            .checked_add(1)
+            .ok_or_else(|| FetchError::policy("shell network ticket space exhausted"))?;
+        self.pending = Some((ticket, request));
+        Ok(ticket)
+    }
+
+    fn poll(&mut self, ticket: NetworkTicket) -> Result<NetworkPoll, FetchError> {
+        let request = self.take_request(ticket)?;
+        Ok(NetworkPoll::Complete(self.exchange(request)?))
+    }
+
+    fn cancel(&mut self, ticket: NetworkTicket) -> Result<(), FetchError> {
+        self.take_request(ticket).map(|_| ())
+    }
+}
+
+fn http_error(error: ureq::Error) -> FetchError {
+    let message = match error {
+        ureq::Error::Timeout(_) => "HTTP exchange timed out",
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "HTTP TLS verification or handshake failed",
+        ureq::Error::HostNotFound => "HTTP hostname resolution failed",
+        ureq::Error::LargeResponseHeader(..) => "HTTP response headers exceeded their limit",
+        _ => "HTTP exchange failed",
+    };
+    FetchError::network(message)
+}
+
+fn host_exchange(
+    host: &mut HostControlPlane,
+    capability: NavigationContextCapability,
+    request: NetworkRequest,
+    network: &mut HttpNetwork,
+) -> Result<FetchResponse, Box<dyn Error>> {
+    let operation =
+        host.start_navigation_context_network_operation(capability, request, network)?;
+    match host.poll_navigation_context_network_operation(capability, operation, network)? {
+        NetworkPoll::Complete(response) => Ok(response),
+        NetworkPoll::Pending => {
+            host.cancel_navigation_context_network_operation(capability, operation, network)?;
+            Err("shell transport did not complete its exchange".into())
+        }
+    }
+}
+
+pub enum NetworkJob {
+    Document(NavigationTransportRequest),
+    Subresource(DocumentSubresource),
+}
+
+pub enum NetworkReply {
+    Document(NavigationExchangeId, Result<FetchResponse, String>),
+    Subresource(
+        DocumentSubresourceId,
+        RequestDestination,
+        Result<FetchResponse, String>,
+    ),
+}
+
+/// Host-authorized HTTP transport for one shell view.
+struct NetworkTransport {
+    host: HostControlPlane,
+    capability: Option<NavigationContextCapability>,
+    network: HttpNetwork,
+}
+
+impl NetworkTransport {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        Self::with_agent(agent(ureq::Proxy::try_from_env()))
+    }
+
+    fn with_agent(agent: ureq::Agent) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            host: HostControlPlane::try_new(HostLimits {
+                max_network_operations: 1,
+                ..HostLimits::default()
+            })?,
+            capability: None,
+            network: HttpNetwork::new(agent),
+        })
+    }
+
+    fn restart_navigation_budget(&mut self) {
+        self.network.deadline = Instant::now() + RENDER_TIMEOUT;
+    }
+
+    fn fetch(&mut self, job: NetworkJob) -> NetworkReply {
+        match job {
+            NetworkJob::Document(document) => {
+                let exchange = document.exchange();
+                let (_, request) = document.into_parts();
+                let response = self
+                    .fetch_document(request)
+                    .map_err(|error| error.to_string());
+                NetworkReply::Document(exchange, response)
+            }
+            NetworkJob::Subresource(resource) => {
+                let destination = resource.destination();
+                let (id, request) = resource.into_parts();
+                let response = self.exchange(request).map_err(|error| error.to_string());
+                NetworkReply::Subresource(id, destination, response)
+            }
+        }
+    }
+
+    fn fetch_document(&mut self, request: NetworkRequest) -> Result<FetchResponse, Box<dyn Error>> {
+        if let Some(capability) = self.capability {
+            self.host
+                .navigate_navigation_context(capability.context(), request.url())?;
+        } else {
+            let context = self.host.open_navigation_context(request.url())?;
+            self.capability = Some(
+                self.host
+                    .grant_navigation_context_network_capability(context.context())?,
+            );
+        }
+        self.exchange(request)
+    }
+
+    fn exchange(&mut self, request: NetworkRequest) -> Result<FetchResponse, Box<dyn Error>> {
+        let capability = self.capability.ok_or("no authorized navigation context")?;
+        host_exchange(&mut self.host, capability, request, &mut self.network)
+    }
+}
+
+/// Run one bounded HTTP exchange at a time away from the window thread.
+pub fn start_network_worker(
+    deliver: impl FnMut(Result<NetworkReply, String>) -> bool + Send + 'static,
+) -> Result<SyncSender<NetworkJob>, io::Error> {
+    spawn_worker(NetworkTransport::new, deliver)
+}
+
+fn spawn_worker(
+    transport: impl FnOnce() -> Result<NetworkTransport, Box<dyn Error>> + Send + 'static,
+    mut deliver: impl FnMut(Result<NetworkReply, String>) -> bool + Send + 'static,
+) -> Result<SyncSender<NetworkJob>, io::Error> {
+    let (sender, receiver) = sync_channel(1);
+    std::thread::Builder::new()
+        .name("rarog-http".into())
+        .spawn(move || {
+            let mut transport = match transport() {
+                Ok(transport) => transport,
+                Err(error) => {
+                    deliver(Err(error.to_string()));
+                    return;
+                }
+            };
+            while let Ok(job) = receiver.recv() {
+                if matches!(&job, NetworkJob::Document(document) if document.exchange().is_initial()) {
+                    transport.restart_navigation_budget();
+                }
+                if !deliver(Ok(transport.fetch(job))) {
+                    break;
+                }
+            }
+        })?;
+    Ok(sender)
+}
+
+/// Applies network replies on the View's owning thread and yields one request at a time.
+#[derive(Default)]
+pub struct DocumentLoad {
+    remaining: VecDeque<DocumentSubresource>,
+    loaded: usize,
+    discovered: usize,
+    #[cfg(feature = "spidermonkey-qualification")]
+    script_engine: Option<SpiderMonkeyEngine>,
+}
+
+impl DocumentLoad {
+    /// Opt in to one bounded deferred document script on the View's owning thread.
+    pub fn with_deferred_script() -> Result<Self, Box<dyn Error>> {
+        #[cfg(feature = "spidermonkey-qualification")]
+        {
+            Ok(Self {
+                script_engine: Some(SpiderMonkeyEngine::initialize()?),
+                ..Self::default()
+            })
+        }
+        #[cfg(not(feature = "spidermonkey-qualification"))]
+        Err("--deferred-script requires a build with --features spidermonkey-qualification".into())
+    }
+
+    pub fn complete(
+        &mut self,
+        view: &mut View,
+        reply: NetworkReply,
+        viewport: Size,
+    ) -> Result<Option<NetworkJob>, Box<dyn Error>> {
+        match reply {
+            NetworkReply::Document(exchange, response) => {
+                let response = response.inspect_err(|_| {
+                    view.cancel_navigation_exchange(exchange);
+                })?;
+                match view.complete_navigation_exchange(exchange, response) {
+                    NavigationProgress::Follow(request) => {
+                        return Ok(Some(NetworkJob::Document(request)));
+                    }
+                    NavigationProgress::Complete(NavigationCompletion::Committed(_)) => {}
+                    NavigationProgress::Complete(NavigationCompletion::Failed(error)) => {
+                        return Err(error.into());
+                    }
+                    NavigationProgress::Complete(NavigationCompletion::Stale) => {
+                        return Err("navigation response was stale".into());
+                    }
+                }
+                view.render(viewport)?;
+                self.remaining = self.discover_subresources(view)?.into();
+                self.discovered = self.remaining.len();
+                self.loaded = 0;
+            }
+            NetworkReply::Subresource(id, destination, response) => {
+                let index = self.discovered - self.remaining.len();
+                let result = response.and_then(|response| {
+                    self.complete_subresource(view, id, destination, response)
+                        .map_err(|error| error.to_string())
+                });
+                match result {
+                    Ok(true) => self.loaded += 1,
+                    Ok(false) => eprintln!("rarog-shell: subresource {index} was discarded"),
+                    Err(error) => {
+                        view.cancel_document_subresource(id);
+                        eprintln!("rarog-shell: subresource {index} failed: {error}");
+                    }
+                }
+            }
+        }
+        Ok(self.remaining.pop_front().map(NetworkJob::Subresource))
+    }
+
+    fn discover_subresources(
+        &self,
+        view: &mut View,
+    ) -> Result<Vec<DocumentSubresource>, rarog_engine::EngineError> {
+        #[cfg(feature = "spidermonkey-qualification")]
+        if self.script_engine.is_some() {
+            return view.begin_document_subresources_with_deferred_script();
+        }
+        view.begin_document_subresources()
+    }
+
+    fn complete_subresource(
+        &self,
+        view: &mut View,
+        id: DocumentSubresourceId,
+        destination: RequestDestination,
+        response: FetchResponse,
+    ) -> Result<bool, Box<dyn Error>> {
+        if destination == RequestDestination::Script {
+            #[cfg(feature = "spidermonkey-qualification")]
+            if let Some(engine) = &self.script_engine {
+                let mut runtime = engine.create_runtime()?;
+                return Ok(view.complete_deferred_document_script(id, response, &mut runtime)?);
+            }
+            return Err("deferred document script was not enabled".into());
+        }
+        Ok(view.complete_document_subresource(id, response, decode_png)?)
+    }
+}
+
+struct RenderedPage {
+    ppm: Vec<u8>,
+    display_commands: usize,
+    loaded: usize,
+    discovered: usize,
+}
+
+fn render_document(
+    url: &str,
+    selection: Option<PageAction>,
+    network: &mut NetworkTransport,
+) -> Result<RenderedPage, Box<dyn Error>> {
+    let engine = Engine::builder().build()?;
+    let mut view = engine.create_view(ViewOptions::default())?;
+    let NavigationStartOutcome::Started(start) =
+        view.begin_navigation(NavigationRequest::new(url))?
+    else {
+        return Err("navigation was blocked".into());
+    };
+    let initial_resources = load_page(&mut view, *start, network)?;
+    let (loaded, discovered) = if let Some(selection) = selection {
+        if !matches!(&selection, PageAction::FollowLink(_)) {
+            view.render(RenderOptions::default().viewport)?;
+        }
+        let (outcome, missing, blocked) = match selection {
+            PageAction::FollowLink(element_id) => (
+                view.begin_named_link_navigation(&element_id)?,
+                "no eligible same-origin link with that HTML id",
+                "link navigation was blocked",
+            ),
+            PageAction::ClickLink(point) => (
+                view.begin_painted_link_navigation(point)?,
+                "no eligible same-origin painted link at those coordinates",
+                "link navigation was blocked",
+            ),
+            PageAction::SubmitGetForm {
+                field_id,
+                text,
+                point,
+            } => (
+                view.begin_painted_get_form_navigation(point, &field_id, &text)?,
+                "no eligible same-origin GET form for that field and submit point",
+                "form navigation was blocked",
+            ),
+            PageAction::EditText {
+                text,
+                point,
+                edits,
+                submit,
+            } => {
+                if !view.focus_form_text_input_at(point) {
+                    return Err("no eligible painted text input at those coordinates".into());
+                }
+                let commit = PlatformInputEvent::Text(TextInputEvent::Commit { text });
+                for edit in std::iter::once(FormEdit::Input(commit)).chain(edits) {
+                    match edit {
+                        FormEdit::Input(event) => {
+                            if view.handle_form_input(&event)?
+                                == FormInputOutcome::TextLimitExceeded
+                            {
+                                return Err("text input limit exceeded".into());
+                            }
+                        }
+                        FormEdit::Mouse { start, end } => {
+                            view.render(RenderOptions::default().viewport)?;
+                            view.handle_form_input(&mouse_event(PointerAction::Down, start))?;
+                            if let Some(end) = end {
+                                view.handle_form_input(&mouse_event(PointerAction::Move, end))?;
+                            }
+                            view.handle_form_input(&mouse_event(
+                                PointerAction::Up,
+                                end.unwrap_or(start),
+                            ))?;
+                        }
+                    }
+                }
+                if !submit {
+                    return render_page(&mut view, initial_resources);
+                }
+                view.render(RenderOptions::default().viewport)?;
+                let outcome = match view.handle_form_input(&keyboard_press("Enter", false)?)? {
+                    FormInputOutcome::Submission(outcome) => Some(outcome),
+                    _ => None,
+                };
+                (
+                    outcome,
+                    "the focused text input has no eligible same-origin GET submission",
+                    "form navigation was blocked",
+                )
+            }
+        };
+        let start = match outcome {
+            Some(NavigationStartOutcome::Started(start)) => start,
+            Some(NavigationStartOutcome::Blocked) => return Err(blocked.into()),
+            None => return Err(missing.into()),
+        };
+        load_page(&mut view, *start, network)?
+    } else {
+        initial_resources
+    };
+    render_page(&mut view, (loaded, discovered))
+}
+
+pub fn viewport_coordinate(value: &str) -> Option<f32> {
+    value
+        .parse()
+        .ok()
+        .filter(|value: &f32| value.is_finite() && *value >= 0.0)
+}
+
+pub fn form_edit(edit: &str) -> Option<FormEdit> {
+    for (prefix, is_drag) in [("Click=", false), ("Drag=", true)] {
+        if let Some(positions) = edit.strip_prefix(prefix) {
+            let mut coordinates = positions.split(',');
+            let mut point = || {
+                Some(Point {
+                    x: viewport_coordinate(coordinates.next()?)?,
+                    y: viewport_coordinate(coordinates.next()?)?,
+                })
+            };
+            let start = point()?;
+            let end = if is_drag { Some(point()?) } else { None };
+            return coordinates
+                .next()
+                .is_none()
+                .then_some(FormEdit::Mouse { start, end });
+        }
+    }
+
+    if let Some(text) = edit.strip_prefix("Text=") {
+        return Some(FormEdit::Input(PlatformInputEvent::Text(
+            TextInputEvent::Commit { text: text.into() },
+        )));
+    }
+    let (name, shift) = edit
+        .strip_prefix("Shift+")
+        .map_or((edit, false), |name| (name, true));
+    let event = match name {
+        "ArrowLeft" | "ArrowRight" => keyboard_press(name, shift).ok(),
+        "Backspace" if !shift => keyboard_press(name, false).ok(),
+        _ => None,
+    }?;
+    Some(FormEdit::Input(event))
+}
+
+fn mouse_event(action: PointerAction, point: Point) -> PlatformInputEvent {
+    PlatformInputEvent::Pointer(PointerInputEvent {
+        action,
+        kind: PointerKind::Mouse,
+        pointer_id: 1,
+        position: PlatformPoint {
+            x: point.x,
+            y: point.y,
+        },
+        button: matches!(action, PointerAction::Down | PointerAction::Up)
+            .then_some(PointerButton::Primary),
+        buttons: PointerButtons::from_bits(if action == PointerAction::Up {
+            0
+        } else {
+            PointerButtons::PRIMARY
+        }),
+        pressure: None,
+        modifiers: ModifierState::default(),
+    })
+}
+
+fn keyboard_press(name: &str, shift: bool) -> Result<PlatformInputEvent, Box<dyn Error>> {
+    Ok(PlatformInputEvent::Keyboard(KeyboardInputEvent {
+        state: KeyState::Pressed,
+        physical_key: PhysicalKey::code(name)?,
+        key: KeyValue::named(name)?,
+        repeat: false,
+        modifiers: ModifierState {
+            shift,
+            ..ModifierState::default()
+        },
+    }))
+}
+
+fn render_page(
+    view: &mut View,
+    (loaded, discovered): (usize, usize),
+) -> Result<RenderedPage, Box<dyn Error>> {
+    let frame = view.render(RenderOptions::default().viewport)?;
+    Ok(RenderedPage {
+        ppm: frame.framebuffer.to_ppm(),
+        display_commands: frame.display_list.len(),
+        loaded,
+        discovered,
+    })
+}
+
+fn load_page(
+    view: &mut View,
+    start: NavigationStart,
+    transport: &mut NetworkTransport,
+) -> Result<(usize, usize), Box<dyn Error>> {
+    let viewport = RenderOptions::default().viewport;
+    let mut load = DocumentLoad::default();
+    let mut next = Some(NetworkJob::Document(start.into_parts().0));
+    while let Some(job) = next {
+        next = load.complete(view, transport.fetch(job), viewport)?;
+    }
+    Ok((load.loaded, load.discovered))
+}
+
+fn decode_png(kind: &str, input: &[u8], limits: ImageResourceLimits) -> Option<DecodedImage> {
+    if kind != "image/png" {
+        return None;
+    }
+    let pixel_limit = limits.max_pixels_per_resource.min(limits.max_total_pixels);
+    let byte_limit = usize::try_from(pixel_limit.checked_mul(4)?).ok()?;
+    let mut decoder = png::Decoder::new(Cursor::new(input));
+    decoder.set_limits(png::Limits { bytes: byte_limit });
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let header = decoder.read_header_info().ok()?;
+    let pixels = u64::from(header.width) * u64::from(header.height);
+    if pixels == 0 || pixels > pixel_limit {
+        return None;
+    }
+    let mut reader = decoder.read_info().ok()?;
+    if reader.info().animation_control.is_some() {
+        return None;
+    }
+    let size = reader
+        .output_buffer_size()
+        .filter(|&size| size <= byte_limit)?;
+    let mut decoded = vec![0; size];
+    let output = reader.next_frame(&mut decoded).ok()?;
+    reader.finish().ok()?;
+    let pixels = decoded.get(..output.buffer_size())?;
+    let colors = match output.color_type {
+        png::ColorType::Grayscale => pixels.iter().map(|&g| Color::rgb(g, g, g)).collect(),
+        png::ColorType::GrayscaleAlpha => pixels
+            .chunks_exact(2)
+            .map(|px| Color {
+                r: px[0],
+                g: px[0],
+                b: px[0],
+                a: px[1],
+            })
+            .collect(),
+        png::ColorType::Rgb => pixels
+            .chunks_exact(3)
+            .map(|px| Color::rgb(px[0], px[1], px[2]))
+            .collect(),
+        png::ColorType::Rgba => pixels
+            .chunks_exact(4)
+            .map(|px| Color {
+                r: px[0],
+                g: px[1],
+                b: px[2],
+                a: px[3],
+            })
+            .collect(),
+        png::ColorType::Indexed => return None,
+    };
+    DecodedImage::try_new(output.width, output.height, colors).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        HttpNetwork, NetworkTransport, PageAction, agent, decode_png, form_edit, render_document,
+    };
+    use rarog_fetch::{
+        CredentialsMode, FetchErrorKind, FetchLimits, FetchRequest, NetworkCapability, NetworkPoll,
+    };
+    use rarog_resources::ImageResourceLimits;
+    use rarog_types::{Color, Point};
+    use rarog_url::WebUrl;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    struct Reply {
+        path: &'static str,
+        status: &'static str,
+        headers: &'static str,
+        body: &'static [u8],
+    }
+
+    fn serve(replies: Vec<Reply>) -> (String, JoinHandle<Vec<String>>) {
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            let accept_deadline = Instant::now() + Duration::from_secs(15);
+            replies
+                .into_iter()
+                .map(|reply| {
+                    let mut stream = loop {
+                        match server.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(
+                                    Instant::now() < accept_deadline,
+                                    "missing GET {}",
+                                    reply.path
+                                );
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => panic!("fixture accept failed: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = String::new();
+                    let mut reader = BufReader::new((&stream).take(64 * 1024));
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(
+                            reader.read_line(&mut line).unwrap(),
+                            0,
+                            "missing end of request headers"
+                        );
+                        if line == "\r\n" {
+                            break;
+                        }
+                        request.push_str(&line);
+                    }
+                    assert_eq!(
+                        request.lines().next().unwrap(),
+                        format!("GET {} HTTP/1.1", reply.path)
+                    );
+                    write!(
+                        stream,
+                        "HTTP/1.1 {}\r\n{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        reply.status,
+                        reply.headers,
+                        reply.body.len()
+                    )
+                    .unwrap();
+                    stream.write_all(reply.body).unwrap();
+                    request
+                })
+                .collect()
+        });
+        (url, worker)
+    }
+
+    // Two opaque sRGB pixels, blue and black.
+    const IMAGE: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 123, 64, 232, 221, 0, 0, 0, 15, 73, 68, 65, 84, 120, 156, 99, 96, 96, 248, 207,
+        192, 192, 0, 0, 4, 3, 1, 0, 181, 209, 237, 135, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+        130,
+    ];
+
+    #[test]
+    fn loopback_navigation_fetches_assets_and_renders_pixels_without_following_redirects() {
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/index.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8\r\nSet-Cookie: fixture=public-probe",
+                body: b"<link rel=stylesheet href=redirect.css><link rel=stylesheet href=style.css><div>Catalog</div><img src=sample.png>",
+            },
+            Reply {
+                path: "/redirect.css",
+                status: "302 Found",
+                headers: "Content-Type: text/css\r\nLocation: /must-not-fetch.css",
+                body: b"",
+            },
+            Reply {
+                path: "/style.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"div { background: lime; width: 20px; height: 20px } img { width: 8px }",
+            },
+            Reply {
+                path: "/sample.png",
+                status: "200 OK",
+                headers: "Content-Type: image/png",
+                body: IMAGE,
+            },
+        ]);
+        let page = render_document(
+            &format!("{url}/index.html"),
+            None,
+            &mut NetworkTransport::with_agent(agent(None)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((page.loaded, page.discovered), (2, 3));
+        let pixels = page.ppm.splitn(4, |&byte| byte == b'\n').nth(3).unwrap();
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 255, 0]));
+        assert_eq!(
+            pixels
+                .chunks_exact(3)
+                .filter(|pixel| *pixel == [0, 0, 255])
+                .count(),
+            16
+        );
+        for request in server.join().unwrap() {
+            let request = request.to_ascii_lowercase();
+            assert!(!request.contains("\r\ncookie:"));
+            assert!(!request.contains("\r\nauthorization:"));
+        }
+    }
+
+    #[test]
+    fn loopback_link_navigation_renders_the_target_with_its_own_subresources() {
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/catalog/index.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<base href=/shop/><link rel=stylesheet href=old.css><a id=details href=item.html?sku=42#details>Details</a>",
+            },
+            Reply {
+                path: "/shop/old.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"#details { background: red }",
+            },
+            Reply {
+                path: "/shop/item.html?sku=42",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<link rel=stylesheet href=item.css><p id=details>Item</p><img src=item.png>",
+            },
+            Reply {
+                path: "/shop/item.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p { background: lime; width: 20px; height: 20px } img { width: 8px }",
+            },
+            Reply {
+                path: "/shop/item.png",
+                status: "200 OK",
+                headers: "Content-Type: image/png",
+                body: IMAGE,
+            },
+        ]);
+        let page = render_document(
+            &format!("{url}/catalog/index.html"),
+            Some(PageAction::FollowLink("details".into())),
+            &mut NetworkTransport::with_agent(agent(None)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((page.loaded, page.discovered), (2, 2));
+        let pixels = page.ppm.splitn(4, |&byte| byte == b'\n').nth(3).unwrap();
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 255, 0]));
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 0, 255]));
+        assert!(!pixels.chunks_exact(3).any(|pixel| pixel == [255, 0, 0]));
+        assert_eq!(server.join().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn loopback_painted_link_navigation_uses_the_linked_stylesheet_geometry() {
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/index.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=page.css><a href=item.html><span>Details</span></a>",
+            },
+            Reply {
+                path: "/page.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"body { margin: 0 } a { display:block; margin-left:60px; width:40px; height:24px; background:red }",
+            },
+            Reply {
+                path: "/item.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=item.css><p>Item</p>",
+            },
+            Reply {
+                path: "/item.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p { width:20px; height:20px; background:lime }",
+            },
+        ]);
+        let page = render_document(
+            &format!("{url}/index.html"),
+            Some(PageAction::ClickLink(Point { x: 82.0, y: 12.0 })),
+            &mut NetworkTransport::with_agent(agent(None)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((page.loaded, page.discovered), (1, 1));
+        let pixels = page.ppm.splitn(4, |&byte| byte == b'\n').nth(3).unwrap();
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 255, 0]));
+        assert!(!pixels.chunks_exact(3).any(|pixel| pixel == [255, 0, 0]));
+        assert_eq!(server.join().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn loopback_get_form_replaces_action_query_and_renders_results() {
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/catalog/index.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><base href=/shop/><link rel=stylesheet href=form.css><form action=results?old=1#items><input type=hidden name=scope value=catalog><input type=text id=term name=q required><button name=go value=search><span>Find</span></button></form>",
+            },
+            Reply {
+                path: "/shop/form.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"body{margin:0} input[type=hidden]{display:none} input[type=text]{display:block;width:80px;height:20px;background:silver} button{display:block;width:80px;height:24px;background:red}",
+            },
+            Reply {
+                path: "/shop/results?scope=catalog&q=A+B%2Bcaf%C3%A9%26%3F%7E%25%21&go=search",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=results.css><p>Results</p>",
+            },
+            Reply {
+                path: "/shop/results.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p{width:24px;height:24px;background:lime}",
+            },
+        ]);
+        let page = render_document(
+            &format!("{url}/catalog/index.html"),
+            Some(PageAction::SubmitGetForm {
+                field_id: "term".into(),
+                text: "A B+café&?~%\r\n!".into(),
+                point: Point { x: 30.0, y: 29.0 },
+            }),
+            &mut NetworkTransport::with_agent(agent(None)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((page.loaded, page.discovered), (1, 1));
+        let pixels = page.ppm.splitn(4, |&byte| byte == b'\n').nth(3).unwrap();
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 255, 0]));
+        assert!(!pixels.chunks_exact(3).any(|pixel| pixel == [255, 0, 0]));
+        assert_eq!(server.join().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn loopback_edit_outputs_glyphs_and_caret_without_submitting() {
+        let (url, server) = serve(vec![Reply {
+            path: "/index.html",
+            status: "200 OK",
+            headers: "Content-Type: text/html; charset=utf-8",
+            body: b"<!doctype html><style>body{margin:0} input{display:block;width:80px;height:20px;background:silver}</style><form action=results><input name=q><button>Find</button></form>",
+        }]);
+        let page = render_document(
+            &format!("{url}/index.html"),
+            Some(PageAction::EditText {
+                text: "Edit".into(),
+                point: Point { x: 10.0, y: 8.0 },
+                edits: vec![form_edit("ArrowLeft").unwrap()],
+                submit: false,
+            }),
+            &mut NetworkTransport::with_agent(agent(None)).unwrap(),
+        )
+        .unwrap();
+        let mut ppm = page.ppm.splitn(4, |&byte| byte == b'\n');
+        let dimensions = std::str::from_utf8(ppm.nth(1).unwrap()).unwrap();
+        let width: usize = dimensions
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let pixels = ppm.nth(1).unwrap();
+        let stride = width * 3;
+        let field: Vec<_> = pixels
+            .chunks_exact(stride)
+            .take(20)
+            .map(|row| &row[..80 * 3])
+            .collect();
+        let dark_count = |x: usize| {
+            field
+                .iter()
+                .filter(|row| row[x * 3..x * 3 + 3] == [0, 0, 0])
+                .count()
+        };
+        let caret = (0..80).find(|&x| dark_count(x) >= 14).unwrap();
+        assert!(
+            field
+                .iter()
+                .any(|row| row[..caret * 3].chunks_exact(3).any(|pixel| pixel[0] < 192))
+        );
+        assert!(field.iter().any(|row| {
+            row[(caret + 1) * 3..]
+                .chunks_exact(3)
+                .any(|pixel| pixel[0] < 192)
+        }));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn loopback_enter_submits_the_focused_text_value() {
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/index.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=form.css><form action=results><input name=q value='find ' required><button type=reset>Reset</button><button name=go value=search>Find</button></form>",
+            },
+            Reply {
+                path: "/form.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"body{margin:0} input{display:block;width:80px;height:20px;background:silver} button{display:block;width:80px;height:24px;background:red}",
+            },
+            Reply {
+                path: "/results?q=find+snow+%26+%E9%9B%AA%21&go=search",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=results.css><p>Results</p>",
+            },
+            Reply {
+                path: "/results.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p{width:24px;height:24px;background:lime}",
+            },
+        ]);
+        let page = render_document(
+            &format!("{url}/index.html"),
+            Some(PageAction::EditText {
+                text: "snow & e\u{301}!".into(),
+                point: Point { x: 10.0, y: 8.0 },
+                edits: ["ArrowLeft", "Shift+ArrowLeft", "Text=雪"]
+                    .map(|edit| form_edit(edit).unwrap())
+                    .into(),
+                submit: true,
+            }),
+            &mut NetworkTransport::with_agent(agent(None)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((page.loaded, page.discovered), (1, 1));
+        let pixels = page.ppm.splitn(4, |&byte| byte == b'\n').nth(3).unwrap();
+        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 255, 0]));
+        assert!(!pixels.chunks_exact(3).any(|pixel| pixel == [255, 0, 0]));
+        assert_eq!(server.join().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn window_worker_retries_with_the_clicked_submitter_then_follows_a_link() {
+        use super::{DocumentLoad, NetworkJob, keyboard_press, mouse_event, spawn_worker};
+        use rarog_engine::{
+            Engine, NavigationRequest, NavigationStartOutcome, RenderOptions, View, ViewOptions,
+        };
+        use rarog_platform::{PlatformInputEvent, PointerAction, TextInputEvent};
+        use std::sync::mpsc::channel;
+
+        const QUERY: &str = "/results?q=%C3%A9+%26+snow";
+        const CLICK_QUERY: &str = "/results?q=%C3%A9+%26+snow&view=details";
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/index",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=/source.css><form action=/results><a href=/unexpected><input name=q></a><button>Find</button><button name=view value=details>Find details</button></form>",
+            },
+            Reply {
+                path: "/source.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"body{margin:0} input{display:block;width:120px;height:20px;background:silver} button{display:block;height:24px;background:red}",
+            },
+            Reply {
+                path: QUERY,
+                status: "302 Found",
+                headers: "Location: https://outside.example.test/unsupported\r\nContent-Type: text/html; charset=utf-8",
+                body: b"",
+            },
+            Reply {
+                path: CLICK_QUERY,
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=/destination.css><p>Results</p><a href=details>Next</a>",
+            },
+            Reply {
+                path: "/destination.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"body,p{margin:0} p{width:24px;height:24px;background:lime} a{display:block;width:60px;height:20px;background:blue}",
+            },
+            Reply {
+                path: "/details",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><style>p{width:24px;height:24px;background:fuchsia}</style><p>Details</p>",
+            },
+        ]);
+        let (replies, receiver) = channel();
+        let jobs = spawn_worker(
+            || NetworkTransport::with_agent(agent(None)),
+            move |reply| replies.send(reply).is_ok(),
+        )
+        .unwrap();
+        let viewport = RenderOptions::default().viewport;
+        let mut loader = DocumentLoad::default();
+        let mut drive = |view: &mut View, first: NetworkJob| {
+            let mut next = Some(first);
+            while let Some(job) = next {
+                jobs.try_send(job).unwrap();
+                let reply = receiver
+                    .recv_timeout(Duration::from_secs(8))
+                    .unwrap()
+                    .unwrap();
+                next = loader.complete(view, reply, viewport)?;
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let engine = Engine::builder().build().unwrap();
+        let mut view = engine.create_view(ViewOptions::default()).unwrap();
+        let NavigationStartOutcome::Started(start) = view
+            .begin_navigation(NavigationRequest::new(format!("{url}/index")))
+            .unwrap()
+        else {
+            panic!("expected initial document");
+        };
+        drive(&mut view, NetworkJob::Document(start.into_parts().0)).unwrap();
+        let source = view.render(viewport).unwrap().framebuffer.stable_hash64();
+        let point = Point { x: 8.0, y: 8.0 };
+        assert_eq!(
+            view.handle_document_input(&mouse_event(PointerAction::Down, point))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            view.handle_document_input(&mouse_event(PointerAction::Up, point))
+                .unwrap(),
+            None
+        );
+        assert!(view.pending_navigation().is_none());
+        assert_eq!(
+            view.handle_document_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+                text: "é & snow".into(),
+            }))
+            .unwrap(),
+            None
+        );
+        assert_eq!(view.focused_form_text_value(), Some("é & snow"));
+        let edited = view.render(viewport).unwrap().framebuffer.stable_hash64();
+        assert_ne!(edited, source);
+        let enter = keyboard_press("Enter", false).unwrap();
+        let Some(NavigationStartOutcome::Started(start)) =
+            view.handle_document_input(&enter).unwrap()
+        else {
+            panic!("expected Enter submission");
+        };
+        assert!(drive(&mut view, NetworkJob::Document(start.into_parts().0)).is_err());
+        assert_eq!(view.focused_form_text_value(), Some("é & snow"));
+        assert_eq!(
+            view.render(viewport).unwrap().framebuffer.stable_hash64(),
+            edited
+        );
+
+        let button = Point { x: 8.0, y: 52.0 };
+        assert_eq!(
+            view.handle_document_input(&mouse_event(PointerAction::Down, button))
+                .unwrap(),
+            None
+        );
+        let Some(NavigationStartOutcome::Started(start)) = view
+            .handle_document_input(&mouse_event(PointerAction::Up, button))
+            .unwrap()
+        else {
+            panic!("expected a submission from the selected button");
+        };
+        drive(&mut view, NetworkJob::Document(start.into_parts().0)).unwrap();
+        let final_frame = view.render(viewport).unwrap();
+        let rgba = final_frame.framebuffer.to_rgba8();
+        assert!(rgba.chunks_exact(4).any(|pixel| pixel == [0, 255, 0, 255]));
+        assert!(!rgba.chunks_exact(4).any(|pixel| pixel == [255, 0, 0, 255]));
+        let link = Point { x: 8.0, y: 32.0 };
+        assert_eq!(
+            view.handle_document_input(&mouse_event(PointerAction::Down, link))
+                .unwrap(),
+            None
+        );
+        let Some(NavigationStartOutcome::Started(start)) = view
+            .handle_document_input(&mouse_event(PointerAction::Up, link))
+            .unwrap()
+        else {
+            panic!("expected link navigation");
+        };
+        drive(&mut view, NetworkJob::Document(start.into_parts().0)).unwrap();
+        let rgba = view.render(viewport).unwrap().framebuffer.to_rgba8();
+        assert!(
+            rgba.chunks_exact(4)
+                .any(|pixel| pixel == [255, 0, 255, 255])
+        );
+        assert!(!rgba.chunks_exact(4).any(|pixel| pixel == [0, 255, 0, 255]));
+        assert_eq!(server.join().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn window_worker_navigates_a_form_and_link_using_only_the_keyboard() {
+        use super::{DocumentLoad, NetworkJob, keyboard_press, spawn_worker};
+        use rarog_engine::{Engine, NavigationRequest, NavigationStartOutcome, View, ViewOptions};
+        use rarog_platform::{PlatformInputEvent, TextInputEvent};
+        use rarog_types::Size;
+        use std::sync::mpsc::channel;
+
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/index",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><style>body{margin:0} a,input,button{display:block;width:120px;height:20px;background:silver}</style><a href=/info>Details</a><a tabindex=-1 href=/unexpected>Skip</a><a inert href=/unexpected>Inert</a><form action=/results><input name=q required><button disabled>Disabled</button><button name=view value=details>Find</button></form>",
+            },
+            Reply {
+                path: "/results?q=%C3%A9+snow&view=details",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><style>a{display:block;width:120px;height:20px;background:lime}</style><a href=/details>Next</a>",
+            },
+            Reply {
+                path: "/details",
+                status: "302 Found",
+                headers: "Location: pages/details.html#facts",
+                body: b"",
+            },
+            Reply {
+                path: "/pages/details.html",
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8",
+                body: b"<!doctype html><link rel=stylesheet href=page.css><p>Details</p>",
+            },
+            Reply {
+                path: "/pages/page.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p{width:24px;height:24px;background:fuchsia}",
+            },
+        ]);
+        let (deliver, receiver) = channel();
+        let jobs = spawn_worker(
+            || NetworkTransport::with_agent(agent(None)),
+            move |reply| deliver.send(reply).is_ok(),
+        )
+        .unwrap();
+        let viewport = Size {
+            width: 140.0,
+            height: 95.0,
+        };
+        let mut loader = DocumentLoad::default();
+        let mut drive = |view: &mut View, first| {
+            let mut next = Some(first);
+            while let Some(job) = next {
+                jobs.try_send(job).unwrap();
+                let reply = receiver
+                    .recv_timeout(Duration::from_secs(8))
+                    .unwrap()
+                    .unwrap();
+                next = loader.complete(view, reply, viewport).unwrap();
+            }
+        };
+        let engine = Engine::builder().build().unwrap();
+        let mut view = engine.create_view(ViewOptions::default()).unwrap();
+        let NavigationStartOutcome::Started(start) = view
+            .begin_navigation(NavigationRequest::new(format!("{url}/index")))
+            .unwrap()
+        else {
+            panic!("expected initial navigation");
+        };
+        drive(&mut view, NetworkJob::Document(start.into_parts().0));
+        let source = view.render(viewport).unwrap().framebuffer.stable_hash64();
+        let tab = keyboard_press("Tab", false).unwrap();
+        let back = keyboard_press("Tab", true).unwrap();
+        let enter = keyboard_press("Enter", false).unwrap();
+        assert_eq!(view.handle_document_input(&tab).unwrap(), None);
+        let focused = view.render(viewport).unwrap().framebuffer.to_rgba8();
+        assert_eq!(&focused[..4], &[0, 0, 0, 255]);
+        assert_eq!(&focused[4 * 141..4 * 142], &[255, 255, 255, 255]);
+        assert_ne!(
+            view.render(viewport).unwrap().framebuffer.stable_hash64(),
+            source
+        );
+        assert_eq!(view.handle_document_input(&back).unwrap(), None);
+        view.render(viewport).unwrap();
+        assert!(view.root_scroll_offset().y > 0.0);
+        assert_eq!(view.handle_document_input(&tab).unwrap(), None);
+        view.render(viewport).unwrap();
+        assert_eq!(view.root_scroll_offset().y, 0.0);
+
+        assert_eq!(view.handle_document_input(&tab).unwrap(), None);
+        assert_eq!(view.focused_form_text_value(), Some(""));
+        view.handle_document_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+            text: "é snow".into(),
+        }))
+        .unwrap();
+        assert_eq!(view.focused_form_text_value(), Some("é snow"));
+        assert_eq!(view.handle_document_input(&tab).unwrap(), None);
+        assert_eq!(view.focused_form_text_value(), None);
+        view.render(viewport).unwrap();
+        assert!(view.root_scroll_offset().y > 0.0);
+        let Some(NavigationStartOutcome::Started(start)) =
+            view.handle_document_input(&enter).unwrap()
+        else {
+            panic!("expected keyboard submission from the enabled button");
+        };
+        drive(&mut view, NetworkJob::Document(start.into_parts().0));
+        view.render(viewport).unwrap();
+        assert_eq!(view.handle_document_input(&enter).unwrap(), None);
+        assert_eq!(view.handle_document_input(&tab).unwrap(), None);
+        let Some(NavigationStartOutcome::Started(start)) =
+            view.handle_document_input(&enter).unwrap()
+        else {
+            panic!("expected keyboard activation of the result link");
+        };
+        drive(&mut view, NetworkJob::Document(start.into_parts().0));
+        assert_eq!(
+            view.document_url().unwrap().as_str(),
+            format!("{url}/pages/details.html#facts")
+        );
+        let frame = view.render(viewport).unwrap().framebuffer.to_rgba8();
+        assert!(
+            frame
+                .chunks_exact(4)
+                .any(|pixel| pixel == [255, 0, 255, 255])
+        );
+        assert_eq!(server.join().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn http_transport_omits_explicit_credentials_and_bounds_response_reads() {
+        let (url, server) = serve(vec![
+            Reply {
+                path: "/small",
+                status: "200 OK",
+                headers: "Content-Type: text/plain",
+                body: b"abcd",
+            },
+            Reply {
+                path: "/large",
+                status: "200 OK",
+                headers: "Content-Type: text/plain",
+                body: b"abcde",
+            },
+        ]);
+        let mut network = HttpNetwork::new(agent(None));
+        let request = |path, credentials| {
+            let url = WebUrl::parse(&format!("{url}{path}")).unwrap();
+            let origin = url.origin().unwrap();
+            let mut request = FetchRequest::try_new(
+                url,
+                origin,
+                FetchLimits {
+                    max_response_body_bytes: 4,
+                    ..FetchLimits::default()
+                },
+            )
+            .unwrap();
+            request.set_credentials(credentials);
+            request
+                .headers_mut()
+                .append("cookie", "fixture=public-probe")
+                .unwrap();
+            request
+                .headers_mut()
+                .append("authorization", "Qualification public-probe")
+                .unwrap();
+            request.into_network_request()
+        };
+        let cancelled = network
+            .start(request("/cancelled", CredentialsMode::Omit))
+            .unwrap();
+        network.cancel(cancelled).unwrap();
+        assert_eq!(
+            network.poll(cancelled).unwrap_err().kind,
+            FetchErrorKind::InvalidNetworkTicket
+        );
+        let ticket = network
+            .start(request("/small", CredentialsMode::Omit))
+            .unwrap();
+        let NetworkPoll::Complete(response) = network.poll(ticket).unwrap() else {
+            panic!("loopback response was not ready");
+        };
+        assert_eq!(response.body(), b"abcd");
+        let ticket = network
+            .start(request("/large", CredentialsMode::Include))
+            .unwrap();
+        assert_eq!(
+            network.poll(ticket).unwrap_err().kind,
+            FetchErrorKind::ResponseBodyLimitExceeded
+        );
+
+        let requests = server.join().unwrap();
+        assert!(!requests[0].to_ascii_lowercase().contains("\r\ncookie:"));
+        assert!(
+            !requests[0]
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization:")
+        );
+        assert!(
+            requests[1]
+                .to_ascii_lowercase()
+                .contains("\r\ncookie: fixture=public-probe")
+        );
+        assert!(
+            requests[1]
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: qualification public-probe")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "spidermonkey-qualification")]
+    fn window_worker_runs_a_valid_deferred_script_only_when_enabled() {
+        use super::{DocumentLoad, NetworkJob, NetworkReply, spawn_worker};
+        use rarog_engine::{
+            Engine, NavigationRequest, NavigationStartOutcome, RenderOptions, RequestDestination,
+            ViewOptions,
+        };
+        use std::sync::mpsc::channel;
+
+        let cases = [
+            ("/default.html", None, "initial"),
+            ("/invalid.html", Some("Content-Type: text/plain"), "initial"),
+            (
+                "/enabled.html",
+                Some("Content-Type: text/javascript; charset=utf-8"),
+                "ready",
+            ),
+        ];
+        let mut replies = Vec::new();
+        for (path, script_headers, _) in cases {
+            replies.push(Reply {
+                path,
+                status: "200 OK",
+                headers: "Content-Type: text/html; charset=utf-8\r\nSet-Cookie: fixture=public-probe",
+                body: b"<!doctype html><html class=initial><head><script defer src=main.js></script><link rel=stylesheet href=style.css></head><body><p>Catalog</p></body></html>",
+            });
+            replies.push(Reply {
+                path: "/style.css",
+                status: "200 OK",
+                headers: "Content-Type: text/css",
+                body: b"p { width:20px; height:20px } html.initial p { background:red } html.ready p { background:lime }",
+            });
+            if let Some(headers) = script_headers {
+                replies.push(Reply {
+                    path: "/main.js",
+                    status: "200 OK",
+                    headers,
+                    body: b"const root = document.documentElement; if (root.className !== 'initial') throw Error('initial class'); root.className = 'rea' + 'dy'; if (root.className !== 'ready') throw Error('written class');",
+                });
+            }
+        }
+        let (url, server) = serve(replies);
+        let (deliver, receiver) = channel();
+        let jobs = spawn_worker(
+            || NetworkTransport::with_agent(agent(None)),
+            move |reply| deliver.send(reply).is_ok(),
+        )
+        .unwrap();
+        let exchange = |job| {
+            jobs.try_send(job).unwrap();
+            receiver
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap()
+                .unwrap()
+        };
+        let engine = Engine::builder().build().unwrap();
+        let mut view = engine.create_view(ViewOptions::default()).unwrap();
+        let viewport = RenderOptions::default().viewport;
+        let mut disabled = DocumentLoad::default();
+        let mut enabled = DocumentLoad::with_deferred_script().unwrap();
+        let has_color =
+            |rgba: &[u8], color: [u8; 4]| rgba.chunks_exact(4).any(|pixel| pixel == color);
+        for (path, script_headers, expected_class) in cases {
+            let load = if script_headers.is_some() {
+                &mut enabled
+            } else {
+                &mut disabled
+            };
+            let NavigationStartOutcome::Started(start) = view
+                .begin_navigation(NavigationRequest::new(format!("{url}{path}")))
+                .unwrap()
+            else {
+                panic!("expected document request");
+            };
+            let reply = exchange(NetworkJob::Document(start.into_parts().0));
+            let style = load.complete(&mut view, reply, viewport).unwrap().unwrap();
+            assert!(
+                matches!(&style, NetworkJob::Subresource(resource) if resource.destination() == RequestDestination::Style)
+            );
+            let script = load.complete(&mut view, exchange(style), viewport).unwrap();
+            assert_eq!(view.document_element_class(), Some("initial"));
+
+            assert_eq!(script.is_some(), script_headers.is_some());
+            if let Some(script) = script {
+                assert!(
+                    matches!(&script, NetworkJob::Subresource(resource) if resource.destination() == RequestDestination::Script)
+                );
+                let reply = exchange(script);
+                assert!(matches!(
+                    &reply,
+                    NetworkReply::Subresource(_, RequestDestination::Script, Ok(_))
+                ));
+                assert!(load.complete(&mut view, reply, viewport).unwrap().is_none());
+            }
+            assert_eq!(view.document_element_class(), Some(expected_class));
+            let frame = view.render(viewport).unwrap().framebuffer.to_rgba8();
+            let ran = expected_class == "ready";
+            assert_eq!(has_color(&frame, [0, 255, 0, 255]), ran, "{path}");
+            assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran, "{path}");
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 8);
+        for request in [&requests[4], &requests[7]] {
+            let request = request.to_ascii_lowercase();
+            assert!(!request.contains("\r\ncookie:"));
+            assert!(!request.contains("\r\nauthorization:"));
+        }
+    }
+
+    #[test]
+    fn png_decoder_enforces_pixel_budget_and_validates_the_complete_stream() {
+        let limits = ImageResourceLimits {
+            max_pixels_per_resource: 2,
+            max_total_pixels: 2,
+            ..ImageResourceLimits::default()
+        };
+        let image = decode_png("image/png", IMAGE, limits).unwrap();
+        assert_eq!(image.pixels(), [Color::rgb(0, 0, 255), Color::BLACK]);
+        assert!(
+            decode_png(
+                "image/png",
+                IMAGE,
+                ImageResourceLimits {
+                    max_pixels_per_resource: 1,
+                    ..limits
+                }
+            )
+            .is_none()
+        );
+        assert!(decode_png("image/png", &IMAGE[..IMAGE.len() - 3], limits).is_none());
+        assert!(decode_png("image/jpeg", IMAGE, limits).is_none());
+    }
+}

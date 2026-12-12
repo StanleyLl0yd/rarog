@@ -49,9 +49,13 @@ R1 uses `html5ever` for standards-oriented HTML tokenization and tree constructi
 
 R2 pins package `weedle2` 5.0.0 (imported as `weedle`) behind `rarog-webidl::StandardsWebIdlFrontend`. The dependency parses syntax; Rarog owns normalization, validation, binding metadata and the public WebIDL IR. The frontend has a dedicated fuzz target.
 
-### `url` 2.5.7 and `psl` 2.1.226
+### `url` 2.5.9 and `psl` 2.1.226
 
-R2 pins `url` 2.5.7 and `psl` 2.1.226 inside `rarog-url`. External URL and public-suffix representations do not cross the crate boundary; callers consume Rarog-owned URL, origin and site identity types. URL parsing/resolution has a dedicated fuzz target. Document fragment lookup uses `url`'s existing `percent-encoding` 2.3.2 dependency for UTF-8 decoding.
+`rarog-url` pins the patched `url` 2.5.9 and `psl` 2.1.226. Callers consume Rarog-owned URL, origin and site identity types. URL parsing and resolution have a dedicated fuzz target. The workspace and fuzz locks use the same Rust 1.85-compatible IDNA adapter and ICU releases. Document fragment lookup uses `url`'s existing `percent-encoding` 2.3.2 dependency for UTF-8 decoding.
+
+### `ureq` 3.5.2 and `png` 0.18.1
+
+The CLI network renderer confines `ureq` with Rustls and platform certificate verification to its Host transport adapter. It uses `png` for bounded static PNG decoding. The engine receives existing Fetch and image resource types.
 
 ### `harfrust` 0.13.3
 
@@ -59,7 +63,7 @@ R1 uses `harfrust` in `rarog-text-opentype` behind the Rarog-owned shaping inter
 
 ### `skrifa` 0.46.2 and `zeno` 0.3.3
 
-`rarog-paint` uses `skrifa` to read bundled OpenType character maps, metrics and outlines and `zeno` to generate grayscale coverage masks in bounded tiles. The adapters keep font and rasterizer types private. The bundled regular and bold DejaVu Sans Mono and DejaVu Sans faces come from Debian packages `fonts-dejavu-mono` and `fonts-dejavu-core` at `2.37-8`. See the [DejaVu font license](../crates/rarog-paint/assets/LICENSE-DejaVu.txt).
+`rarog-paint` uses `skrifa` to read bundled OpenType character maps, metrics and outlines and `zeno` to generate grayscale coverage masks for document text and edited form values. The adapters keep font and rasterizer types private. The bundled regular and bold DejaVu Sans Mono and DejaVu Sans faces come from Debian packages `fonts-dejavu-mono` and `fonts-dejavu-core` at `2.37-8`. See the [DejaVu font license](../crates/rarog-paint/assets/LICENSE-DejaVu.txt).
 
 ### `mozjs` 0.21.6
 

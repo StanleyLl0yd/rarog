@@ -1,4 +1,4 @@
-use super::{Framebuffer, blend_over, intersection};
+use super::{Framebuffer, blend_over, intersection, pixel_bounds};
 use rarog_layout::{
     FontCoverage, FontFace, FontFaceId, FontFamily, FontMetrics, FontRun, FragmentText,
     PositionedGlyph, ShapedRun, TextDirection, TextRange, grapheme_boundaries,
@@ -260,6 +260,88 @@ impl GlyphRun {
             .iter()
             .map(|g| (g.face.value(), g.id, g.position))
     }
+
+    fn visit_masks(
+        &self,
+        destination: Rect,
+        clipped: Rect,
+        surface: (u32, u32),
+        mut visit: impl FnMut(u32, u32, usize, &[u8]) -> bool,
+    ) -> bool {
+        let first_face = self.first_face;
+        let (Ok(primary), Ok(fallback)) = (
+            FontRef::new(FONT_DATA[first_face]),
+            FontRef::new(FONT_DATA[first_face + 1]),
+        ) else {
+            return false;
+        };
+        let scale_x = destination.size.width / self.layout_width;
+        let scale_y = destination.size.height / self.layout_height;
+        let outline_x = scale_x * self.horizontal_scale / scale_y;
+        let size = Size::new(self.font_size * scale_y);
+        let location = LocationRef::default();
+        let fonts = [primary, fallback];
+        let outlines = fonts.each_ref().map(|font| font.outline_glyphs());
+        let metrics = fonts
+            .each_ref()
+            .map(|font| font.glyph_metrics(size, location));
+
+        for glyph in &self.glyphs {
+            let face = usize::from(glyph.face.value()) - first_face;
+            let id = GlyphId::new(glyph.id);
+            let x = destination.origin.x + glyph.position.x * scale_x;
+            let y = destination.origin.y + glyph.position.y * scale_y;
+            let Some(rect) = glyph_bounds(&metrics[face], id, Point { x, y }, outline_x)
+                .and_then(|rect| intersection(clipped, rect))
+            else {
+                continue;
+            };
+            let Some(outline) = outlines[face].get(id) else {
+                continue;
+            };
+            let (left, top, right, bottom) = pixel_bounds(rect, surface);
+            let mut path = GlyphPath {
+                commands: Vec::new(),
+                x,
+                y,
+                scale_x: outline_x,
+            };
+            if outline
+                .draw(DrawSettings::unhinted(size, location), &mut path)
+                .is_err()
+            {
+                continue;
+            }
+            for tile_y in (top..bottom).step_by(MASK_TILE as usize) {
+                for tile_x in (left..right).step_by(MASK_TILE as usize) {
+                    let width = (right - tile_x).min(MASK_TILE);
+                    let height = (bottom - tile_y).min(MASK_TILE);
+                    let (mask, _) = Mask::new(path.commands.as_slice())
+                        .size(width, height)
+                        .render_offset(zeno::Vector::new(-(tile_x as f32), -(tile_y as f32)))
+                        .render();
+                    if visit(tile_x, tile_y, width as usize, &mask) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn paints_pixel(
+        &self,
+        destination: Rect,
+        clipped: Rect,
+        alpha: u8,
+        surface: (u32, u32),
+    ) -> bool {
+        alpha != 0
+            && self.visit_masks(destination, clipped, surface, |_, _, _, mask| {
+                mask.iter()
+                    .any(|&coverage| coverage_alpha(coverage, alpha) != 0)
+            })
+    }
 }
 
 fn glyph_bounds(
@@ -285,6 +367,10 @@ fn union_bounds(a: Rect, b: Rect) -> Rect {
     Rect::new(left, top, right - left, bottom - top)
 }
 
+fn coverage_alpha(coverage: u8, alpha: u8) -> u8 {
+    ((u16::from(coverage) * u16::from(alpha) + 127) / 255) as u8
+}
+
 impl Framebuffer {
     pub(super) fn draw_text(
         &mut self,
@@ -296,71 +382,23 @@ impl Framebuffer {
         if color.a == 0 {
             return;
         }
-        let first_face = run.first_face;
-        let (Ok(primary), Ok(fallback)) = (
-            FontRef::new(FONT_DATA[first_face]),
-            FontRef::new(FONT_DATA[first_face + 1]),
-        ) else {
-            return;
-        };
-        let scale_x = destination.size.width / run.layout_width;
-        let scale_y = destination.size.height / run.layout_height;
-        let outline_x = scale_x * run.horizontal_scale / scale_y;
-        let size = Size::new(run.font_size * scale_y);
-        let location = LocationRef::default();
-        let fonts = [primary, fallback];
-        let outlines = fonts.each_ref().map(|font| font.outline_glyphs());
-        let metrics = fonts
-            .each_ref()
-            .map(|font| font.glyph_metrics(size, location));
-
-        for glyph in &run.glyphs {
-            let face = usize::from(glyph.face.value()) - first_face;
-            let id = GlyphId::new(glyph.id);
-            let x = destination.origin.x + glyph.position.x * scale_x;
-            let y = destination.origin.y + glyph.position.y * scale_y;
-            let Some(rect) = glyph_bounds(&metrics[face], id, Point { x, y }, outline_x)
-                .and_then(|rect| intersection(clipped, rect))
-            else {
-                continue;
-            };
-            let Some(outline) = outlines[face].get(id) else {
-                continue;
-            };
-            let (left, top, right, bottom) = self.pixel_bounds(rect);
-            let mut path = GlyphPath {
-                commands: Vec::new(),
-                x,
-                y,
-                scale_x: outline_x,
-            };
-            if outline
-                .draw(DrawSettings::unhinted(size, location), &mut path)
-                .is_err()
-            {
-                continue;
-            }
-            for tile_y in (top..bottom).step_by(MASK_TILE as usize) {
-                for tile_x in (left..right).step_by(MASK_TILE as usize) {
-                    let width = (right - tile_x).min(MASK_TILE);
-                    let height = (bottom - tile_y).min(MASK_TILE);
-                    let (mask, _) = Mask::new(path.commands.as_slice())
-                        .size(width, height)
-                        .render_offset(zeno::Vector::new(-(tile_x as f32), -(tile_y as f32)))
-                        .render();
-                    for (row, coverage) in mask.chunks_exact(width as usize).enumerate() {
-                        let start = (tile_y as usize + row) * self.width as usize + tile_x as usize;
-                        for (pixel, &alpha) in self.pixels[start..start + width as usize]
-                            .iter_mut()
-                            .zip(coverage)
-                        {
-                            let alpha = ((u16::from(alpha) * u16::from(color.a) + 127) / 255) as u8;
-                            *pixel = blend_over(*pixel, Color { a: alpha, ..color });
-                        }
+        run.visit_masks(
+            destination,
+            clipped,
+            (self.width, self.height),
+            |tile_x, tile_y, width, mask| {
+                for (row, coverage) in mask.chunks_exact(width).enumerate() {
+                    let start = (tile_y as usize + row) * self.width as usize + tile_x as usize;
+                    for (pixel, &coverage) in
+                        self.pixels[start..start + width].iter_mut().zip(coverage)
+                    {
+                        let alpha = coverage_alpha(coverage, color.a);
+                        *pixel = blend_over(*pixel, Color { a: alpha, ..color });
                     }
                 }
-            }
-        }
+                false
+            },
+        );
     }
 }
 
