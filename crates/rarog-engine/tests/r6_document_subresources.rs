@@ -144,6 +144,131 @@ fn commit_fixture(view: &mut View, html: &str) {
     view.render(VIEWPORT).unwrap();
 }
 
+#[test]
+fn network_html_chooses_utf8_from_bom_http_or_an_early_meta_declaration() {
+    let mut view = new_view(ResourceBudget::default());
+    let options = rarog_engine::RenderOptions {
+        viewport: VIEWPORT,
+        background: Color::WHITE,
+    };
+    let expected = rarog_engine::render_html("<!doctype html><p>Привет</p>", options)
+        .unwrap()
+        .framebuffer
+        .stable_hash64();
+    let other = rarog_engine::render_html("<!doctype html><p>Рарог!</p>", options)
+        .unwrap()
+        .framebuffer
+        .stable_hash64();
+    assert_ne!(expected, other);
+    for (media, prefix) in [
+        ("text/html", "\u{feff}<!doctype html>"),
+        (
+            "text/html; charset=windows-1252",
+            "\u{feff}<!doctype html><meta charset=windows-1252>",
+        ),
+        (
+            "TEXT/HTML; note=\"a;b\"; charset=\"UTF-8\"",
+            "<!doctype html><meta charset=windows-1252>",
+        ),
+        (
+            "text/html; note=\"a; charset=windows-1252\"",
+            "<!doctype html><meta charset=UTF8>",
+        ),
+        (
+            "text/html",
+            "<!doctype html><meta content='text/html; charset=unicode-1-1-utf-8' http-equiv=Content-Type>",
+        ),
+    ] {
+        let (navigation, _) = navigate(&mut view, URL);
+        let page = format!("{prefix}<html class='café'><p>Привет</p>");
+        assert!(
+            matches!(
+                view.complete_navigation(navigation, response(URL, media, page.as_bytes())),
+                NavigationCompletion::Committed(_)
+            ),
+            "{media} {prefix}"
+        );
+        assert_eq!(
+            view.render(VIEWPORT).unwrap().framebuffer.stable_hash64(),
+            expected
+        );
+        assert_eq!(view.document_element_class(), Some("café"));
+    }
+}
+
+#[test]
+fn unsupported_or_invalid_html_encoding_keeps_the_rendered_document() {
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(&mut view, "<!doctype html><p>Keep this page</p>");
+    let before = view.render(VIEWPORT).unwrap().framebuffer.stable_hash64();
+    use NavigationErrorKind as Kind;
+    for (media, body, expected) in [
+        (
+            "text/plain",
+            &b"\xef\xbb\xbf<meta charset=utf-8>"[..],
+            Kind::UnsupportedContentType,
+        ),
+        (
+            "text/html; charset=windows-1252",
+            b"<meta charset=utf-8>",
+            Kind::UnsupportedEncoding,
+        ),
+        (
+            "text/html; charset=utf-8; charset=windows-1252",
+            b"<meta charset=utf-8>",
+            Kind::UnsupportedEncoding,
+        ),
+        (
+            "text/html; note=\"pretend; charset=utf-8\"",
+            b"<p>ASCII is not a declaration</p>",
+            Kind::UnsupportedEncoding,
+        ),
+        (
+            "text/html",
+            b"<meta charset=windows-1252><meta charset=utf-8>",
+            Kind::UnsupportedEncoding,
+        ),
+        (
+            "text/html",
+            b"<!-- <meta charset=utf-8> -->",
+            Kind::UnsupportedEncoding,
+        ),
+        (
+            "text/html",
+            b"<meta content='text/html; charset=utf-8'>",
+            Kind::UnsupportedEncoding,
+        ),
+        (
+            "text/html; charset=utf-8",
+            b"\xfe\xff<p>UTF-16 marker</p>",
+            Kind::UnsupportedEncoding,
+        ),
+        (
+            "text/html",
+            b"<meta charset=utf-8><p>\xff</p>",
+            Kind::InvalidDocumentEncoding,
+        ),
+        (
+            "text/html",
+            b"\xef\xbb\xbf<p>\xff</p>",
+            Kind::InvalidDocumentEncoding,
+        ),
+    ] {
+        let (navigation, _) = navigate(&mut view, URL);
+        let NavigationCompletion::Failed(error) =
+            view.complete_navigation(navigation, response(URL, media, body))
+        else {
+            panic!("expected encoding rejection for {media} and {body:?}");
+        };
+        assert_eq!(error.kind(), expected);
+        assert_eq!(
+            view.render(VIEWPORT).unwrap().framebuffer.stable_hash64(),
+            before
+        );
+        assert!(view.pending_navigation().is_none());
+    }
+}
+
 fn redirect(url: &str, status: u16, locations: &[&str]) -> FetchResponse {
     let mut headers = HeaderList::default();
     for &location in locations {

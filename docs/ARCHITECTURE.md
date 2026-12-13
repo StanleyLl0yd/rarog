@@ -375,7 +375,7 @@ R0 stores an explicit `Namespace` on every `ElementData` and represents the loca
 
 ## HTML parsing boundary
 
-`rarog-html` exposes a decoded streaming-input contract independently of the parser backend. `StreamingInput` accepts UTF-8 chunks and closes explicitly; source spans in parser diagnostics are UTF-8 byte offsets in that decoded stream. Transport bytes and encoding detection/decoding stay outside this interface.
+`rarog-html` exposes a decoded streaming-input contract independently of the parser backend. `StreamingInput` accepts UTF-8 chunks and closes explicitly. Source spans in parser diagnostics are UTF-8 byte offsets in that decoded stream. A separate bounded probe reports the parser's first encoding declaration from the first 1,024 bytes. The engine selects an encoding and decodes the original transport bytes before passing the document to the decoded input interface.
 
 Recoverable syntax problems produce deterministic `ParseDiagnostic` records with a code, severity, source span and message. Contract failures that prevent parsing from starting or completing use `Result::Err`. The canonical entry points are `parse`, `parse_with_diagnostics` and `parse_stream`; `parse_standards*` names remain compatibility aliases rather than a separate parser path.
 
