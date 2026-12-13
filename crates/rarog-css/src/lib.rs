@@ -460,7 +460,7 @@ pub fn style_sharing_key(document: &Document, node: NodeId) -> Option<StyleShari
         classes: element
             .attributes
             .get("class")
-            .map(|value| value.split_whitespace().map(str::to_owned).collect())
+            .map(|value| value.split_ascii_whitespace().map(str::to_owned).collect())
             .unwrap_or_default(),
         inline_style: element.attributes.get("style").cloned(),
     })
@@ -2567,6 +2567,23 @@ mod tests {
                 alignment
             );
         }
+    }
+
+    #[test]
+    fn class_matching_and_style_sharing_use_only_ascii_whitespace() {
+        let (document, node) =
+            document_with_element("div", &[("class", "x\u{a0}ready\u{c}active")]);
+        let styles = StyleSet {
+            stylesheets: vec![Stylesheet::parse(
+                StyleSource::author(1, "test"),
+                ".active { width:10px } .ready { width:20px }",
+            )],
+        };
+        assert_eq!(computed_style(&document, node, &styles).width, Some(10.0));
+        assert_eq!(
+            style_sharing_key(&document, node).unwrap().classes,
+            BTreeSet::from(["x\u{a0}ready".to_owned(), "active".to_owned()])
+        );
     }
 
     #[test]

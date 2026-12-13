@@ -95,7 +95,7 @@ impl CompoundSelector {
             };
             if self.classes.iter().any(|class| {
                 !element_classes
-                    .split_whitespace()
+                    .split_ascii_whitespace()
                     .any(|candidate| candidate == class)
             }) {
                 return false;
