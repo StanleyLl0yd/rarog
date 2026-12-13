@@ -5,6 +5,7 @@ use rarog_engine::{
 };
 use rarog_layout::fragments_for_dom;
 use rarog_paint::{DisplayCommand, DisplayItemId, DisplayList, Framebuffer};
+use rarog_resources::ImageResourceStore;
 use rarog_types::{Color, Point, Rect, Size};
 
 const OPTIONS: RenderOptions = RenderOptions {
@@ -142,6 +143,51 @@ fn document_metadata_and_script_source_stay_out_of_the_frame() {
 }
 
 #[test]
+fn linked_and_emphasized_text_keep_the_line_and_inherited_size() {
+    let plain = render_html("<p style='font-size:24px'>A B Я</p>", OPTIONS).unwrap();
+    let marked_up = render_html(
+        "<p style='font-size:24px'>A \n <a href='/docs'> B </a>\t<em>Я</em></p>",
+        OPTIONS,
+    )
+    .unwrap();
+    let text_rects = marked_up
+        .display_list
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            DisplayCommand::DrawText { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(text_rects.len(), 3);
+    assert!(
+        text_rects
+            .iter()
+            .all(|rect| rect.origin.y == text_rects[0].origin.y)
+    );
+    assert_eq!(ink(&marked_up.framebuffer), ink(&plain.framebuffer));
+}
+
+#[test]
+fn nested_mixed_size_glyphs_match_the_same_inline_siblings() {
+    let nested = render_html(
+        "<p>A <span><b>b </b><em style='font-size:2em'>В</em></span></p>",
+        OPTIONS,
+    )
+    .unwrap();
+    let siblings = render_html(
+        "<p>A <b>b </b><em style='font-size:2em'>В</em></p>",
+        OPTIONS,
+    )
+    .unwrap();
+    assert!(!ink(&siblings.framebuffer).is_empty());
+    assert_eq!(
+        nested.framebuffer.to_rgba8(),
+        siblings.framebuffer.to_rgba8()
+    );
+}
+
+#[test]
 fn inherited_pixel_size_changes_ink_and_respects_paint_clip() {
     let small = render_html("<div><span>Ra Ра</span></div>", OPTIONS).unwrap();
     let large = render_html(
@@ -196,6 +242,27 @@ fn inherited_pixel_size_changes_ink_and_respects_paint_clip() {
         .collect::<Vec<_>>();
     assert!(!expected.is_empty());
     assert_eq!(ink(&framebuffer), expected);
+
+    let images = ImageResourceStore::default();
+    let text_id = list.command_ids()[1];
+    for y in top - 1..=bottom {
+        for x in left - 1..=right {
+            let hit = framebuffer.painted_item_at(
+                &list,
+                &images,
+                Point::default(),
+                Point {
+                    x: x as f32,
+                    y: y as f32,
+                },
+            );
+            assert_eq!(
+                hit,
+                expected.contains(&(x, y)).then_some(text_id),
+                "pixel ({x}, {y})"
+            );
+        }
+    }
 }
 
 #[test]

@@ -24,7 +24,7 @@ fn append_text(document: &mut Document, parent: NodeId, text: &str) -> NodeId {
 fn fragmented_inline_slices_horizontal_edges_across_lines() {
     let mut document = Document::new();
     let root = document.root();
-    let host = append_element(&mut document, root, "");
+    let host = append_element(&mut document, root, "display:block");
     let inline = append_element(
         &mut document,
         host,
@@ -48,14 +48,14 @@ fn fragmented_inline_slices_horizontal_edges_across_lines() {
     assert_eq!(first.boxes.border_box.origin.x, 2.0);
     assert_eq!(first.boxes.padding_box.origin.x, 6.0);
     assert_eq!(first.boxes.content_box.origin.x, 12.0);
-    assert_eq!(first.boxes.content_box.size.width, 24.0);
-    assert_eq!(first.boxes.margin_box.size.width, 36.0);
+    assert_eq!(first.boxes.content_box.size.width, 16.0);
+    assert_eq!(first.boxes.margin_box.size.width, 28.0);
     assert_eq!(first.style.border_width.left, 4.0);
     assert_eq!(first.style.border_width.right, 0.0);
 
     let middle = fragments[1];
     assert_eq!(middle.boxes.margin_box, middle.boxes.content_box);
-    assert_eq!(middle.boxes.content_box.size.width, 24.0);
+    assert_eq!(middle.boxes.content_box.size.width, 16.0);
     assert_eq!(middle.style.border_width.left, 0.0);
     assert_eq!(middle.style.border_width.right, 0.0);
 
@@ -73,7 +73,7 @@ fn fragmented_inline_slices_horizontal_edges_across_lines() {
 fn terminal_right_edge_participates_in_the_last_soft_break() {
     let mut document = Document::new();
     let root = document.root();
-    let host = append_element(&mut document, root, "");
+    let host = append_element(&mut document, root, "display:block");
     let inline = append_element(
         &mut document,
         host,
@@ -91,7 +91,7 @@ fn terminal_right_edge_participates_in_the_last_soft_break() {
     let fragments = fragments_for_dom(&output.fragments, inline);
 
     assert_eq!(fragments.len(), 2);
-    assert_eq!(fragments[0].boxes.content_box.size.width, 48.0);
+    assert_eq!(fragments[0].boxes.content_box.size.width, 40.0);
     assert_eq!(fragments[1].boxes.content_box.size.width, 16.0);
     assert_eq!(fragments[1].boxes.margin_box.size.width, 32.0);
 }

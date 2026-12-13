@@ -12,17 +12,21 @@ use rarog_compositor::{
 use rarog_css::{ComputedStyle, DirtyFlags, InvalidationSet, StyleSet, computed_style};
 use rarog_dom::{Document, MutationError, MutationKind, NodeId, NodeKind};
 use rarog_layout::{
-    Fragment, LayoutNode, LayoutOutput, build_layout_tree, fragment_flow_start_index,
-    fragment_for_dom, fragments_for_dom, layout_document_with_styles, refresh_layout_subtrees,
-    refresh_text_node, relayout_fragment_flow, relayout_fragment_subtree, relayout_tree,
+    Fragment, LayoutNode, LayoutOutput, build_layout_tree, build_layout_tree_with_images,
+    fragment_flow_start_index, fragment_for_dom, fragments_for_dom, layout_document_with_styles,
+    refresh_layout_subtrees, refresh_text_nodes, relayout_fragment_flow, relayout_fragment_subtree,
+    relayout_tree,
 };
 use rarog_paint::{
-    DamageRegion, DisplayCommand, DisplayList, DisplayListError, Framebuffer, FramebufferError,
-    build_display_list, replace_display_items_for_fragment, replace_display_items_for_fragments,
+    ControlTextRasterizer, ControlTextSelection, DamageRegion, DisplayCommand, DisplayList,
+    DisplayListError, Framebuffer, FramebufferError, build_display_list,
+    build_display_list_with_positioned_images, replace_display_items_for_fragment,
+    replace_display_items_for_fragments,
 };
 use rarog_resources::{
-    ImageDecodeOutcome, ImageDecodeQueue, ImageDecodeQueueError, ImageDecodeRequestId,
-    ImageDecodeReservation, ImageDecodeWork, ImageResourceId, ImageResourceRef, ImageResourceStore,
+    DecodedImage, ImageDecodeOutcome, ImageDecodeQueue, ImageDecodeQueueError,
+    ImageDecodeRequestId, ImageDecodeReservation, ImageDecodeWork, ImageResourceId,
+    ImageResourceRef, ImageResourceStore,
 };
 use rarog_types::{Color, Point, Size};
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,6 +96,7 @@ pub enum RenderError {
     DisplayCommandLimitExceeded { commands: usize, limit: usize },
     DisplayListRevisionExhausted,
     InvalidViewportTranslation,
+    ControlFont(&'static str),
     ImageDecode(ImageDecodeQueueError),
     DisplayList(DisplayListError),
     Framebuffer(FramebufferError),
@@ -137,6 +142,7 @@ impl std::fmt::Display for RenderError {
             Self::InvalidViewportTranslation => {
                 formatter.write_str("viewport translation must be finite")
             }
+            Self::ControlFont(error) => write!(formatter, "bundled control font: {error}"),
             Self::ImageDecode(error) => write!(formatter, "{error}"),
             Self::DisplayList(error) => write!(formatter, "{error}"),
             Self::Framebuffer(error) => write!(formatter, "{error}"),
@@ -346,6 +352,38 @@ impl DocumentEditor<'_> {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct FormTextPaint {
+    node: NodeId,
+    value: String,
+    selection: Option<ControlTextSelection>,
+    horizontal_offset: Option<i32>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct ControlPresentation {
+    form_text: Option<FormTextPaint>,
+    focus: Option<NodeId>,
+}
+
+fn focus_box(fragment: &rarog_layout::Fragment) -> bool {
+    let rect = fragment.boxes.border_box;
+    fragment.kind == rarog_layout::FragmentKind::Box
+        && rect.size.width > 0.0
+        && rect.size.height > 0.0
+        && rect.origin.x + rect.size.width > 0.0
+        && rect.origin.y + rect.size.height > 0.0
+}
+
+fn focused_fragment(
+    tree: &rarog_layout::FragmentTree,
+    node: NodeId,
+) -> Option<&rarog_layout::Fragment> {
+    rarog_layout::fragments_for_dom(tree, node)
+        .into_iter()
+        .find(|fragment| focus_box(fragment))
+}
+
 pub struct RenderSession {
     options: RenderOptions,
     limits: RenderLimits,
@@ -360,6 +398,11 @@ pub struct RenderSession {
     viewport_translation: Point,
     image_resources: ImageResourceStore,
     image_decodes: ImageDecodeQueue,
+    linked_stylesheets: BTreeMap<NodeId, String>,
+    document_images: BTreeMap<NodeId, ImageResourceRef>,
+    controls: ControlPresentation,
+    form_text_rasterizer: Option<ControlTextRasterizer>,
+    form_text_image: Option<ImageResourceId>,
     pending_image_refreshes: BTreeMap<ImageResourceId, ImageResourceRef>,
     dirty: DirtyState,
     observability: RenderObservability,
@@ -396,6 +439,11 @@ impl RenderSession {
             viewport_translation: Point::default(),
             image_resources: ImageResourceStore::default(),
             image_decodes: ImageDecodeQueue::default(),
+            linked_stylesheets: BTreeMap::new(),
+            document_images: BTreeMap::new(),
+            controls: ControlPresentation::default(),
+            form_text_rasterizer: None,
+            form_text_image: None,
             pending_image_refreshes: BTreeMap::new(),
             dirty: DirtyState::clean_at(generation),
             observability: output.observability,
@@ -536,18 +584,75 @@ impl RenderSession {
         self.observability
     }
 
+    fn install_linked_stylesheet(&mut self, node: NodeId, css: String) -> Result<(), RenderError> {
+        self.linked_stylesheets.insert(node, css);
+        if let Err(error) = self.resize_render_state(self.options.viewport) {
+            self.linked_stylesheets.remove(&node);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn install_document_image(
+        &mut self,
+        node: NodeId,
+        image: DecodedImage,
+    ) -> Result<(), RenderError> {
+        let reference = self.register_image(image)?;
+        self.document_images.insert(node, reference);
+        if let Err(error) = self.resize_render_state(self.options.viewport) {
+            self.document_images.remove(&node);
+            self.image_resources.remove(reference.id());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn register_image(&mut self, image: DecodedImage) -> Result<ImageResourceRef, RenderError> {
+        let id = self
+            .image_resources
+            .reserve()
+            .map_err(ImageDecodeQueueError::from)?;
+        match self.image_resources.resolve(id, image) {
+            Ok(reference) => Ok(reference),
+            Err(error) => {
+                self.image_resources.remove(id);
+                Err(ImageDecodeQueueError::from(error).into())
+            }
+        }
+    }
+
     pub(crate) fn resize_render_state(&mut self, viewport: Size) -> Result<(), RenderError> {
+        self.resize_render_state_with_controls(viewport, self.controls.clone())
+    }
+
+    fn resize_render_state_with_controls(
+        &mut self,
+        viewport: Size,
+        controls: ControlPresentation,
+    ) -> Result<(), RenderError> {
         validate_viewport_size(viewport)?;
         validate_document_limits(&self.document, self.limits)?;
         let total_started = Instant::now();
 
         let stage_started = Instant::now();
-        let styles = StyleSet::for_document(&self.document);
+        let styles = StyleSet::for_document_with_linked_stylesheets(
+            &self.document,
+            &self.linked_stylesheets,
+        );
         validate_style_limits(&styles, self.limits)?;
         let style = stage_started.elapsed();
 
         let stage_started = Instant::now();
-        let tree = build_layout_tree(&self.document, &styles);
+        let tree = build_layout_tree_with_images(&self.document, &styles, &|node| {
+            let image = self
+                .image_resources
+                .image(*self.document_images.get(&node)?)?;
+            Some(Size {
+                width: image.width() as f32,
+                height: image.height() as f32,
+            })
+        });
         let layout_tree = stage_started.elapsed();
 
         let stage_started = Instant::now();
@@ -557,24 +662,85 @@ impl RenderSession {
         validate_layout_limits(&layout, self.limits)?;
 
         let stage_started = Instant::now();
-        let display_list = build_display_list(&layout.fragments);
-        validate_display_list_limits(&display_list, self.limits)?;
-        let damage = DamageRegion::between(Some(&self.display_list), &display_list);
-        let display_list_revision = next_display_list_revision(
-            self.display_list_revision,
-            &self.display_list,
-            &display_list,
-        )?;
-        let paint_list = stage_started.elapsed();
+        let control_fragment = controls.form_text.as_ref().and_then(|text| {
+            fragment_for_dom(&layout.fragments, text.node).map(|fragment| (text, fragment))
+        });
+        let control_image = if let Some((text, control)) = control_fragment {
+            let rasterizer = match &mut self.form_text_rasterizer {
+                Some(rasterizer) => rasterizer,
+                slot @ None => {
+                    slot.insert(ControlTextRasterizer::new().map_err(RenderError::ControlFont)?)
+                }
+            };
+            match rasterizer
+                .rasterize_in_view(
+                    control.boxes.content_box,
+                    control.style.color,
+                    &text.value,
+                    text.selection,
+                    text.horizontal_offset,
+                )
+                .map_err(ImageDecodeQueueError::from)?
+            {
+                Some((image, rect)) => Some((control.id, self.register_image(image)?, rect)),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let frame = (|| {
+            let mut display_list =
+                build_display_list_with_positioned_images(&layout.fragments, |fragment| {
+                    if let Some((id, image, rect)) = control_image {
+                        if id == fragment.id {
+                            return Some((image, rect));
+                        }
+                    }
+                    let image = *self.document_images.get(&fragment.dom_node?)?;
+                    Some((image, fragment.boxes.content_box))
+                });
+            if let Some(fragment) = controls
+                .focus
+                .and_then(|node| focused_fragment(&layout.fragments, node))
+            {
+                display_list.append_focus_ring(fragment);
+            }
+            validate_display_list_limits(&display_list, self.limits)?;
+            let damage = DamageRegion::between(Some(&self.display_list), &display_list);
+            let revision = next_display_list_revision(
+                self.display_list_revision,
+                &self.display_list,
+                &display_list,
+            )?;
+            let paint_list = stage_started.elapsed();
 
-        let stage_started = Instant::now();
-        let mut framebuffer = Framebuffer::try_new(viewport, self.options.background)?;
-        framebuffer.rasterize_with_images_and_translation(
-            &display_list,
-            &self.image_resources,
-            self.viewport_translation,
-        );
-        let raster = stage_started.elapsed();
+            let stage_started = Instant::now();
+            let mut framebuffer = Framebuffer::try_new(viewport, self.options.background)?;
+            framebuffer.rasterize_with_images_and_translation(
+                &display_list,
+                &self.image_resources,
+                self.viewport_translation,
+            );
+            let raster = stage_started.elapsed();
+            Ok((
+                display_list,
+                damage,
+                revision,
+                framebuffer,
+                paint_list,
+                raster,
+            ))
+        })();
+        let (display_list, damage, display_list_revision, framebuffer, paint_list, raster) =
+            match frame {
+                Ok(frame) => frame,
+                Err(error) => {
+                    if let Some((_, image, _)) = control_image {
+                        self.image_resources.remove(image.id());
+                    }
+                    return Err(error);
+                }
+            };
 
         let generation = self.document.generation();
         self.document.prune_mutations_through(generation);
@@ -585,6 +751,11 @@ impl RenderSession {
         self.display_list_revision = display_list_revision;
         self.damage = damage;
         self.framebuffer = framebuffer;
+        if let Some(id) = self.form_text_image.take() {
+            self.image_resources.remove(id);
+        }
+        self.form_text_image = control_image.map(|(_, image, _)| image.id());
+        self.controls = controls;
         self.pending_image_refreshes.clear();
         self.dirty = DirtyState::clean_at(generation);
         self.observability = RenderObservability {
@@ -608,7 +779,10 @@ impl RenderSession {
         Ok(())
     }
 
-    pub(crate) fn update_render_state(&mut self) -> Result<IncrementalReport, RenderError> {
+    fn update_render_state(
+        &mut self,
+        controls: ControlPresentation,
+    ) -> Result<IncrementalReport, RenderError> {
         validate_document_limits(&self.document, self.limits)?;
         let update_started = Instant::now();
         let from_generation = self.dirty.through_generation();
@@ -628,6 +802,26 @@ impl RenderSession {
         let dirty_nodes = dirty.entries().len();
         let no_document_updates =
             !mutation_history_lost && (mutations.is_empty() || dirty_nodes == 0);
+
+        if self.controls != controls
+            || (!no_document_updates
+                && (!self.linked_stylesheets.is_empty()
+                    || !self.document_images.is_empty()
+                    || controls.form_text.is_some()
+                    || controls.focus.is_some()))
+        {
+            self.resize_render_state_with_controls(self.options.viewport, controls)?;
+            return Ok(IncrementalReport {
+                mode: IncrementalMode::FullRebuild,
+                from_generation,
+                through_generation,
+                dirty_nodes,
+                patched_nodes: 0,
+                retained_display_list: false,
+                styles_rebuilt: true,
+                elapsed: update_started.elapsed(),
+            });
+        }
 
         if no_document_updates && self.pending_image_refreshes.is_empty() {
             dirty.clear();
@@ -985,15 +1179,17 @@ impl RenderSession {
             }
         }
 
-        if !requires_full_rebuild {
-            for node in &text_relayout_nodes {
-                if !refresh_text_node(&mut layout.tree, &self.document, *node) {
-                    requires_full_rebuild = true;
-                    break;
-                }
+        if !requires_full_rebuild && !text_relayout_nodes.is_empty() {
+            if refresh_text_nodes(
+                &mut layout.tree,
+                &self.document,
+                text_relayout_nodes.iter().copied(),
+            ) {
                 geometry_changed = true;
                 subtree_relayout_safe = false;
-                flow_relayout_nodes.insert(*node);
+                flow_relayout_nodes.extend(text_relayout_nodes.iter().copied());
+            } else {
+                requires_full_rebuild = true;
             }
         }
 
@@ -1443,6 +1639,7 @@ fn formatting_boundary_changed(before: ComputedStyle, after: ComputedStyle) -> b
         || before.display_flex != after.display_flex
         || before.display_grid != after.display_grid
         || before.establishes_bfc != after.establishes_bfc
+        || before.white_space != after.white_space
 }
 
 fn retained_structural_parent(
@@ -3664,9 +3861,10 @@ mod tests {
             first.framebuffer.stable_hash64(),
             11_109_257_220_101_835_114
         );
+        // The stylesheet snapshot includes the combined user-agent defaults.
         assert_eq!(
             first.deterministic_signature_hash(),
-            14_418_002_088_662_760_589
+            303_680_016_691_593_916
         );
     }
 }

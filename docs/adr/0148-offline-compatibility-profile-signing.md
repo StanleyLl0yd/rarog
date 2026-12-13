@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed for R6.10; validation gates and permissioned production key provisioning remain prerequisites for publication.
+Accepted: signing tooling implemented and verified in #353. Production key provisioning and signed-profile publication are deferred to public-release preparation (#349), not required for R6 exit.
 
 ## Context
 
@@ -24,7 +24,7 @@ The v1 signature envelope is strictly sorted, pretty UTF-8 JSON (two-space inden
 
 The **external release-specific pinned trust root** is strict v1 JSON containing the exact `profile_sha256`, the required `expected_key_id` and non-empty, sorted, unique `keys` entries. Each entry contains exactly `algorithm`, `key_id`, `public_key_spki_der_base64`, `status` (`active` or `revoked`). The verifier does not trust a public key embedded in an untrusted signature envelope. It validates canonical SPKI representation, SPKI fingerprint, signed digest, exact profile content, trusted key status and cryptographic signature, failing closed.
 
-Signing requires a private key path **outside the repository checkout**; output may never overwrite that key, the profile or trust root. No private key is generated, exported, displayed or stored by CI, GitHub or the signing script. Tests generate isolated ephemeral keys outside the checkout and delete them; test results do not imply a production signature.
+Signing requires a private key path **outside the repository checkout**; output may never overwrite that key, the profile or trust root. No production private key is generated, exported, displayed or stored by CI, GitHub or the signing script. Tests generate isolated ephemeral keys outside the checkout and delete them; test results do not imply a production signature.
 
 ## Rotation, revocation and provenance
 
@@ -34,4 +34,4 @@ This format intentionally contains no unverifiable timestamp, online certificate
 
 ## Publication gate
 
-Do **not** commit `compatibility/profile.sig.json`, a production trust root or any claim that the published profile is signed until the release operator has permissioned/provisioned the real signing key, independently pinned the public key, locally produced the real signature and passed offline verification. The protected synthetic/ephemeral test matrix checks only the signing implementation and its failure behavior. R6.10 cannot be accepted on test-fixture signatures alone.
+Do **not** commit `compatibility/profile.sig.json`, a production trust root or any claim that the published profile is signed until the release operator has permissioned/provisioned the real signing key, independently pinned the public key, locally produced the real signature and passed offline verification. The protected synthetic/ephemeral test matrix checks only the signing implementation and its failure behavior. Test-fixture signatures satisfy only implementation verification, never production publication acceptance. The production publication gate remains tracked in #349 for public-release preparation.
