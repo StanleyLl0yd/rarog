@@ -189,7 +189,7 @@ $env:MOZJS_ATTESTATION = 'strict'
 cargo run --locked -p rarog-shell --features spidermonkey-qualification --bin rarog-window -- --url URL --deferred-script
 ```
 
-The [counter example](examples/counter/index.html) exercises the opt-in button binding. From the repository root, serve only the example on loopback with `python -m http.server 8765 --bind 127.0.0.1 --directory examples/counter`. Use `http://127.0.0.1:8765/` as the URL in the Windows command above. Click Add one and Reset, or use Tab and Enter. The bilingual label, background and window title update together. Only simple, enabled buttons with explicit `type="button"` and an ID support this click path.
+The [counter example](examples/counter/index.html) exercises the opt-in button binding. From the repository root, serve only the example on loopback with `python -m http.server 8765 --bind 127.0.0.1 --directory examples/counter`. Use `http://127.0.0.1:8765/` as the URL in the Windows command above. Click Add one and Reset, or use Tab followed by Enter or Space. The bilingual label, background and window title update together. Only simple, enabled buttons with explicit `type="button"` and an ID support this click path.
 
 ## Development checks
 

@@ -119,7 +119,25 @@ impl View {
         event: &PlatformInputEvent,
         runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        if matches!(
+            event,
+            PlatformInputEvent::Text(TextInputEvent::CompositionStart)
+        ) {
+            self.cancel_keyboard_activation();
+        }
         if let PlatformInputEvent::Keyboard(key) = event {
+            if matches!(&key.key, KeyValue::Character(value) if value == " ")
+                || matches!(&key.key, KeyValue::Named(name) if name == "Space")
+            {
+                return if self.space_activates_button(key) {
+                    self.activate_keyboard_focus(runtime)
+                } else {
+                    Ok(None)
+                };
+            }
+            if key.state == KeyState::Pressed {
+                self.cancel_keyboard_activation();
+            }
             if key.state == KeyState::Pressed
                 && !key.modifiers.control
                 && !key.modifiers.alt

@@ -499,6 +499,7 @@ mod windows {
                 }
             }
             match event {
+                WindowEvent::Focused(false) => self.view.cancel_keyboard_activation(),
                 WindowEvent::CloseRequested => event_loop.exit(),
                 WindowEvent::Resized(_) => {
                     self.resize();

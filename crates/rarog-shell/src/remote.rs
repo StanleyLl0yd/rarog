@@ -1714,6 +1714,34 @@ mod tests {
                         title.ends_with('1') || title.ends_with('2')
                     );
                 }
+                use rarog_platform::{KeyState, PlatformInputEvent};
+                let PlatformInputEvent::Keyboard(mut space) =
+                    super::keyboard_press("Space", false).unwrap()
+                else {
+                    unreachable!()
+                };
+                space.key = rarog_platform::KeyValue::character(" ").unwrap();
+                load.handle_input(&mut view, &super::keyboard_press("Tab", false).unwrap())
+                    .unwrap();
+                view.render(viewport).unwrap();
+                for (state, repeat, count) in [
+                    (KeyState::Released, false, 0),
+                    (KeyState::Pressed, false, 0),
+                    (KeyState::Pressed, true, 0),
+                    (KeyState::Released, false, 1),
+                    (KeyState::Released, false, 1),
+                ] {
+                    space.state = state;
+                    space.repeat = repeat;
+                    load.handle_input(&mut view, &PlatformInputEvent::Keyboard(space.clone()))
+                        .unwrap();
+                    let pixels = view.render(viewport).unwrap().framebuffer.to_rgba8();
+                    assert_eq!(
+                        view.document_title().unwrap(),
+                        format!("Rarog counter — {count}")
+                    );
+                    assert_eq!(has_color(&pixels, [255, 206, 99, 255]), count == 1);
+                }
                 assert!(load.script_runtime.as_ref().unwrap().has_live_document());
                 continue;
             }

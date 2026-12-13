@@ -57,12 +57,14 @@ impl WindowInput {
                 event,
                 is_synthetic: false,
                 ..
-            } => self.key(
-                &event.logical_key,
-                event.state,
-                event.repeat,
-                event.text.as_deref(),
-            ),
+            } => {
+                return self.key_events(
+                    &event.logical_key,
+                    event.state,
+                    event.repeat,
+                    event.text.as_deref(),
+                );
+            }
             WindowEvent::Ime(Ime::Preedit(text, _)) if text.is_empty() => self.end_composition(),
             WindowEvent::Ime(Ime::Preedit(_, _)) if !self.composing => {
                 self.composing = true;
@@ -84,6 +86,34 @@ impl WindowInput {
         [input, None]
     }
 
+    fn key_events(
+        &self,
+        key: &Key,
+        state: ElementState,
+        repeat: bool,
+        text: Option<&str>,
+    ) -> [Option<PlatformInputEvent>; 2] {
+        let translated = self.key(key, state, repeat, text);
+        if (!self.composing || state == ElementState::Released)
+            && (matches!(key, Key::Named(NamedKey::Space))
+                || matches!(key, Key::Character(value) if value == " "))
+        {
+            let space = KeyboardInputEvent {
+                state: if state == ElementState::Pressed {
+                    KeyState::Pressed
+                } else {
+                    KeyState::Released
+                },
+                physical_key: PhysicalKey::Unidentified,
+                key: KeyValue::Character(" ".into()),
+                repeat,
+                modifiers: self.modifiers,
+            };
+            return [Some(PlatformInputEvent::Keyboard(space)), translated];
+        }
+        [translated, None]
+    }
+
     fn key(
         &self,
         key: &Key,
@@ -97,6 +127,7 @@ impl WindowInput {
             Key::Named(NamedKey::Backspace) => Some("Backspace"),
             Key::Named(NamedKey::Enter) => Some("Enter"),
             Key::Named(NamedKey::Tab) => Some("Tab"),
+            Key::Named(NamedKey::Escape) => Some("Escape"),
             _ => None,
         };
         if let Some(name) = name {
@@ -206,6 +237,32 @@ mod tests {
                     Some("a")
                 )
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn space_preserves_text_once_and_reports_release() {
+        let mut input = WindowInput::default();
+        for key in [Key::Named(NamedKey::Space), Key::Character(" ".into())] {
+            assert!(matches!(
+                input.key_events(&key, ElementState::Pressed, false, Some(" ")),
+                [Some(PlatformInputEvent::Keyboard(event)), Some(PlatformInputEvent::Text(TextInputEvent::Commit { text }))]
+                    if event.state == KeyState::Pressed && event.key == KeyValue::Character(" ".into()) && text == " "
+            ));
+            assert!(matches!(
+                input.key_events(&key, ElementState::Released, false, None),
+                [Some(PlatformInputEvent::Keyboard(event)), None] if event.state == KeyState::Released
+            ));
+        }
+        input.composing = true;
+        assert_eq!(
+            input.key_events(
+                &Key::Named(NamedKey::Space),
+                ElementState::Pressed,
+                false,
+                Some(" ")
+            ),
+            [None, None]
         );
     }
 

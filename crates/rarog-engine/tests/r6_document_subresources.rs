@@ -689,6 +689,69 @@ fn document_link_activation_requires_the_same_pointer_anchor_and_frame() {
 }
 
 #[test]
+fn space_requires_a_complete_button_gesture_and_preserves_text_entry() {
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(
+        &mut view,
+        &format!(
+            "{EDITABLE_FORM_STYLE}<a href=/item style='display:block;background:red'>Item</a><form action=/search><input name=q value=a><button name=mode value=go>Search</button></form>"
+        ),
+    );
+    let tab = named_key("Tab");
+    let down = KeyboardInputEvent {
+        key: KeyValue::character(" ").unwrap(),
+        ..named_key("Space")
+    };
+    let up = KeyboardInputEvent {
+        state: KeyState::Released,
+        ..down.clone()
+    };
+    let send = |view: &mut View, key: &KeyboardInputEvent| {
+        assert_eq!(
+            view.handle_document_input(&PlatformInputEvent::Keyboard(key.clone()))
+                .unwrap(),
+            None
+        );
+        view.render(VIEWPORT).unwrap();
+    };
+    for key in [&tab, &down, &up, &tab, &down, &up] {
+        send(&mut view, key);
+    }
+    view.handle_document_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+        text: " ".into(),
+    }))
+    .unwrap();
+    assert_eq!(view.focused_form_text_value(), Some("a "));
+    view.render(VIEWPORT).unwrap();
+    send(&mut view, &tab);
+    send(&mut view, &down);
+    view.cancel_keyboard_activation();
+    send(&mut view, &up);
+    send(&mut view, &down);
+    view.handle_document_input(&PlatformInputEvent::Text(TextInputEvent::CompositionStart))
+        .unwrap();
+    send(&mut view, &up);
+    for key in [&down, &named_key("Escape"), &up] {
+        send(&mut view, key);
+    }
+    let mut modified = down.clone();
+    modified.modifiers.control = true;
+    for key in [&modified, &up, &down, &tab, &tab, &tab, &up, &down] {
+        send(&mut view, key);
+    }
+    let Some(NavigationStartOutcome::Started(start)) = view
+        .handle_document_input(&PlatformInputEvent::Keyboard(up))
+        .unwrap()
+    else {
+        panic!("expected GET submission")
+    };
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/search?q=a+&mode=go"
+    );
+}
+
+#[test]
 fn keyboard_tabindex_order_preserves_host_navigation_policy() {
     let mut view = new_view(ResourceBudget::default());
     commit_fixture(

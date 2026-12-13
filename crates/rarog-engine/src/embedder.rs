@@ -1031,6 +1031,7 @@ impl View {
 
         let navigation = self.allocate_navigation_id()?;
         self.cancel_pointer_activation();
+        self.cancel_keyboard_activation();
         let superseded = self
             .pending_navigation
             .replace(PendingNavigation {
