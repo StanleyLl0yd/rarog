@@ -501,6 +501,28 @@ mod tests {
                     .is_err()
             );
         }
+        let title = "🦅".repeat(2048);
+        let class = "'".repeat(4096);
+        let updates = runtime
+            .evaluate_document_updates(
+                ScriptSource::new("document.title += ''; document.documentElement.className += ''"),
+                Some(&class),
+                &title,
+            )
+            .unwrap();
+        assert_eq!(updates.title, Some(title));
+        assert_eq!(updates.class_name, Some(class));
+        for script in [
+            "document.title = 'x'.repeat(4097)",
+            r"document.title = '\ud800'",
+        ] {
+            assert!(
+                runtime
+                    .evaluate_document_updates(ScriptSource::new(script), None, "")
+                    .is_err()
+            );
+            assert!(runtime.realms.is_empty());
+        }
         let lifecycle = ScriptSource::new(
             r#"const type = 'DOMContentLoaded', root = document.documentElement;
             const fail = () => { throw Error('unexpected dispatch') };

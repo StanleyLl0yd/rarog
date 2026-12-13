@@ -355,7 +355,16 @@ pub struct EvaluationOutcome {
 pub const MAX_DOCUMENT_SCRIPT_BYTES: usize = 64 * 1024;
 pub const MAX_DOCUMENT_CLASS_CODE_UNITS: usize = 4096;
 
-/// A qualification realm for one classic document script and one checked DOM binding.
+pub const MAX_DOCUMENT_TITLE_CODE_UNITS: usize = 4096;
+
+/// Staged writes from a single successful document evaluation.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DocumentUpdates {
+    pub class_name: Option<String>,
+    pub title: Option<String>,
+}
+
+/// A qualification realm for one classic document script.
 pub trait DocumentScriptRuntime {
     /// Return the assigned `document.documentElement.className`, if any, after successful evaluation.
     fn evaluate_document_script(
@@ -363,6 +372,19 @@ pub trait DocumentScriptRuntime {
         source: ScriptSource<'_>,
         initial_class: Option<&str>,
     ) -> Result<Option<String>, ScriptError>;
+
+    fn evaluate_document_updates(
+        &mut self,
+        source: ScriptSource<'_>,
+        initial_class: Option<&str>,
+        _initial_title: &str,
+    ) -> Result<DocumentUpdates, ScriptError> {
+        self.evaluate_document_script(source, initial_class)
+            .map(|class_name| DocumentUpdates {
+                class_name,
+                title: None,
+            })
+    }
 }
 
 pub trait ScriptRuntime {

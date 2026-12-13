@@ -35,6 +35,19 @@ impl WindowSource {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn window_caption(source: &str, title: Option<&str>) -> String {
+    let title: String = title.unwrap_or_default().chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(256)
+        .collect();
+    if title.is_empty() {
+        format!("Rarog GPU — {source}")
+    } else {
+        format!("Rarog GPU — {source} — {title}")
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows {
     use super::WindowSource;
@@ -184,7 +197,18 @@ mod windows {
             if self.loading {
                 "Rarog GPU — Loading".into()
             } else {
-                format!("Rarog GPU — {}", self.input)
+                let origin = self.view.document_url().and_then(|url| {
+                    let host = url.host()?;
+                    let port = url
+                        .port()
+                        .map(|port| format!(":{port}"))
+                        .unwrap_or_default();
+                    Some(format!("{}://{host}{port}", url.scheme()))
+                });
+                super::window_caption(
+                    origin.as_deref().unwrap_or(&self.input),
+                    self.view.document_title().as_deref(),
+                )
             }
         }
 
@@ -314,6 +338,11 @@ mod windows {
 
             match outcome {
                 Ok(PresentationStatus::Presented) => {
+                    if !self.presented && self.network.is_none() {
+                        if let Some(window) = &self.window {
+                            window.set_title(&self.title());
+                        }
+                    }
                     self.presented = true;
                     self.view.complete_frame_request(request_id)?;
                     Ok(())
@@ -493,6 +522,15 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod source_tests {
     use super::WindowSource;
+
+    #[test]
+    fn caption_keeps_source_and_filters_untrusted_title_controls() {
+        assert_eq!(
+            super::window_caption("file", Some("Ка\0т\u{202e}алог\n")),
+            "Rarog GPU — file — Каталог"
+        );
+        assert_eq!(super::window_caption("file", Some("")), "Rarog GPU — file");
+    }
 
     #[test]
     fn deferred_script_requires_an_explicit_network_option() {

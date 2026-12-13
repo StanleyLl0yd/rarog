@@ -1,6 +1,6 @@
-((initial, limit, hadAttribute) => {
+((initial, limit, hadAttribute, initialTitle, titleLimit) => {
     "use strict";
-    const state = { assigned: null };
+    const state = { assigned: null, title: null };
     const element = Object.create(null);
     const current = () => state.assigned ?? initial;
     function assign(text) {
@@ -180,6 +180,24 @@
     const doc = freeze({
         documentElement: element,
         readyState: "interactive",
+        get title() {
+            if (this !== doc) throw new TypeError("document title receiver");
+            if (state.title === null) return initialTitle;
+            let result = "";
+            words.lastIndex = 0;
+            let match;
+            while ((match = exec(words, state.title)) !== null) {
+                if (result) result += " ";
+                result += match[0];
+            }
+            return result;
+        },
+        set title(value) {
+            if (this !== doc) throw new TypeError("document title receiver");
+            const text = `${value}`;
+            if (text.length > titleLimit) throw new RangeError("document title limit");
+            state.title = text;
+        },
         addEventListener(type, callback) { changeListener(this, arguments, true); },
         removeEventListener(type, callback) { changeListener(this, arguments, false); }
     });
@@ -211,7 +229,6 @@
         }
         dispatch(true);
         if (!stopped) dispatch(false);
-        return state.assigned;
     };
     return state;
 })
