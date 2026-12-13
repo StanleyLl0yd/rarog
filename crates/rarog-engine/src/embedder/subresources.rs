@@ -4,7 +4,7 @@ use super::{
     is_same_origin_http,
 };
 use crate::RenderError;
-use rarog_dom::{Document, ElementData, NodeId};
+use rarog_dom::{Document, ElementData, NodeId, NodeKind};
 use rarog_fetch::{
     CredentialsMode, FetchLimits, FetchRequest, FetchResponse, NetworkRequest, RedirectMode,
     RequestDestination as FetchDestination, RequestMode,
@@ -12,7 +12,7 @@ use rarog_fetch::{
 use rarog_resources::{DecodedImage, ImageResourceLimits};
 use rarog_script::{
     DocumentScriptRuntime, MAX_DOCUMENT_CLASS_CODE_UNITS, MAX_DOCUMENT_SCRIPT_BYTES,
-    ScriptErrorKind, ScriptSource,
+    MAX_DOCUMENT_TITLE_CODE_UNITS, ScriptErrorKind, ScriptSource,
 };
 use rarog_url::WebUrl;
 use std::{collections::BTreeMap, fmt};
@@ -123,6 +123,35 @@ impl View {
     pub fn document_element_class(&self) -> Option<&str> {
         let (_, element) = document_element(self.session.as_ref()?.document())?;
         element.attributes.get("class").map(String::as_str)
+    }
+
+    /// The first HTML title with ASCII whitespace collapsed, bounded for host presentation.
+    pub fn document_title(&self) -> Option<String> {
+        let document = self.session.as_ref()?.document();
+        let id = title_element(document)?;
+        let mut result = String::new();
+        let mut space = false;
+        let mut units = 0;
+        for child in document.children(id)? {
+            if let NodeKind::Text(text) = &document.node(*child)?.kind {
+                for ch in text.chars() {
+                    if ch.is_ascii_whitespace() {
+                        space = !result.is_empty();
+                        continue;
+                    }
+                    units += usize::from(space) + ch.len_utf16();
+                    if units > MAX_DOCUMENT_TITLE_CODE_UNITS {
+                        return None;
+                    }
+                    if space {
+                        result.push(' ');
+                        space = false;
+                    }
+                    result.push(ch);
+                }
+            }
+        }
+        Some(result)
     }
 
     /// Discover a bounded batch for a committed network document after its first render.
@@ -372,37 +401,100 @@ impl View {
         }
         let source = std::str::from_utf8(body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body))
             .map_err(|_| Error::InvalidScriptEncoding)?;
+        let initial_title = self.document_title();
         let Some(session) = self.session.as_mut() else {
             return Ok(false);
         };
         let Some((element, attributes)) = document_element(session.document()) else {
             return Ok(false);
         };
+        if initial_title.is_none() && title_element(session.document()).is_some() {
+            return Err(Error::ByteLimitExceeded);
+        }
         let initial_class = attributes.attributes.get("class").map(String::as_str);
         self.document_subresources.accepted_bytes = accepted_bytes;
-        let class = runtime
-            .evaluate_document_script(
+        let updates = runtime
+            .evaluate_document_updates(
                 ScriptSource::named(source, script.url.as_str()),
                 initial_class,
+                initial_title.as_deref().unwrap_or_default(),
             )
             .map_err(|error| Error::ScriptEvaluationFailed(error.kind))?;
-        if let Some(class) = class {
-            if class
-                .encode_utf16()
-                .take(MAX_DOCUMENT_CLASS_CODE_UNITS + 1)
-                .count()
-                > MAX_DOCUMENT_CLASS_CODE_UNITS
+        for (value, limit) in [
+            (&updates.class_name, MAX_DOCUMENT_CLASS_CODE_UNITS),
+            (&updates.title, MAX_DOCUMENT_TITLE_CODE_UNITS),
+        ] {
+            if value
+                .as_ref()
+                .is_some_and(|s| s.encode_utf16().take(limit + 1).count() > limit)
             {
                 return Err(Error::ByteLimitExceeded);
             }
+        }
+        if let Some(title) = updates.title {
+            // Validate structural edits and the class write together before publishing either.
+            let mut candidate = session.document().clone();
+            write_title(&mut candidate, title)?;
+            if let Some(class) = updates.class_name {
+                candidate
+                    .set_attribute(element, "class", class)
+                    .map_err(|_| Error::ScriptMutationFailed)?;
+            }
+            crate::validate_document_limits(&candidate, session.limits)
+                .map_err(|_| Error::ScriptMutationFailed)?;
+            session.document = candidate;
+        } else if let Some(class) = updates.class_name {
             session
                 .document_mut()
                 .set_attribute(element, "class", class)
                 .map_err(|_| Error::ScriptMutationFailed)?;
-            self.frame_scheduler.request(FrameCause::SceneChange);
+        } else {
+            return Ok(true);
         }
+        self.frame_scheduler.request(FrameCause::SceneChange);
         Ok(true)
     }
+}
+
+fn title_element(document: &Document) -> Option<NodeId> {
+    html_elements(document)
+        .find(|(_, e)| e.tag_name.as_str() == "title")
+        .map(|(id, _)| id)
+}
+
+fn write_title(document: &mut Document, text: String) -> Result<(), DocumentSubresourceError> {
+    use DocumentSubresourceError::ScriptMutationFailed;
+    let title = match title_element(document) {
+        Some(id) => id,
+        None => {
+            let (head, _) = html_elements(document)
+                .find(|(_, e)| e.tag_name.as_str() == "head")
+                .ok_or(ScriptMutationFailed)?;
+            document
+                .append_new(head, NodeKind::Element(ElementData::html("title")))
+                .map_err(|_| ScriptMutationFailed)?
+        }
+    };
+    // Parsed HTML titles contain RCDATA. Reject unsupported structures without
+    // repeatedly detaching siblings from an untrusted child list.
+    match document.children(title).ok_or(ScriptMutationFailed)? {
+        [] => {}
+        &[child] if text.is_empty() => {
+            return document.detach(child).map_err(|_| ScriptMutationFailed);
+        }
+        &[child] => {
+            return document
+                .set_text(child, text)
+                .map_err(|_| ScriptMutationFailed);
+        }
+        _ => return Err(ScriptMutationFailed),
+    }
+    if !text.is_empty() {
+        document
+            .append_new(title, NodeKind::Text(text))
+            .map_err(|_| ScriptMutationFailed)?;
+    }
+    Ok(())
 }
 
 fn document_element(document: &Document) -> Option<(NodeId, &ElementData)> {

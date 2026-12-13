@@ -1851,3 +1851,89 @@ fn mismatched_media_and_invalid_stylesheet_bytes_never_reach_the_renderer() {
         original
     );
 }
+
+#[test]
+fn document_title_writes_are_atomic_bounded_and_scoped_to_navigation() {
+    struct Update(String);
+    impl DocumentScriptRuntime for Update {
+        fn evaluate_document_script(
+            &mut self,
+            _: ScriptSource<'_>,
+            _: Option<&str>,
+        ) -> Result<Option<String>, ScriptError> {
+            panic!("expected title binding")
+        }
+
+        fn evaluate_document_updates(
+            &mut self,
+            _: ScriptSource<'_>,
+            _: Option<&str>,
+            _: &str,
+        ) -> Result<rarog_script::DocumentUpdates, ScriptError> {
+            Ok(rarog_script::DocumentUpdates {
+                class_name: Some("changed".into()),
+                title: Some(self.0.clone()),
+            })
+        }
+    }
+
+    fn update(view: &mut View, title: &str) -> Result<bool, DocumentSubresourceError> {
+        let script = view
+            .begin_document_subresources_with_deferred_script()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .into_parts()
+            .0;
+        view.complete_deferred_document_script(
+            script,
+            response(
+                "https://app.example.test/catalog/main.js",
+                "text/javascript",
+                b"1",
+            ),
+            &mut Update(title.to_owned()),
+        )
+    }
+
+    let mut view = new_view(ResourceBudget {
+        max_text_scalars: 64,
+        ..ResourceBudget::default()
+    });
+    let script = "<script defer src=main.js></script>";
+    commit_fixture(&mut view, script);
+    assert_eq!(view.document_title(), None);
+    assert_eq!(
+        update(&mut view, "  🦅\n  Каталог\u{a0}книг <b>  "),
+        Ok(true)
+    );
+    view.render(VIEWPORT).unwrap();
+    assert_eq!(
+        view.document_title().as_deref(),
+        Some("🦅 Каталог\u{a0}книг <b>")
+    );
+    assert_eq!(view.document_element_class(), Some("changed"));
+
+    let page = format!("<title>Old</title><title>Other</title>{script}");
+    for (title, error) in [
+        (
+            "x".repeat(65),
+            DocumentSubresourceError::ScriptMutationFailed,
+        ),
+        (
+            "🦅".repeat(2049),
+            DocumentSubresourceError::ByteLimitExceeded,
+        ),
+    ] {
+        commit_fixture(&mut view, &page);
+        assert_eq!(update(&mut view, &title), Err(error));
+        assert_eq!(view.document_title().as_deref(), Some("Old"));
+        assert_eq!(view.document_element_class(), None);
+    }
+    commit_fixture(&mut view, &page);
+    assert_eq!(update(&mut view, ""), Ok(true));
+    view.render(VIEWPORT).unwrap();
+    assert_eq!(view.document_title().as_deref(), Some(""));
+    commit_fixture(&mut view, "<p>Other page</p>");
+    assert_eq!(view.document_title(), None);
+}

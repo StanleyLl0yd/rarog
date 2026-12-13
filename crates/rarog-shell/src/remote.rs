@@ -1500,7 +1500,7 @@ mod tests {
                 path,
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8\r\nSet-Cookie: fixture=public-probe",
-                body: b"<!doctype html><html class=initial><head><script defer src=main.js></script><link rel=stylesheet href=style.css></head><body><p>Catalog</p></body></html>",
+                body: b"<!doctype html><html class=initial><head><title> Catalog   &amp; Books </title><script defer src=main.js></script><link rel=stylesheet href=style.css></head><body><p>Catalog</p></body></html>",
             });
             replies.push(Reply {
                 path: "/style.css",
@@ -1519,10 +1519,14 @@ mod tests {
                         br#"document.documentElement.className = 'pending';
                             document.addEventListener('DOMContentLoaded', () => {
                                 document.documentElement.className = 'ready';
+                                document.title = 'discarded';
                                 throw Error('abort');
                             });"#
                     } else if path == "/loaded.html" {
                         br#"document.addEventListener('DOMContentLoaded', () => {
+                                if (document.title !== 'Catalog & Books') throw Error('original');
+                                document.title = '  \u041c\u0438\u0440\t  &   Books ';
+                                if (document.title !== '\u041c\u0438\u0440 & Books') throw Error('updated');
                                 document.documentElement.classList.replace('pending', 'ready');
                             });
                             document.documentElement.className = 'pending';"#
@@ -1591,6 +1595,16 @@ mod tests {
             }
             assert_eq!(view.document_element_class(), Some(expected_class));
             let frame = view.render(viewport).unwrap().framebuffer.to_rgba8();
+            let expected_title = if path == "/loaded.html" {
+                "Мир & Books"
+            } else {
+                "Catalog & Books"
+            };
+            assert_eq!(
+                view.document_title().as_deref(),
+                Some(expected_title),
+                "{path}"
+            );
             let ran = expected_class == "ready";
             assert_eq!(has_color(&frame, [0, 255, 0, 255]), ran, "{path}");
             assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran, "{path}");
