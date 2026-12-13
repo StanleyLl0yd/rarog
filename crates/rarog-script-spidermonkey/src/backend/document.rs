@@ -17,7 +17,7 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
         initial_class: Option<&str>,
     ) -> Result<Option<String>, ScriptError> {
         source.ensure_byte_limit(MAX_DOCUMENT_SCRIPT_BYTES)?;
-        let setup = class_binding_source(initial_class.unwrap_or_default())?;
+        let setup = class_binding_source(initial_class)?;
         let realm = self
             .create_realm(ScriptRealmLimits::try_new(MAX_DOCUMENT_SCRIPT_BYTES, 2)?)?
             .id();
@@ -102,34 +102,19 @@ impl SpiderMonkeyRuntime<'_> {
     }
 }
 
-fn class_binding_source(initial: &str) -> Result<String, ScriptError> {
+fn class_binding_source(initial: Option<&str>) -> Result<String, ScriptError> {
     let mut literal = String::new();
-    for (index, unit) in initial.encode_utf16().enumerate() {
+    for (index, unit) in initial.unwrap_or_default().encode_utf16().enumerate() {
         if index == MAX_DOCUMENT_CLASS_CODE_UNITS {
             return Err(class_limit());
         }
         write!(&mut literal, "\\u{unit:04x}").map_err(|_| binding_failed())?;
     }
     // The setup runs before guest code and returns state that is never placed on the global.
+    let binding = include_str!("document.js");
     Ok(format!(
-        r#"(() => {{
-        const state = {{ assigned: null }};
-        const element = Object.create(null);
-        Object.defineProperty(element, 'className', {{
-            get() {{
-                if (this !== element) throw new TypeError('document element receiver');
-                return state.assigned ?? "{literal}";
-            }},
-            set(value) {{
-                if (this !== element) throw new TypeError('document element receiver');
-                const text = `${{value}}`;
-                if (text.length > {MAX_DOCUMENT_CLASS_CODE_UNITS}) throw new RangeError('document class limit');
-                state.assigned = text;
-            }}
-        }});
-        Object.defineProperty(globalThis, 'document', {{ value: Object.freeze({{ documentElement: element }}) }});
-        return state;
-    }})()"#
+        r#"{binding}("{literal}", {MAX_DOCUMENT_CLASS_CODE_UNITS}, {})"#,
+        initial.is_some()
     ))
 }
 

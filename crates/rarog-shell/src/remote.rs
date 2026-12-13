@@ -1474,6 +1474,11 @@ mod tests {
             ("/default.html", None, "initial"),
             ("/invalid.html", Some("Content-Type: text/plain"), "initial"),
             (
+                "/throw.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
+            (
                 "/enabled.html",
                 Some("Content-Type: text/javascript; charset=utf-8"),
                 "ready",
@@ -1498,7 +1503,15 @@ mod tests {
                     path: "/main.js",
                     status: "200 OK",
                     headers,
-                    body: b"const root = document.documentElement; if (root.className !== 'initial') throw Error('initial class'); root.className = 'rea' + 'dy'; if (root.className !== 'ready') throw Error('written class');",
+                    body: if path == "/throw.html" {
+                        b"document.documentElement.classList.add('ready'); throw Error('abort');"
+                    } else {
+                        br#"const root = document.documentElement;
+                            if (!root.classList.contains('initial')) throw Error('initial class');
+                            root.classList.remove('initial');
+                            root.classList.add('ready');
+                            if (root.className !== 'ready') throw Error('written class');"#
+                    },
                 });
             }
         }
@@ -1562,8 +1575,8 @@ mod tests {
             assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran, "{path}");
         }
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 8);
-        for request in [&requests[4], &requests[7]] {
+        assert_eq!(requests.len(), 11);
+        for request in [&requests[4], &requests[7], &requests[10]] {
             let request = request.to_ascii_lowercase();
             assert!(!request.contains("\r\ncookie:"));
             assert!(!request.contains("\r\nauthorization:"));

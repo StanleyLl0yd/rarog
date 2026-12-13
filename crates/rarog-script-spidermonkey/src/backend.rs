@@ -460,6 +460,47 @@ mod tests {
                 .unwrap(),
             Some(format!("{initial} changed")),
         );
+        let tokens = ScriptSource::new(
+            r#"const root = document.documentElement;
+            const list = root.classList;
+            if (list.length !== 2 || list.item(1) !== 'Б' || list.item(2) !== null) throw Error();
+            list.value = 'first old Б last';
+            if (!list.replace('last', 'first') || String(list) !== 'first old Б') throw Error();
+            if (!list.replace('first', 'Б') || list.value !== 'Б old') throw Error();
+            if (list.replace('absent', 'bad')) throw Error();
+            list.add('Б', 'ready', 'ready');
+            list.remove('old', 'absent');
+            if (!list.contains('ready') || list.toggle('ready')) throw Error();
+            if (!list.toggle('active', true) || !list.toggle('active', true)) throw Error();
+            if (list.toggle('missing', false) || root.className !== 'Б active') throw Error();
+            root.className = 'x  x\ty';
+            if (list.length !== 2 || !list.contains('y')) throw Error();
+            for (const bad of ['', 'a b', 'a\fb']) {
+                try { list.add('partial', bad); } catch { continue; }
+                throw Error();
+            }
+            if (root.className !== 'x  x\ty') throw Error();
+            try { list.add('z'.repeat(4096)); } catch {}
+            list.add('__proto__', 'a\u00a0b');"#,
+        );
+        assert_eq!(
+            runtime
+                .evaluate_document_script(tokens, Some("old Б old"))
+                .unwrap(),
+            Some("x y __proto__ a\u{a0}b".into()),
+        );
+        for script in [
+            "document.documentElement.classList.add('x'.repeat(4097))",
+            "document.documentElement.classList.remove('ok', 'two words')",
+            "document.documentElement.classList.toggle('ready'); throw Error()",
+            "document.documentElement.classList.add.call({}, 'bad')",
+        ] {
+            assert!(
+                runtime
+                    .evaluate_document_script(ScriptSource::new(script), None)
+                    .is_err()
+            );
+        }
         let thrown = ScriptSource::new(
             "document.documentElement.className = 'discarded'; throw Error('abort');",
         );
