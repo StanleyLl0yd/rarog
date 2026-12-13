@@ -1472,6 +1472,11 @@ mod tests {
 
         let cases = [
             ("/default.html", None, "initial"),
+            (
+                "/class.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
             ("/invalid.html", Some("Content-Type: text/plain"), "initial"),
             (
                 "/throw.html",
@@ -1493,20 +1498,25 @@ mod tests {
                 Some("Content-Type: text/javascript; charset=utf-8"),
                 "ready",
             ),
+            ("/reference.html", None, "initial"),
         ];
         let mut replies = Vec::new();
         for (path, script_headers, _) in cases {
             replies.push(Reply {
                 path,
                 status: "200 OK",
-                headers: "Content-Type: text/html; charset=utf-8\r\nSet-Cookie: fixture=public-probe",
-                body: b"<!doctype html><html class=initial><head><title> Catalog   &amp; Books </title><script defer src=main.js></script><link rel=stylesheet href=style.css></head><body><p id=label>Catalog</p><span id=empty></span></body></html>",
+                headers: "Content-Type: text/html\r\nSet-Cookie: fixture=public-probe",
+                body: if path == "/reference.html" {
+                    "<!doctype html><html class=initial><head><meta charset=utf-8><title> Catalog   &amp; Books </title><link rel=stylesheet href=style.css></head><body><p id=label class=updated>Книга!</p><span id=empty></span></body></html>".as_bytes()
+                } else {
+                    "<!doctype html><html class=initial><head><meta charset=utf-8><title> Catalog   &amp; Books </title><script defer src=main.js></script><link rel=stylesheet href=style.css></head><body><p id=label class=old>Книга</p><span id=empty></span></body></html>".as_bytes()
+                },
             });
             replies.push(Reply {
                 path: "/style.css",
                 status: "200 OK",
                 headers: "Content-Type: text/css",
-                body: b"p { width:20px; height:20px } html.initial p { background:red } html.ready p { background:lime }",
+                body: b"p { width:20px; height:20px } html.initial p { background:red } html.ready p { background:lime } html.initial p.updated { background:blue }",
             });
             if let Some(headers) = script_headers {
                 replies.push(Reply {
@@ -1515,18 +1525,26 @@ mod tests {
                     headers,
                     body: if path == "/throw.html" {
                         b"document.documentElement.classList.add('ready'); throw Error('abort');"
+                    } else if path == "/class.html" {
+                        br#"const label = document.getElementById('label');
+                            const list = label.classList;
+                            document.addEventListener('DOMContentLoaded', () => {
+                                if (!list.replace('old', 'updated') || label.className !== 'updated') throw Error('class');
+                                label.textContent += '!';
+                            });"#
                     } else if path == "/callback-error.html" {
                         br#"document.documentElement.className = 'pending';
                             document.addEventListener('DOMContentLoaded', () => {
                                 document.documentElement.className = 'ready';
                                 document.title = 'discarded';
+                                document.getElementById('label').classList.add('updated');
                                 document.getElementById('label').textContent = 'discarded';
                                 throw Error('abort');
                             });"#
                     } else if path == "/loaded.html" {
                         br#"document.addEventListener('DOMContentLoaded', () => {
                                 const label = document.getElementById('label');
-                                if (!label || label.textContent !== 'Catalog' ||
+                                if (!label || label.textContent !== '\u041a\u043d\u0438\u0433\u0430' ||
                                     label !== document.getElementById('label') ||
                                     document.getElementById('missing') !== null) throw Error('lookup');
                                 label.textContent = '\u041c\u0438\u0440';
@@ -1539,7 +1557,7 @@ mod tests {
                             document.documentElement.className = 'pending';"#
                     } else {
                         br#"const root = document.documentElement;
-                            if (document.getElementById('label').textContent !== 'Catalog') throw Error('stale');
+                            if (document.getElementById('label').textContent !== '\u041a\u043d\u0438\u0433\u0430') throw Error('stale');
                             if (!root.classList.contains('initial')) throw Error('initial class');
                             root.classList.remove('initial');
                             root.classList.add('ready');
@@ -1571,6 +1589,7 @@ mod tests {
             |rgba: &[u8], color: [u8; 4]| rgba.chunks_exact(4).any(|pixel| pixel == color);
         let mut original = None;
         let mut changed = None;
+        let mut styled = None;
         for (path, script_headers, expected_class) in cases {
             let load = if script_headers.is_some() {
                 &mut enabled
@@ -1616,6 +1635,11 @@ mod tests {
                 "{path}"
             );
             match path {
+                "/class.html" => styled = Some(frame.clone()),
+                "/reference.html" => assert!(
+                    styled.as_ref() == Some(&frame),
+                    "scripted frame differs from static HTML"
+                ),
                 "/default.html" => original = Some(frame.clone()),
                 "/callback-error.html" => assert!(original.as_ref() == Some(&frame)),
                 "/loaded.html" => changed = Some(frame.clone()),
@@ -1624,10 +1648,12 @@ mod tests {
             }
             let ran = expected_class == "ready";
             assert_eq!(has_color(&frame, [0, 255, 0, 255]), ran, "{path}");
-            assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran, "{path}");
+            let blue = matches!(path, "/class.html" | "/reference.html");
+            assert_eq!(has_color(&frame, [0, 0, 255, 255]), blue, "{path}");
+            assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran && !blue, "{path}");
         }
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 17);
+        assert_eq!(requests.len(), 22);
         for request in requests.iter().skip(4).step_by(3) {
             let request = request.to_ascii_lowercase();
             assert!(!request.contains("\r\ncookie:"));

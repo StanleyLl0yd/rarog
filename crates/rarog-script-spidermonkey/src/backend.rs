@@ -527,22 +527,42 @@ mod tests {
             rarog_script::TextTarget {
                 id: "__proto__",
                 text: "Книга",
+                class_name: Some("old old"),
             },
-            rarog_script::TextTarget { id: "x", text: "" },
+            rarog_script::TextTarget {
+                id: "x",
+                text: "",
+                class_name: None,
+            },
         ];
         let edits = runtime.evaluate_with_text_targets(ScriptSource::new(r#"
             const item = document.getElementById('__proto__');
             if (item.textContent !== 'Книга' || document.getElementById('constructor') !== null) throw 1;
+            item.classList.replace("old", "новый");
             item.textContent = null;
             const x = document.getElementById('x');
+            x.classList.remove('unknown');
+            if (x.className || item.className !== 'новый' || document.documentElement.className) throw 3;
             x.textContent = '<b>literal</b>';
             if (x.textContent !== '<b>literal</b>' || item.textContent !== '') throw 2;
         "#), None, "", &targets).unwrap();
         assert_eq!(
-            edits.text,
-            vec![(0, String::new()), (1, "<b>literal</b>".to_string())]
+            edits.elements,
+            vec![
+                rarog_script::ElementEdit {
+                    index: 0,
+                    text: Some(String::new()),
+                    class_name: Some("новый".into())
+                },
+                rarog_script::ElementEdit {
+                    index: 1,
+                    text: Some("<b>literal</b>".into()),
+                    class_name: None
+                }
+            ]
         );
         for source in [
+            "document.getElementById('x').className = 'x'.repeat(4097)",
             "document.getElementById('x').textContent = 'x'.repeat(4097)",
             r"document.getElementById('x').textContent = '\ud800'",
         ] {

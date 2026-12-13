@@ -360,18 +360,26 @@ pub const MAX_DOCUMENT_TITLE_CODE_UNITS: usize = 4096;
 pub const MAX_TEXT_TARGETS: usize = 32;
 pub const MAX_TEXT_CODE_UNITS: usize = 4096;
 
-/// Text-only projections in document order, with no DOM handles.
+/// Simple element projections in document order, with no DOM handles.
 #[derive(Clone, Copy, Debug)]
 pub struct TextTarget<'a> {
     pub id: &'a str,
     pub text: &'a str,
+    pub class_name: Option<&'a str>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ElementEdit {
+    pub index: usize,
+    pub text: Option<String>,
+    pub class_name: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ScriptEdits {
     pub document: DocumentUpdates,
     /// Replacements indexed by the supplied text target list.
-    pub text: Vec<(usize, String)>,
+    pub elements: Vec<ElementEdit>,
 }
 
 /// Staged writes from a single successful document evaluation.
@@ -413,7 +421,7 @@ pub trait DocumentScriptRuntime {
         self.evaluate_document_updates(source, initial_class, initial_title)
             .map(|document| ScriptEdits {
                 document,
-                text: Vec::new(),
+                elements: Vec::new(),
             })
     }
 }

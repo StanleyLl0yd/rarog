@@ -1965,7 +1965,14 @@ fn text_targets_reject_invalid_edits_before_publishing_document_changes() {
                     class_name: Some("bad".into()),
                     title: Some("bad".into()),
                 },
-                text: std::mem::take(&mut self.0),
+                elements: std::mem::take(&mut self.0)
+                    .into_iter()
+                    .map(|(index, text)| rarog_script::ElementEdit {
+                        index,
+                        text: Some(text),
+                        class_name: Some("changed".into()),
+                    })
+                    .collect(),
             })
         }
     }

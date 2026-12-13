@@ -435,25 +435,43 @@ impl View {
                 return Err(Error::ByteLimitExceeded);
             }
         }
-        if updates.title.is_some() || !edits.text.is_empty() {
+        if updates.title.is_some() || !edits.elements.is_empty() {
             // Validate structural edits and the class write together before publishing either.
             let mut candidate = session.document().clone();
             if let Some(title) = updates.title {
                 write_title(&mut candidate, title)?;
             }
-            if edits.text.len() > nodes.len() {
+            if edits.elements.len() > nodes.len() {
                 return Err(Error::ScriptMutationFailed);
             }
             let mut used = [false; MAX_TEXT_TARGETS];
-            for (index, text) in edits.text {
+            for edit in edits.elements {
+                let index = edit.index;
                 let node = *nodes.get(index).ok_or(Error::ScriptMutationFailed)?;
                 if std::mem::replace(&mut used[index], true) {
                     return Err(Error::ScriptMutationFailed);
                 }
-                if text.encode_utf16().take(MAX_TEXT_CODE_UNITS + 1).count() > MAX_TEXT_CODE_UNITS {
-                    return Err(Error::ByteLimitExceeded);
+                if let Some(text) = edit.text {
+                    if text.encode_utf16().take(MAX_TEXT_CODE_UNITS + 1).count()
+                        > MAX_TEXT_CODE_UNITS
+                    {
+                        return Err(Error::ByteLimitExceeded);
+                    }
+                    write_text(&mut candidate, node, text)?;
                 }
-                write_text(&mut candidate, node, text)?;
+                if let Some(class) = edit.class_name {
+                    if class
+                        .encode_utf16()
+                        .take(MAX_DOCUMENT_CLASS_CODE_UNITS + 1)
+                        .count()
+                        > MAX_DOCUMENT_CLASS_CODE_UNITS
+                    {
+                        return Err(Error::ByteLimitExceeded);
+                    }
+                    candidate
+                        .set_attribute(node, "class", class)
+                        .map_err(|_| Error::ScriptMutationFailed)?;
+                }
             }
             if let Some(class) = updates.class_name {
                 candidate
@@ -504,9 +522,11 @@ fn text_targets(document: &Document) -> (Vec<NodeId>, Vec<TextTarget<'_>>) {
             },
             _ => continue,
         };
+        let class_name = element.attributes.get("class").map(String::as_str);
         let units = id
             .encode_utf16()
             .chain(text.encode_utf16())
+            .chain(class_name.unwrap_or_default().encode_utf16())
             .take(remaining + 1)
             .count();
         if units > remaining {
@@ -514,7 +534,11 @@ fn text_targets(document: &Document) -> (Vec<NodeId>, Vec<TextTarget<'_>>) {
         }
         remaining -= units;
         nodes.push(node);
-        targets.push(TextTarget { id, text });
+        targets.push(TextTarget {
+            id,
+            text,
+            class_name,
+        });
     }
     (nodes, targets)
 }

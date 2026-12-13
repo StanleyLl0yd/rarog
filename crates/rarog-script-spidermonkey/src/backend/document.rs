@@ -159,16 +159,23 @@ impl SpiderMonkeyRuntime<'_> {
                     )
                 })
             };
-            let mut text = Vec::new();
+            let mut elements = Vec::new();
             for index in 0..count {
-                let key =
-                    std::ffi::CString::new(format!("text{index}")).map_err(|_| binding_failed())?;
-                if let Some(value) = read(&key, MAX_TEXT_CODE_UNITS)? {
-                    text.push((index, value));
+                let key = |prefix: &str| {
+                    std::ffi::CString::new(format!("{prefix}{index}")).map_err(|_| binding_failed())
+                };
+                let text = read(&key("text")?, MAX_TEXT_CODE_UNITS)?;
+                let class_name = read(&key("class")?, MAX_DOCUMENT_CLASS_CODE_UNITS)?;
+                if text.is_some() || class_name.is_some() {
+                    elements.push(rarog_script::ElementEdit {
+                        index,
+                        text,
+                        class_name,
+                    });
                 }
             }
             Ok(ScriptEdits {
-                text,
+                elements,
                 document: DocumentUpdates {
                     class_name: read(c"assigned", MAX_DOCUMENT_CLASS_CODE_UNITS)?,
                     title: read(c"title", MAX_DOCUMENT_TITLE_CODE_UNITS)?,
@@ -206,7 +213,15 @@ fn binding_source(
         remaining -= target.id.encode_utf16().count();
         let text = literal(target.text, remaining)?;
         remaining -= target.text.encode_utf16().count();
-        write!(entries, r#"["{id}","{text}"],"#).map_err(|_| binding_failed())?;
+        let classes = match target.class_name {
+            Some(value) => {
+                let escaped = literal(value, remaining)?;
+                remaining -= value.encode_utf16().count();
+                format!(r#""{escaped}""#)
+            }
+            None => "null".to_owned(),
+        };
+        write!(entries, r#"["{id}","{text}",{classes}],"#).map_err(|_| binding_failed())?;
     }
     // The setup runs before guest code and returns state that is never placed on the global.
     let binding = include_str!("document.js");
