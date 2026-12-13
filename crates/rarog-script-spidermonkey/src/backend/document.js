@@ -148,6 +148,70 @@
             set: setClass
         }
     });
-    Object.defineProperty(globalThis, "document", { value: Object.freeze({ documentElement: element }) });
+    const freeze = Object.freeze;
+    const call = Reflect.apply;
+    const listeners = new NativeSet();
+    const loaded = "DOMContentLoaded";
+    function changeListener(receiver, args, register) {
+        if (receiver !== doc || args.length < 2) throw new TypeError("document listener invocation");
+        const type = `${args[0]}`;
+        const callback = args[1];
+        if (callback == null) return;
+        if (typeof callback !== "function" && typeof callback !== "object") {
+            throw new TypeError("invalid listener");
+        }
+        const options = args.length > 2 ? args[2] : undefined;
+        const dictionary = options != null && (typeof options === "object" || typeof options === "function");
+        const capture = dictionary ? !!options.capture : !!options;
+        const once = register && dictionary && !!options.once;
+        if (register && dictionary && options.signal != null) throw new TypeError("unsupported signal");
+        if (type !== loaded) return;
+        let existing;
+        visit(listeners, entry => {
+            if (entry.callback === callback && entry.capture === capture) existing = entry;
+        });
+        if (!register) {
+            remove(listeners, existing);
+        } else if (!existing) {
+            if (count(listeners) >= 128) throw new RangeError("document listener limit");
+            add(listeners, { callback, capture, once });
+        }
+    }
+    const doc = freeze({
+        documentElement: element,
+        readyState: "interactive",
+        addEventListener(type, callback) { changeListener(this, arguments, true); },
+        removeEventListener(type, callback) { changeListener(this, arguments, false); }
+    });
+    Object.defineProperty(globalThis, "document", { value: doc });
+
+    state.finish = () => {
+        let stopped = false;
+        let immediate = false;
+        const event = freeze({
+            type: loaded, target: doc, currentTarget: doc, eventPhase: 2,
+            bubbles: true, cancelable: false, defaultPrevented: false,
+            preventDefault() {},
+            stopPropagation() { stopped = true; },
+            stopImmediatePropagation() { stopped = immediate = true; }
+        });
+        function dispatch(capture) {
+            // Snapshot each phase, but honor removals before a listener's turn.
+            const snapshot = new NativeSet();
+            visit(listeners, entry => {
+                if (entry.capture === capture) add(snapshot, entry);
+            });
+            visit(snapshot, entry => {
+                if (immediate || !has(listeners, entry)) return;
+                if (entry.once) remove(listeners, entry);
+                const callback = entry.callback;
+                if (typeof callback === "function") call(callback, doc, [event]);
+                else call(callback.handleEvent, callback, [event]);
+            });
+        }
+        dispatch(true);
+        if (!stopped) dispatch(false);
+        return state.assigned;
+    };
     return state;
 })

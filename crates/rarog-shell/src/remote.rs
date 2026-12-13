@@ -1479,6 +1479,16 @@ mod tests {
                 "initial",
             ),
             (
+                "/callback-error.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
+            (
+                "/loaded.html",
+                Some("Content-Type: text/javascript"),
+                "ready",
+            ),
+            (
                 "/enabled.html",
                 Some("Content-Type: text/javascript; charset=utf-8"),
                 "ready",
@@ -1505,6 +1515,17 @@ mod tests {
                     headers,
                     body: if path == "/throw.html" {
                         b"document.documentElement.classList.add('ready'); throw Error('abort');"
+                    } else if path == "/callback-error.html" {
+                        br#"document.documentElement.className = 'pending';
+                            document.addEventListener('DOMContentLoaded', () => {
+                                document.documentElement.className = 'ready';
+                                throw Error('abort');
+                            });"#
+                    } else if path == "/loaded.html" {
+                        br#"document.addEventListener('DOMContentLoaded', () => {
+                                document.documentElement.classList.replace('pending', 'ready');
+                            });
+                            document.documentElement.className = 'pending';"#
                     } else {
                         br#"const root = document.documentElement;
                             if (!root.classList.contains('initial')) throw Error('initial class');
@@ -1575,8 +1596,8 @@ mod tests {
             assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran, "{path}");
         }
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 11);
-        for request in [&requests[4], &requests[7], &requests[10]] {
+        assert_eq!(requests.len(), 17);
+        for request in requests.iter().skip(4).step_by(3) {
             let request = request.to_ascii_lowercase();
             assert!(!request.contains("\r\ncookie:"));
             assert!(!request.contains("\r\nauthorization:"));
