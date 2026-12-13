@@ -523,6 +523,37 @@ mod tests {
             );
             assert!(runtime.realms.is_empty());
         }
+        let targets = [
+            rarog_script::TextTarget {
+                id: "__proto__",
+                text: "Книга",
+            },
+            rarog_script::TextTarget { id: "x", text: "" },
+        ];
+        let edits = runtime.evaluate_with_text_targets(ScriptSource::new(r#"
+            const item = document.getElementById('__proto__');
+            if (item.textContent !== 'Книга' || document.getElementById('constructor') !== null) throw 1;
+            item.textContent = null;
+            const x = document.getElementById('x');
+            x.textContent = '<b>literal</b>';
+            if (x.textContent !== '<b>literal</b>' || item.textContent !== '') throw 2;
+        "#), None, "", &targets).unwrap();
+        assert_eq!(
+            edits.text,
+            vec![(0, String::new()), (1, "<b>literal</b>".to_string())]
+        );
+        for source in [
+            "document.getElementById('x').textContent = 'x'.repeat(4097)",
+            r"document.getElementById('x').textContent = '\ud800'",
+        ] {
+            assert!(
+                runtime
+                    .evaluate_with_text_targets(ScriptSource::new(source), None, "", &targets)
+                    .is_err()
+            );
+            assert!(runtime.realms.is_empty());
+        }
+
         let lifecycle = ScriptSource::new(
             r#"const type = 'DOMContentLoaded', root = document.documentElement;
             const fail = () => { throw Error('unexpected dispatch') };

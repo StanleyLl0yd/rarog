@@ -1500,7 +1500,7 @@ mod tests {
                 path,
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8\r\nSet-Cookie: fixture=public-probe",
-                body: b"<!doctype html><html class=initial><head><title> Catalog   &amp; Books </title><script defer src=main.js></script><link rel=stylesheet href=style.css></head><body><p>Catalog</p></body></html>",
+                body: b"<!doctype html><html class=initial><head><title> Catalog   &amp; Books </title><script defer src=main.js></script><link rel=stylesheet href=style.css></head><body><p id=label>Catalog</p><span id=empty></span></body></html>",
             });
             replies.push(Reply {
                 path: "/style.css",
@@ -1520,10 +1520,17 @@ mod tests {
                             document.addEventListener('DOMContentLoaded', () => {
                                 document.documentElement.className = 'ready';
                                 document.title = 'discarded';
+                                document.getElementById('label').textContent = 'discarded';
                                 throw Error('abort');
                             });"#
                     } else if path == "/loaded.html" {
                         br#"document.addEventListener('DOMContentLoaded', () => {
+                                const label = document.getElementById('label');
+                                if (!label || label.textContent !== 'Catalog' ||
+                                    label !== document.getElementById('label') ||
+                                    document.getElementById('missing') !== null) throw Error('lookup');
+                                label.textContent = '\u041c\u0438\u0440';
+                                document.getElementById('empty').textContent = 'Hello';
                                 if (document.title !== 'Catalog & Books') throw Error('original');
                                 document.title = '  \u041c\u0438\u0440\t  &   Books ';
                                 if (document.title !== '\u041c\u0438\u0440 & Books') throw Error('updated');
@@ -1532,6 +1539,7 @@ mod tests {
                             document.documentElement.className = 'pending';"#
                     } else {
                         br#"const root = document.documentElement;
+                            if (document.getElementById('label').textContent !== 'Catalog') throw Error('stale');
                             if (!root.classList.contains('initial')) throw Error('initial class');
                             root.classList.remove('initial');
                             root.classList.add('ready');
@@ -1561,6 +1569,8 @@ mod tests {
         let mut enabled = DocumentLoad::with_deferred_script().unwrap();
         let has_color =
             |rgba: &[u8], color: [u8; 4]| rgba.chunks_exact(4).any(|pixel| pixel == color);
+        let mut original = None;
+        let mut changed = None;
         for (path, script_headers, expected_class) in cases {
             let load = if script_headers.is_some() {
                 &mut enabled
@@ -1605,6 +1615,13 @@ mod tests {
                 Some(expected_title),
                 "{path}"
             );
+            match path {
+                "/default.html" => original = Some(frame.clone()),
+                "/callback-error.html" => assert!(original.as_ref() == Some(&frame)),
+                "/loaded.html" => changed = Some(frame.clone()),
+                "/enabled.html" => assert!(changed.as_ref().is_some_and(|pixels| pixels != &frame)),
+                _ => {}
+            }
             let ran = expected_class == "ready";
             assert_eq!(has_color(&frame, [0, 255, 0, 255]), ran, "{path}");
             assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran, "{path}");

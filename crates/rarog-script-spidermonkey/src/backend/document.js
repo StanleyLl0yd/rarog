@@ -1,4 +1,4 @@
-((initial, limit, hadAttribute, initialTitle, titleLimit) => {
+((initial, limit, hadAttribute, initialTitle, titleLimit, targets, textLimit) => {
     "use strict";
     const state = { assigned: null, title: null };
     const element = Object.create(null);
@@ -177,7 +177,30 @@
             add(listeners, { callback, capture, once });
         }
     }
+    const byId = Object.create(null);
+    for (let i = 0; i < targets.length; i++) {
+        const [id, initialText] = targets[i];
+        const key = "text" + i;
+        state[key] = null;
+        const target = freeze({
+            get textContent() {
+                if (this !== target) throw new TypeError("text receiver");
+                return state[key] ?? initialText;
+            },
+            set textContent(value) {
+                if (this !== target) throw new TypeError("text receiver");
+                const text = value == null ? "" : `${value}`;
+                if (text.length > textLimit) throw new RangeError("element text limit");
+                state[key] = text;
+            }
+        });
+        if (id && !byId[id]) byId[id] = target;
+    }
     const doc = freeze({
+        getElementById(id) {
+            if (this !== doc || !arguments.length) throw new TypeError("document lookup");
+            return byId[`${id}`] ?? null;
+        },
         documentElement: element,
         readyState: "interactive",
         get title() {

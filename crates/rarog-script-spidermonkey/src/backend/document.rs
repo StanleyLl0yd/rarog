@@ -9,8 +9,9 @@ use mozjs::rust::wrappers2::{
 };
 use rarog_script::{
     DocumentScriptRuntime, DocumentUpdates, MAX_DOCUMENT_CLASS_CODE_UNITS,
-    MAX_DOCUMENT_SCRIPT_BYTES, MAX_DOCUMENT_TITLE_CODE_UNITS, RootedValueId, ScriptCompletion,
-    ScriptError, ScriptErrorKind, ScriptRealmLimits, ScriptRuntime, ScriptSource,
+    MAX_DOCUMENT_SCRIPT_BYTES, MAX_DOCUMENT_TITLE_CODE_UNITS, MAX_TEXT_CODE_UNITS,
+    MAX_TEXT_TARGETS, RootedValueId, ScriptCompletion, ScriptEdits, ScriptError, ScriptErrorKind,
+    ScriptRealmLimits, ScriptRuntime, ScriptSource, TextTarget,
 };
 use std::fmt::Write;
 use std::time::Instant;
@@ -31,10 +32,24 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
         initial_class: Option<&str>,
         initial_title: &str,
     ) -> Result<DocumentUpdates, ScriptError> {
+        self.evaluate_with_text_targets(source, initial_class, initial_title, &[])
+            .map(|edits| edits.document)
+    }
+
+    fn evaluate_with_text_targets(
+        &mut self,
+        source: ScriptSource<'_>,
+        initial_class: Option<&str>,
+        initial_title: &str,
+        targets: &[TextTarget<'_>],
+    ) -> Result<ScriptEdits, ScriptError> {
         source.ensure_byte_limit(MAX_DOCUMENT_SCRIPT_BYTES)?;
-        let setup = binding_source(initial_class, initial_title)?;
+        let setup = binding_source(initial_class, initial_title, targets)?;
         let realm = self
-            .create_realm(ScriptRealmLimits::try_new(MAX_DOCUMENT_SCRIPT_BYTES, 2)?)?
+            .create_realm(ScriptRealmLimits::try_new(
+                MAX_DOCUMENT_SCRIPT_BYTES.max(setup.len()),
+                2,
+            )?)?
             .id();
         let result = (|| {
             let binding = self.evaluate(
@@ -52,7 +67,7 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
                     "document script threw",
                 ));
             }
-            self.finish_document(binding, started)
+            self.finish_document(binding, started, targets.len())
         })();
         self.destroy_realm(realm)?;
         result
@@ -64,7 +79,8 @@ impl SpiderMonkeyRuntime<'_> {
         &mut self,
         binding: RootedValueId,
         started: Instant,
-    ) -> Result<DocumentUpdates, ScriptError> {
+        count: usize,
+    ) -> Result<ScriptEdits, ScriptError> {
         let state = self
             .realms
             .get(&binding.realm())
@@ -101,7 +117,7 @@ impl SpiderMonkeyRuntime<'_> {
                 ));
             }
             let mut read = |key: &std::ffi::CStr, limit| {
-                // SAFETY: both keys identify own data properties on the private rooted object.
+                // SAFETY: all keys identify own data properties on the private rooted object.
                 if !unsafe {
                     JS_GetProperty(
                         &mut cx,
@@ -143,9 +159,20 @@ impl SpiderMonkeyRuntime<'_> {
                     )
                 })
             };
-            Ok(DocumentUpdates {
-                class_name: read(c"assigned", MAX_DOCUMENT_CLASS_CODE_UNITS)?,
-                title: read(c"title", MAX_DOCUMENT_TITLE_CODE_UNITS)?,
+            let mut text = Vec::new();
+            for index in 0..count {
+                let key =
+                    std::ffi::CString::new(format!("text{index}")).map_err(|_| binding_failed())?;
+                if let Some(value) = read(&key, MAX_TEXT_CODE_UNITS)? {
+                    text.push((index, value));
+                }
+            }
+            Ok(ScriptEdits {
+                text,
+                document: DocumentUpdates {
+                    class_name: read(c"assigned", MAX_DOCUMENT_CLASS_CODE_UNITS)?,
+                    title: read(c"title", MAX_DOCUMENT_TITLE_CODE_UNITS)?,
+                },
             })
         })
     }
@@ -162,13 +189,29 @@ fn literal(value: &str, limit: usize) -> Result<String, ScriptError> {
     Ok(literal)
 }
 
-fn binding_source(initial: Option<&str>, title: &str) -> Result<String, ScriptError> {
+fn binding_source(
+    initial: Option<&str>,
+    title: &str,
+    targets: &[TextTarget<'_>],
+) -> Result<String, ScriptError> {
     let class = literal(initial.unwrap_or_default(), MAX_DOCUMENT_CLASS_CODE_UNITS)?;
     let title = literal(title, MAX_DOCUMENT_TITLE_CODE_UNITS)?;
+    if targets.len() > MAX_TEXT_TARGETS {
+        return Err(binding_limit());
+    }
+    let mut entries = String::new();
+    let mut remaining = MAX_TEXT_CODE_UNITS;
+    for target in targets {
+        let id = literal(target.id, remaining)?;
+        remaining -= target.id.encode_utf16().count();
+        let text = literal(target.text, remaining)?;
+        remaining -= target.text.encode_utf16().count();
+        write!(entries, r#"["{id}","{text}"],"#).map_err(|_| binding_failed())?;
+    }
     // The setup runs before guest code and returns state that is never placed on the global.
     let binding = include_str!("document.js");
     Ok(format!(
-        r#"{binding}("{class}", {MAX_DOCUMENT_CLASS_CODE_UNITS}, {}, "{title}", {MAX_DOCUMENT_TITLE_CODE_UNITS})"#,
+        r#"{binding}("{class}", {MAX_DOCUMENT_CLASS_CODE_UNITS}, {}, "{title}", {MAX_DOCUMENT_TITLE_CODE_UNITS}, [{entries}], {MAX_TEXT_CODE_UNITS})"#,
         initial.is_some()
     ))
 }

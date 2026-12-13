@@ -1812,3 +1812,70 @@ fn document_title_writes_are_atomic_bounded_and_scoped_to_navigation() {
     commit_fixture(&mut view, "<p>Other page</p>");
     assert_eq!(view.document_title(), None);
 }
+
+#[test]
+fn text_targets_reject_invalid_edits_before_publishing_document_changes() {
+    struct InvalidEdits(Vec<(usize, String)>);
+    impl DocumentScriptRuntime for InvalidEdits {
+        fn evaluate_document_script(
+            &mut self,
+            _: ScriptSource<'_>,
+            _: Option<&str>,
+        ) -> Result<Option<String>, ScriptError> {
+            panic!("expected text binding")
+        }
+        fn evaluate_with_text_targets(
+            &mut self,
+            _: ScriptSource<'_>,
+            _: Option<&str>,
+            _: &str,
+            targets: &[rarog_script::TextTarget<'_>],
+        ) -> Result<rarog_script::ScriptEdits, ScriptError> {
+            assert_eq!(
+                targets.iter().map(|t| (t.id, t.text)).collect::<Vec<_>>(),
+                [("a", "Первый"), ("b", "")]
+            );
+            Ok(rarog_script::ScriptEdits {
+                document: rarog_script::DocumentUpdates {
+                    class_name: Some("bad".into()),
+                    title: Some("bad".into()),
+                },
+                text: std::mem::take(&mut self.0),
+            })
+        }
+    }
+    let mut view = new_view(ResourceBudget::default());
+    for edits in [
+        vec![(0, "change".to_owned()), (2, "invalid".to_owned())],
+        vec![(0, "change".to_owned()), (0, "duplicate".to_owned())],
+        vec![(1, "x".repeat(4097))],
+    ] {
+        commit_fixture(
+            &mut view,
+            "<title>Original</title><script defer src=main.js></script><div id=n><p id=a>Первый</p></div><p id=a>Second</p><span id=b></span>",
+        );
+        let before = view.render(VIEWPORT).unwrap().framebuffer.to_rgba8();
+        let script = view
+            .begin_document_subresources_with_deferred_script()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(
+            view.complete_deferred_document_script(
+                script,
+                response(
+                    "https://app.example.test/catalog/main.js",
+                    "text/javascript",
+                    b"1"
+                ),
+                &mut InvalidEdits(edits)
+            )
+            .is_err()
+        );
+        assert_eq!(view.document_element_class(), None);
+        assert_eq!(view.document_title().as_deref(), Some("Original"));
+        assert!(view.render(VIEWPORT).unwrap().framebuffer.to_rgba8() == before);
+    }
+}

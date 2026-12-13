@@ -12,7 +12,8 @@ use rarog_fetch::{
 use rarog_resources::{DecodedImage, ImageResourceLimits};
 use rarog_script::{
     DocumentScriptRuntime, MAX_DOCUMENT_CLASS_CODE_UNITS, MAX_DOCUMENT_SCRIPT_BYTES,
-    MAX_DOCUMENT_TITLE_CODE_UNITS, ScriptErrorKind, ScriptSource,
+    MAX_DOCUMENT_TITLE_CODE_UNITS, MAX_TEXT_CODE_UNITS, MAX_TEXT_TARGETS, ScriptErrorKind,
+    ScriptSource, TextTarget,
 };
 use rarog_url::WebUrl;
 use std::{collections::BTreeMap, fmt};
@@ -413,13 +414,16 @@ impl View {
         }
         let initial_class = attributes.attributes.get("class").map(String::as_str);
         self.document_subresources.accepted_bytes = accepted_bytes;
-        let updates = runtime
-            .evaluate_document_updates(
+        let (nodes, targets) = text_targets(session.document());
+        let edits = runtime
+            .evaluate_with_text_targets(
                 ScriptSource::named(source, script.url.as_str()),
                 initial_class,
                 initial_title.as_deref().unwrap_or_default(),
+                &targets,
             )
             .map_err(|error| Error::ScriptEvaluationFailed(error.kind))?;
+        let updates = edits.document;
         for (value, limit) in [
             (&updates.class_name, MAX_DOCUMENT_CLASS_CODE_UNITS),
             (&updates.title, MAX_DOCUMENT_TITLE_CODE_UNITS),
@@ -431,10 +435,26 @@ impl View {
                 return Err(Error::ByteLimitExceeded);
             }
         }
-        if let Some(title) = updates.title {
+        if updates.title.is_some() || !edits.text.is_empty() {
             // Validate structural edits and the class write together before publishing either.
             let mut candidate = session.document().clone();
-            write_title(&mut candidate, title)?;
+            if let Some(title) = updates.title {
+                write_title(&mut candidate, title)?;
+            }
+            if edits.text.len() > nodes.len() {
+                return Err(Error::ScriptMutationFailed);
+            }
+            let mut used = [false; MAX_TEXT_TARGETS];
+            for (index, text) in edits.text {
+                let node = *nodes.get(index).ok_or(Error::ScriptMutationFailed)?;
+                if std::mem::replace(&mut used[index], true) {
+                    return Err(Error::ScriptMutationFailed);
+                }
+                if text.encode_utf16().take(MAX_TEXT_CODE_UNITS + 1).count() > MAX_TEXT_CODE_UNITS {
+                    return Err(Error::ByteLimitExceeded);
+                }
+                write_text(&mut candidate, node, text)?;
+            }
             if let Some(class) = updates.class_name {
                 candidate
                     .set_attribute(element, "class", class)
@@ -456,6 +476,49 @@ impl View {
     }
 }
 
+fn text_targets(document: &Document) -> (Vec<NodeId>, Vec<TextTarget<'_>>) {
+    let mut nodes = Vec::new();
+    let mut targets = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut remaining = MAX_TEXT_CODE_UNITS;
+    for (node, element) in html_elements(document) {
+        let Some(id) = element.attributes.get("id").filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if seen.len() == MAX_TEXT_TARGETS {
+            break;
+        }
+        if !seen.insert(id)
+            || !matches!(
+                element.tag_name.as_str(),
+                "p" | "span" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+            )
+        {
+            continue;
+        }
+        let text = match document.children(node) {
+            Some([]) => "",
+            Some([child]) => match document.node(*child).map(|child| &child.kind) {
+                Some(NodeKind::Text(text)) => text.as_str(),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let units = id
+            .encode_utf16()
+            .chain(text.encode_utf16())
+            .take(remaining + 1)
+            .count();
+        if units > remaining {
+            continue;
+        }
+        remaining -= units;
+        nodes.push(node);
+        targets.push(TextTarget { id, text });
+    }
+    (nodes, targets)
+}
+
 fn title_element(document: &Document) -> Option<NodeId> {
     html_elements(document)
         .find(|(_, e)| e.tag_name.as_str() == "title")
@@ -475,9 +538,16 @@ fn write_title(document: &mut Document, text: String) -> Result<(), DocumentSubr
                 .map_err(|_| ScriptMutationFailed)?
         }
     };
-    // Parsed HTML titles contain RCDATA. Reject unsupported structures without
-    // repeatedly detaching siblings from an untrusted child list.
-    match document.children(title).ok_or(ScriptMutationFailed)? {
+    write_text(document, title, text)
+}
+
+fn write_text(
+    document: &mut Document,
+    node: NodeId,
+    text: String,
+) -> Result<(), DocumentSubresourceError> {
+    use DocumentSubresourceError::ScriptMutationFailed;
+    match document.children(node).ok_or(ScriptMutationFailed)? {
         [] => {}
         &[child] if text.is_empty() => {
             return document.detach(child).map_err(|_| ScriptMutationFailed);
@@ -491,7 +561,7 @@ fn write_title(document: &mut Document, text: String) -> Result<(), DocumentSubr
     }
     if !text.is_empty() {
         document
-            .append_new(title, NodeKind::Text(text))
+            .append_new(node, NodeKind::Text(text))
             .map_err(|_| ScriptMutationFailed)?;
     }
     Ok(())
