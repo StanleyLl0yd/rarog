@@ -207,6 +207,7 @@ pub enum NavigationErrorKind {
     InvalidUrl,
     UnsupportedScheme,
     NavigationIdentitySpaceExhausted,
+    DocumentScriptFailed,
     FetchPolicy,
     MissingResponseUrl,
     UnexpectedResponseUrl,
@@ -1096,13 +1097,14 @@ impl View {
         if self.active_exchange() != Some(NavigationExchangeId { navigation, hop: 0 }) {
             return NavigationCompletion::Stale;
         }
-        self.finish_navigation(navigation, response)
+        self.finish_navigation(navigation, response, None)
     }
 
     fn finish_navigation(
         &mut self,
         navigation: NavigationId,
         response: FetchResponse,
+        runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
     ) -> NavigationCompletion {
         let pending = self
             .pending_navigation
@@ -1118,6 +1120,9 @@ impl View {
                     .headers()
                     .get_first("content-security-policy")
                     .is_some();
+                if let Some(runtime) = runtime {
+                    self.retire_script(runtime);
+                }
                 if let Err(error) = self.install_document(LoadedDocument {
                     source,
                     base_url: BaseUrl::new(final_url.as_str()),
@@ -1253,8 +1258,8 @@ impl View {
         });
         self.loaded = Some(document);
         self.viewport = None;
-        self.session = None;
         self.document_subresources = subresources::DocumentSubresources::default();
+        self.session = None;
         self.form_text_input = None;
         self.keyboard_focus = None;
         self.cancel_pointer_activation();

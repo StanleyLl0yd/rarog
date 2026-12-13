@@ -93,7 +93,7 @@ impl fmt::Display for DocumentSubresourceError {
                 write!(formatter, "deferred document script failed ({kind:?})")
             }
             Self::ScriptMutationFailed => {
-                formatter.write_str("deferred script class assignment could not be committed")
+                formatter.write_str("document script edits could not be committed")
             }
             Self::ImageDecodeFailed => {
                 formatter.write_str("embedder could not decode the raster image")
@@ -115,6 +115,7 @@ struct PendingSubresource {
 pub(super) struct DocumentSubresources {
     pub(super) navigation: Option<NavigationId>,
     pending: BTreeMap<DocumentSubresourceId, PendingSubresource>,
+    interactive: Option<(rarog_script::RealmId, Vec<NodeId>)>,
     accepted_bytes: usize,
     pub(super) presentation_pending: bool,
 }
@@ -355,7 +356,7 @@ impl View {
         Ok(true)
     }
 
-    /// Run the validated response in the supplied qualification runtime and commit its class assignment.
+    /// Run the validated response in the supplied qualification runtime and commit its staged edits.
     pub fn complete_deferred_document_script(
         &mut self,
         id: DocumentSubresourceId,
@@ -406,7 +407,7 @@ impl View {
         let Some(session) = self.session.as_mut() else {
             return Ok(false);
         };
-        let Some((element, attributes)) = document_element(session.document()) else {
+        let Some((_, attributes)) = document_element(session.document()) else {
             return Ok(false);
         };
         if initial_title.is_none() && title_element(session.document()).is_some() {
@@ -423,6 +424,82 @@ impl View {
                 &targets,
             )
             .map_err(|error| Error::ScriptEvaluationFailed(error.kind))?;
+        let result = self.apply_script_edits(&nodes, edits);
+        if result.is_err() {
+            runtime.clear_document();
+        }
+        self.document_subresources.interactive =
+            runtime.active_document().map(|binding| (binding, nodes));
+        result
+    }
+
+    pub(super) fn retire_script(&mut self, runtime: &mut dyn DocumentScriptRuntime) {
+        if let Some((binding, _)) = self.document_subresources.interactive.take() {
+            if runtime.active_document() == Some(binding) {
+                runtime.clear_document();
+            }
+        }
+    }
+
+    pub(super) fn scripted_button(&self, node: NodeId) -> bool {
+        self.document_subresources
+            .interactive
+            .as_ref()
+            .is_some_and(|(_, nodes)| nodes.contains(&node))
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| button_enabled(session.document(), node))
+    }
+
+    pub(super) fn activate_element(
+        &mut self,
+        node: NodeId,
+        runtime: Option<&mut dyn DocumentScriptRuntime>,
+    ) -> Result<Option<super::NavigationStartOutcome>, super::NavigationError> {
+        if !self.scripted_button(node) {
+            return self.begin_user_navigation(self.activation_url(node));
+        }
+        let Some(runtime) = runtime else {
+            return Ok(None);
+        };
+        let Some((binding, nodes)) = self.document_subresources.interactive.as_ref() else {
+            return Ok(None);
+        };
+        if runtime.active_document() != Some(*binding) || self.pending_navigation.is_some() {
+            return Ok(None);
+        }
+        let Some(index) = nodes.iter().position(|id| *id == node) else {
+            return Ok(None);
+        };
+        let nodes = nodes.clone();
+        let result = runtime
+            .dispatch_click(*binding, index)
+            .map_err(|error| DocumentSubresourceError::ScriptEvaluationFailed(error.kind))
+            .and_then(|edits| self.apply_script_edits(&nodes, edits));
+        if result.is_err() {
+            runtime.clear_document();
+        }
+        if runtime.active_document().is_none() {
+            self.document_subresources.interactive = None;
+        }
+        result.map(|_| None).map_err(|error| {
+            super::NavigationError::new(
+                super::NavigationErrorKind::DocumentScriptFailed,
+                error.to_string(),
+            )
+        })
+    }
+
+    fn apply_script_edits(
+        &mut self,
+        nodes: &[NodeId],
+        edits: rarog_script::ScriptEdits,
+    ) -> Result<bool, DocumentSubresourceError> {
+        use DocumentSubresourceError as Error;
+        let session = self.session.as_mut().ok_or(Error::ScriptMutationFailed)?;
+        let (element, _) =
+            document_element(session.document()).ok_or(Error::ScriptMutationFailed)?;
         let updates = edits.document;
         for (value, limit) in [
             (&updates.class_name, MAX_DOCUMENT_CLASS_CODE_UNITS),
@@ -494,6 +571,28 @@ impl View {
     }
 }
 
+fn button_enabled(document: &Document, node: NodeId) -> bool {
+    let mut path = super::html_ancestor_path(document, node);
+    let Some((_, element)) = path.next() else {
+        return false;
+    };
+    element.tag_name.as_str() == "button"
+        && element
+            .attributes
+            .get("type")
+            .is_some_and(|value| value.eq_ignore_ascii_case("button"))
+        && !element.attributes.contains_key("disabled")
+        && !element.attributes.contains_key("inert")
+        && !element.attributes.contains_key("hidden")
+        && !path.any(|(_, parent)| {
+            parent.attributes.contains_key("inert")
+                || parent.attributes.contains_key("hidden")
+                || matches!(parent.tag_name.as_str(), "datalist" | "select")
+                || (parent.tag_name.as_str() == "fieldset"
+                    && parent.attributes.contains_key("disabled"))
+        })
+}
+
 fn text_targets(document: &Document) -> (Vec<NodeId>, Vec<TextTarget<'_>>) {
     let mut nodes = Vec::new();
     let mut targets = Vec::new();
@@ -506,11 +605,13 @@ fn text_targets(document: &Document) -> (Vec<NodeId>, Vec<TextTarget<'_>>) {
         if seen.len() == MAX_TEXT_TARGETS {
             break;
         }
+        let button = button_enabled(document, node);
         if !seen.insert(id)
-            || !matches!(
-                element.tag_name.as_str(),
-                "p" | "span" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-            )
+            || !button
+                && !matches!(
+                    element.tag_name.as_str(),
+                    "p" | "span" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                )
         {
             continue;
         }
@@ -535,6 +636,7 @@ fn text_targets(document: &Document) -> (Vec<NodeId>, Vec<TextTarget<'_>>) {
         remaining -= units;
         nodes.push(node);
         targets.push(TextTarget {
+            button,
             id,
             text,
             class_name,

@@ -102,6 +102,23 @@ impl View {
         &mut self,
         event: &PlatformInputEvent,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        self.route_document_input(event, None)
+    }
+
+    /// Route trusted Host input with the runtime used for this document's deferred script.
+    pub fn handle_scripted_document_input(
+        &mut self,
+        event: &PlatformInputEvent,
+        runtime: &mut impl rarog_script::DocumentScriptRuntime,
+    ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        self.route_document_input(event, Some(runtime))
+    }
+
+    fn route_document_input(
+        &mut self,
+        event: &PlatformInputEvent,
+        runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
+    ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
         if let PlatformInputEvent::Keyboard(key) = event {
             if key.state == KeyState::Pressed
                 && !key.modifiers.control
@@ -118,7 +135,7 @@ impl View {
                     && self.keyboard_focus.is_some()
                     && self.focused_form_input().is_none()
                 {
-                    return self.activate_keyboard_focus();
+                    return self.activate_keyboard_focus(runtime);
                 }
             }
         }
@@ -147,7 +164,7 @@ impl View {
                 self.cancel_pointer_activation();
                 return Ok(None);
             }
-            return self.handle_activation_pointer(pointer);
+            return self.handle_activation_pointer(pointer, runtime);
         }
         Ok(match outcome {
             FormInputOutcome::Submission(navigation) => Some(navigation),

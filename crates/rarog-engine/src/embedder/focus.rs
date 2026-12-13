@@ -46,6 +46,7 @@ impl View {
             }
             let eligible = match element.tag_name.as_str() {
                 "a" => attrs.contains_key("href") && !attrs.contains_key("download"),
+                "button" if self.scripted_button(node) => true,
                 "button" => {
                     let mut path = html_ancestor_path(document, node);
                     !attrs.contains_key("disabled")
@@ -101,15 +102,17 @@ impl View {
 
     pub(super) fn activate_keyboard_focus(
         &mut self,
+        runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
         let target = self.keyboard_focus.and_then(|focus| {
             let session = self.painted_session()?;
             focused_fragment(&session.layout().fragments, focus.node)?;
-            focus_ancestry_is_visible(session.document(), focus.node)
-                .then(|| self.activation_url(focus.node))
-                .flatten()
+            focus_ancestry_is_visible(session.document(), focus.node).then_some(focus.node)
         });
-        self.begin_user_navigation(target)
+        match target {
+            Some(node) => self.activate_element(node, runtime),
+            None => Ok(None),
+        }
     }
 
     pub(super) fn reveal_keyboard_focus(&mut self, viewport: Size) -> Result<(), EngineError> {

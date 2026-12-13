@@ -141,6 +141,7 @@ impl SpiderMonkeyEngine {
             realms: BTreeMap::new(),
             runtime,
             realm_ids,
+            document: None,
             _engine: PhantomData,
         })
     }
@@ -190,6 +191,7 @@ pub struct SpiderMonkeyRuntime<'engine> {
     realms: BTreeMap<RealmId, RealmState>,
     runtime: Runtime,
     realm_ids: RealmIdAllocator,
+    document: Option<(RootedValueId, usize)>,
     _engine: PhantomData<&'engine SpiderMonkeyEngine>,
 }
 
@@ -330,6 +332,12 @@ impl ScriptRuntime for SpiderMonkeyRuntime<'_> {
     }
 
     fn destroy_realm(&mut self, realm: RealmId) -> Result<(), ScriptError> {
+        if self
+            .document
+            .is_some_and(|(binding, _)| binding.realm() == realm)
+        {
+            self.document = None;
+        }
         if self.realms.remove(&realm).is_some() {
             Ok(())
         } else {
@@ -527,11 +535,13 @@ mod tests {
             rarog_script::TextTarget {
                 id: "__proto__",
                 text: "Книга",
+                button: false,
                 class_name: Some("old old"),
             },
             rarog_script::TextTarget {
                 id: "x",
                 text: "",
+                button: false,
                 class_name: None,
             },
         ];
@@ -573,6 +583,54 @@ mod tests {
             );
             assert!(runtime.realms.is_empty());
         }
+
+        let buttons = [rarog_script::TextTarget {
+            id: "go",
+            text: "Go",
+            class_name: None,
+            button: true,
+        }];
+        let register = ScriptSource::new(
+            r#"
+            const button = document.getElementById('go');
+            button.addEventListener('click', () => { document.title = 'clicked' }, {once: true});
+        "#,
+        );
+        runtime
+            .evaluate_with_text_targets(register, None, "", &buttons)
+            .unwrap();
+        let stale = runtime.active_document().unwrap();
+        runtime
+            .evaluate_with_text_targets(register, None, "", &buttons)
+            .unwrap();
+        let current = runtime.active_document().unwrap();
+        assert_ne!(stale, current);
+        assert!(runtime.dispatch_click(stale, 0).is_err());
+        assert!(runtime.dispatch_click(current, 1).is_err());
+        assert_eq!(
+            runtime
+                .dispatch_click(current, 0)
+                .unwrap()
+                .document
+                .title
+                .as_deref(),
+            Some("clicked")
+        );
+        assert!(runtime.realms.is_empty());
+        assert!(runtime.dispatch_click(current, 0).is_err());
+
+        let spin_click = ScriptSource::new(
+            "document.getElementById('go').addEventListener('click', () => { while(true) {} })",
+        );
+        runtime
+            .evaluate_with_text_targets(spin_click, None, "", &buttons)
+            .unwrap();
+        let active = runtime.active_document().unwrap();
+        assert_eq!(
+            runtime.dispatch_click(active, 0).unwrap_err(),
+            evaluation_timeout()
+        );
+        assert!(runtime.realms.is_empty());
 
         let lifecycle = ScriptSource::new(
             r#"const type = 'DOMContentLoaded', root = document.documentElement;

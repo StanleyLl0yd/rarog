@@ -67,6 +67,7 @@ impl View {
     pub(super) fn handle_activation_pointer(
         &mut self,
         event: &PointerInputEvent,
+        runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
         if event.kind != PointerKind::Mouse
             || self
@@ -114,7 +115,7 @@ impl View {
                     return Ok(None);
                 };
                 if !held && self.painted_target_at(point).as_ref() == Some(&press.target) {
-                    return self.begin_user_navigation(self.activation_url(press.target.node));
+                    return self.activate_element(press.target.node, runtime);
                 }
             }
             PointerAction::Cancel | PointerAction::Leave => self.cancel_pointer_activation(),

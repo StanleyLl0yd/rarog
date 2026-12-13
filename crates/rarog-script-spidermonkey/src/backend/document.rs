@@ -43,6 +43,7 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
         initial_title: &str,
         targets: &[TextTarget<'_>],
     ) -> Result<ScriptEdits, ScriptError> {
+        self.clear_document();
         source.ensure_byte_limit(MAX_DOCUMENT_SCRIPT_BYTES)?;
         let setup = binding_source(initial_class, initial_title, targets)?;
         let realm = self
@@ -67,20 +68,60 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
                     "document script threw",
                 ));
             }
-            self.finish_document(binding, started, targets.len())
+            self.release_root(script.completion.rooted_value())?;
+            let (edits, interactive) =
+                self.run_event(binding, started, targets.len(), c"finish")?;
+            if interactive {
+                self.document = Some((binding, targets.len()));
+            }
+            Ok(edits)
         })();
-        self.destroy_realm(realm)?;
+        if self.document.is_none() {
+            self.destroy_realm(realm)?;
+        }
         result
+    }
+
+    fn active_document(&self) -> Option<rarog_script::RealmId> {
+        self.document.map(|(binding, _)| binding.realm())
+    }
+
+    fn clear_document(&mut self) {
+        if let Some((binding, _)) = self.document.take() {
+            self.realms.remove(&binding.realm());
+        }
+    }
+
+    fn dispatch_click(
+        &mut self,
+        realm: rarog_script::RealmId,
+        index: usize,
+    ) -> Result<ScriptEdits, ScriptError> {
+        let (binding, count) = self
+            .document
+            .filter(|(active, count)| active.realm() == realm && index < *count)
+            .ok_or_else(binding_failed)?;
+        let key = std::ffi::CString::new(format!("click{index}")).map_err(|_| binding_failed())?;
+        let result = self.run_event(binding, Instant::now(), count, &key);
+        if !matches!(result, Ok((_, true))) {
+            self.clear_document();
+        }
+        result.map(|(edits, _)| edits)
     }
 }
 
 impl SpiderMonkeyRuntime<'_> {
-    fn finish_document(
+    pub fn has_live_document(&self) -> bool {
+        self.document.is_some()
+    }
+
+    fn run_event(
         &mut self,
         binding: RootedValueId,
         started: Instant,
         count: usize,
-    ) -> Result<ScriptEdits, ScriptError> {
+        method: &std::ffi::CStr,
+    ) -> Result<(ScriptEdits, bool), ScriptError> {
         let state = self
             .realms
             .get(&binding.realm())
@@ -90,7 +131,12 @@ impl SpiderMonkeyRuntime<'_> {
             .max_evaluation_time()
             .checked_sub(started.elapsed())
             .ok_or_else(evaluation_timeout)?;
-        evaluate_with_deadline(&mut self.runtime, remaining, |runtime| {
+        let budget = if method == c"finish" {
+            remaining
+        } else {
+            remaining.min(std::time::Duration::from_millis(250))
+        };
+        evaluate_with_deadline(&mut self.runtime, budget, |runtime| {
             let mut cx = AutoRealm::new_from_handle(runtime.cx(), state.global.handle());
             let value = state.require_root(binding)?;
             if !value.is_object() {
@@ -99,12 +145,12 @@ impl SpiderMonkeyRuntime<'_> {
             rooted!(&in(cx) let object = value.to_object());
             rooted!(&in(cx) let mut assigned = UndefinedValue());
             // SAFETY: the setup object and result stay rooted in their owning realm
-            // across callback execution. Only the private setup can install finish.
+            // across callback execution. Only the private setup installs event methods.
             if !unsafe {
                 JS_CallFunctionName(
                     &mut cx,
                     object.handle(),
-                    c"finish".as_ptr(),
+                    method.as_ptr(),
                     &HandleValueArray::empty(),
                     assigned.handle_mut(),
                 )
@@ -116,6 +162,7 @@ impl SpiderMonkeyRuntime<'_> {
                     "document lifecycle dispatch failed",
                 ));
             }
+            let interactive = assigned.get().is_boolean() && assigned.get().to_boolean();
             let mut read = |key: &std::ffi::CStr, limit| {
                 // SAFETY: all keys identify own data properties on the private rooted object.
                 if !unsafe {
@@ -174,13 +221,16 @@ impl SpiderMonkeyRuntime<'_> {
                     });
                 }
             }
-            Ok(ScriptEdits {
-                elements,
-                document: DocumentUpdates {
-                    class_name: read(c"assigned", MAX_DOCUMENT_CLASS_CODE_UNITS)?,
-                    title: read(c"title", MAX_DOCUMENT_TITLE_CODE_UNITS)?,
+            Ok((
+                ScriptEdits {
+                    elements,
+                    document: DocumentUpdates {
+                        class_name: read(c"assigned", MAX_DOCUMENT_CLASS_CODE_UNITS)?,
+                        title: read(c"title", MAX_DOCUMENT_TITLE_CODE_UNITS)?,
+                    },
                 },
-            })
+                interactive,
+            ))
         })
     }
 }
@@ -221,7 +271,8 @@ fn binding_source(
             }
             None => "null".to_owned(),
         };
-        write!(entries, r#"["{id}","{text}",{classes}],"#).map_err(|_| binding_failed())?;
+        write!(entries, r#"["{id}","{text}",{classes},{}],"#, target.button)
+            .map_err(|_| binding_failed())?;
     }
     // The setup runs before guest code and returns state that is never placed on the global.
     let binding = include_str!("document.js");

@@ -366,6 +366,7 @@ pub struct TextTarget<'a> {
     pub id: &'a str,
     pub text: &'a str,
     pub class_name: Option<&'a str>,
+    pub button: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -424,6 +425,22 @@ pub trait DocumentScriptRuntime {
                 elements: Vec::new(),
             })
     }
+
+    /// One live document on the owning thread. The View retains only this opaque identity.
+    fn active_document(&self) -> Option<RealmId> {
+        None
+    }
+    fn dispatch_click(
+        &mut self,
+        _realm: RealmId,
+        _index: usize,
+    ) -> Result<ScriptEdits, ScriptError> {
+        Err(ScriptError::new(
+            ScriptErrorKind::InvalidRealm,
+            "no interactive document",
+        ))
+    }
+    fn clear_document(&mut self) {}
 }
 
 pub trait ScriptRuntime {

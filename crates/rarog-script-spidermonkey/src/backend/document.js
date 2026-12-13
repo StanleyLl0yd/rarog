@@ -1,6 +1,7 @@
 ((initial, limit, hadAttribute, initialTitle, titleLimit, targets, textLimit) => {
     "use strict";
-    const state = { title: null };
+    const state = Object.create(null);
+    state.title = null;
     const element = Object.create(null);
     // Capture intrinsics before the guest can modify their prototypes.
     const NativeSet = Set;
@@ -156,8 +157,8 @@
     const call = Reflect.apply;
     const listeners = new NativeSet();
     const loaded = "DOMContentLoaded";
-    function changeListener(receiver, args, register) {
-        if (receiver !== doc || args.length < 2) throw new TypeError("document listener invocation");
+    function changeListener(target, receiver, args, register) {
+        if (receiver !== target || args.length < 2) throw new TypeError("document listener invocation");
         const type = `${args[0]}`;
         const callback = args[1];
         if (callback == null) return;
@@ -169,21 +170,21 @@
         const capture = dictionary ? !!options.capture : !!options;
         const once = register && dictionary && !!options.once;
         if (register && dictionary && options.signal != null) throw new TypeError("unsupported signal");
-        if (type !== loaded) return;
+        if (type !== (target === doc ? loaded : "click")) return;
         let existing;
         visit(listeners, entry => {
-            if (entry.callback === callback && entry.capture === capture) existing = entry;
+            if (entry.target === target && entry.callback === callback && entry.capture === capture) existing = entry;
         });
         if (!register) {
             remove(listeners, existing);
         } else if (!existing) {
             if (count(listeners) >= 128) throw new RangeError("document listener limit");
-            add(listeners, { callback, capture, once });
+            add(listeners, { target, callback, capture, once });
         }
     }
     const byId = Object.create(null);
     for (let i = 0; i < targets.length; i++) {
-        const [id, initialText, initialClass] = targets[i];
+        const [id, initialText, initialClass, button] = targets[i];
         const key = "text" + i;
         state[key] = null;
         const target = {
@@ -198,6 +199,11 @@
                 state[key] = text;
             }
         };
+        if (button) {
+            target.addEventListener = function(type, callback) { changeListener(target, this, arguments, true); };
+            target.removeEventListener = function(type, callback) { changeListener(target, this, arguments, false); };
+            state["click" + i] = () => dispatchAt(target, "click");
+        }
         bindClasses(target, "class" + i, initialClass);
         if (id && !byId[id]) byId[id] = freeze(target);
     }
@@ -226,18 +232,21 @@
             if (text.length > titleLimit) throw new RangeError("document title limit");
             state.title = text;
         },
-        addEventListener(type, callback) { changeListener(this, arguments, true); },
-        removeEventListener(type, callback) { changeListener(this, arguments, false); }
+        addEventListener(type, callback) { changeListener(doc, this, arguments, true); },
+        removeEventListener(type, callback) { changeListener(doc, this, arguments, false); }
     });
     Object.defineProperty(globalThis, "document", { value: doc });
 
-    state.finish = () => {
+    state.finish = () => dispatchAt(doc, loaded);
+    function dispatchAt(target, type) {
         let stopped = false;
         let immediate = false;
+        let prevented = false;
         const event = freeze({
-            type: loaded, target: doc, currentTarget: doc, eventPhase: 2,
-            bubbles: true, cancelable: false, defaultPrevented: false,
-            preventDefault() {},
+            type, target, currentTarget: target, eventPhase: 2,
+            bubbles: true, cancelable: type === "click",
+            get defaultPrevented() { return prevented; },
+            preventDefault() { if (type === "click") prevented = true; },
             stopPropagation() { stopped = true; },
             stopImmediatePropagation() { stopped = immediate = true; }
         });
@@ -245,18 +254,23 @@
             // Snapshot each phase, but honor removals before a listener's turn.
             const snapshot = new NativeSet();
             visit(listeners, entry => {
-                if (entry.capture === capture) add(snapshot, entry);
+                if (entry.target === target && entry.capture === capture) add(snapshot, entry);
             });
             visit(snapshot, entry => {
                 if (immediate || !has(listeners, entry)) return;
                 if (entry.once) remove(listeners, entry);
                 const callback = entry.callback;
-                if (typeof callback === "function") call(callback, doc, [event]);
+                if (typeof callback === "function") call(callback, target, [event]);
                 else call(callback.handleEvent, callback, [event]);
             });
         }
         dispatch(true);
         if (!stopped) dispatch(false);
-    };
+        let interactive = false;
+        visit(listeners, entry => {
+            if (entry.target !== doc) interactive = true;
+        });
+        return interactive;
+    }
     return state;
 })
