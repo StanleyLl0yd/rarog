@@ -501,6 +501,70 @@ mod tests {
                     .is_err()
             );
         }
+        let lifecycle = ScriptSource::new(
+            r#"const type = 'DOMContentLoaded', root = document.documentElement;
+            const fail = () => { throw Error('unexpected dispatch') };
+            const listener = { handleEvent(event) {
+                if (this !== listener || event.type !== type || event.target !== document ||
+                    event.currentTarget !== document || event.eventPhase !== 2 ||
+                    !event.bubbles || event.cancelable) fail();
+                root.className += ' объект';
+                document.removeEventListener(type, fail);
+                document.addEventListener(type, fail);
+            }};
+            document.addEventListener(type, listener, { once: true });
+            document.addEventListener(type, listener);
+            document.addEventListener(type, fail);
+            document.addEventListener(type, function () {
+                if (this !== document || document.readyState !== 'interactive') fail();
+                root.className += ' capture';
+            }, true);
+            document.addEventListener('load', fail);
+            Set.prototype.forEach = Reflect.apply = Object.freeze = fail;
+            root.className = 'script';"#,
+        );
+        assert_eq!(
+            runtime
+                .evaluate_document_script(lifecycle, None)
+                .unwrap()
+                .as_deref(),
+            Some("script capture объект")
+        );
+        for script in [
+            "for (let i=0; i<129; i++) document.addEventListener('DOMContentLoaded', () => {})",
+            "document.addEventListener('DOMContentLoaded', () => { document.documentElement.className = 'x'; throw 1 })",
+        ] {
+            assert!(
+                runtime
+                    .evaluate_document_script(ScriptSource::new(script), None)
+                    .is_err()
+            );
+            assert!(runtime.realms.is_empty());
+        }
+        let stopped = ScriptSource::new(
+            r#"const type = 'DOMContentLoaded';
+            document.addEventListener(type, event => {
+                document.documentElement.className = 'first';
+                event.stopImmediatePropagation();
+            });
+            document.addEventListener(type, () => { throw Error('stopped') });"#,
+        );
+        assert_eq!(
+            runtime
+                .evaluate_document_script(stopped, None)
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
+        let spin = ScriptSource::new(
+            "document.addEventListener('DOMContentLoaded', () => { while (true) {} })",
+        );
+        assert_eq!(
+            runtime.evaluate_document_script(spin, None).unwrap_err(),
+            evaluation_timeout()
+        );
+        assert!(runtime.realms.is_empty());
+
         let thrown = ScriptSource::new(
             "document.documentElement.className = 'discarded'; throw Error('abort');",
         );
