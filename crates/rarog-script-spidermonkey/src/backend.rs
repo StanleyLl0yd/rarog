@@ -141,6 +141,7 @@ impl SpiderMonkeyEngine {
             realms: BTreeMap::new(),
             runtime,
             realm_ids,
+            document: None,
             _engine: PhantomData,
         })
     }
@@ -190,6 +191,7 @@ pub struct SpiderMonkeyRuntime<'engine> {
     realms: BTreeMap<RealmId, RealmState>,
     runtime: Runtime,
     realm_ids: RealmIdAllocator,
+    document: Option<(RootedValueId, usize)>,
     _engine: PhantomData<&'engine SpiderMonkeyEngine>,
 }
 
@@ -330,6 +332,12 @@ impl ScriptRuntime for SpiderMonkeyRuntime<'_> {
     }
 
     fn destroy_realm(&mut self, realm: RealmId) -> Result<(), ScriptError> {
+        if self
+            .document
+            .is_some_and(|(binding, _)| binding.realm() == realm)
+        {
+            self.document = None;
+        }
         if self.realms.remove(&realm).is_some() {
             Ok(())
         } else {
@@ -523,6 +531,261 @@ mod tests {
             );
             assert!(runtime.realms.is_empty());
         }
+        let targets = [
+            rarog_script::TextTarget {
+                id: "__proto__",
+                text: "Книга",
+                kind: rarog_script::TargetKind::Text,
+                class_name: Some("old old"),
+            },
+            rarog_script::TextTarget {
+                id: "x",
+                text: "",
+                kind: rarog_script::TargetKind::Text,
+                class_name: None,
+            },
+        ];
+        let edits = runtime.evaluate_with_text_targets(ScriptSource::new(r#"
+            const item = document.getElementById('__proto__');
+            if (item.textContent !== 'Книга' || document.getElementById('constructor') !== null) throw 1;
+            item.classList.replace("old", "новый");
+            item.textContent = null;
+            const x = document.getElementById('x');
+            x.classList.remove('unknown');
+            if (x.className || item.className !== 'новый' || document.documentElement.className) throw 3;
+            x.textContent = '<b>literal</b>';
+            if (x.textContent !== '<b>literal</b>' || item.textContent !== '') throw 2;
+        "#), None, "", &targets).unwrap();
+        assert_eq!(
+            edits.elements,
+            vec![
+                rarog_script::ElementEdit {
+                    index: 0,
+                    text: Some(String::new()),
+                    class_name: Some("новый".into())
+                },
+                rarog_script::ElementEdit {
+                    index: 1,
+                    text: Some("<b>literal</b>".into()),
+                    class_name: None
+                }
+            ]
+        );
+        for source in [
+            "document.getElementById('x').className = 'x'.repeat(4097)",
+            "document.getElementById('x').textContent = 'x'.repeat(4097)",
+            r"document.getElementById('x').textContent = '\ud800'",
+        ] {
+            assert!(
+                runtime
+                    .evaluate_with_text_targets(ScriptSource::new(source), None, "", &targets)
+                    .is_err()
+            );
+            assert!(runtime.realms.is_empty());
+        }
+
+        let buttons = [rarog_script::TextTarget {
+            id: "go",
+            text: "Go",
+            class_name: None,
+            kind: rarog_script::TargetKind::Button,
+        }];
+        let register = ScriptSource::new(
+            r#"
+            const button = document.getElementById('go');
+            button.addEventListener('click', () => { document.title = 'clicked' }, {once: true});
+        "#,
+        );
+        runtime
+            .evaluate_with_text_targets(register, None, "", &buttons)
+            .unwrap();
+        let stale = runtime.active_document().unwrap();
+        runtime
+            .evaluate_with_text_targets(register, None, "", &buttons)
+            .unwrap();
+        let current = runtime.active_document().unwrap();
+        assert_ne!(stale, current);
+        assert!(runtime.dispatch_click(stale, 0).is_err());
+        assert!(runtime.dispatch_click(current, 1).is_err());
+        assert_eq!(
+            runtime
+                .dispatch_click(current, 0)
+                .unwrap()
+                .document
+                .title
+                .as_deref(),
+            Some("clicked")
+        );
+        assert!(runtime.realms.is_empty());
+        assert!(runtime.dispatch_click(current, 0).is_err());
+
+        let fields = [rarog_script::TextTarget {
+            id: "q",
+            text: "",
+            class_name: None,
+            kind: rarog_script::TargetKind::TextInput("A".into()),
+        }];
+        let on_input = ScriptSource::new(
+            r#"
+            const field = document.getElementById('q');
+            const removed = () => { throw Error('removed') };
+            field.addEventListener('input', removed);
+            field.removeEventListener('input', removed);
+            field.addEventListener('input', e => { document.title = e.target.value }, {once: true});
+        "#,
+        );
+        runtime
+            .evaluate_with_text_targets(on_input, None, "", &fields)
+            .unwrap();
+        let active = runtime.active_document().unwrap();
+        assert!(runtime.dispatch_input(current, 0, "stale").is_err());
+        assert!(
+            runtime
+                .dispatch_input(active, 0, &"x".repeat(1025))
+                .is_err()
+        );
+        let literal = "Я😀'\\\0; throw Error()";
+        assert_eq!(
+            runtime
+                .dispatch_input(active, 0, literal)
+                .unwrap()
+                .document
+                .title
+                .as_deref(),
+            Some(literal)
+        );
+        assert!(runtime.realms.is_empty());
+
+        let both = ScriptSource::new(
+            r#"
+            const field = document.getElementById("q");
+            function report(e) { document.title = e.type + ":" + this.value; }
+            field.addEventListener("input", report, {once: true});
+            field.addEventListener("change", report, {once: true});
+        "#,
+        );
+        runtime
+            .evaluate_with_text_targets(both, None, "", &fields)
+            .unwrap();
+        let editing = runtime.active_document().unwrap();
+        assert!(runtime.dispatch_change(active, 0, "stale").is_err());
+        assert!(
+            runtime
+                .dispatch_change(editing, 0, &"x".repeat(1025))
+                .is_err()
+        );
+        assert_eq!(
+            runtime
+                .dispatch_input(editing, 0, "Я")
+                .unwrap()
+                .document
+                .title
+                .as_deref(),
+            Some("input:Я")
+        );
+        assert_eq!(
+            runtime
+                .dispatch_change(editing, 0, "Я")
+                .unwrap()
+                .document
+                .title
+                .as_deref(),
+            Some("change:Я")
+        );
+        assert!(runtime.realms.is_empty());
+
+        let block_once = ScriptSource::new(
+            r#"
+            const field = document.getElementById("q");
+            field.addEventListener("beforeinput", e => {
+                document.title = e.target.value + ":" + e.data;
+                e.preventDefault();
+            }, {once: true});
+        "#,
+        );
+        runtime
+            .evaluate_with_text_targets(block_once, None, "", &fields)
+            .unwrap();
+        let guard = runtime.active_document().unwrap();
+        assert!(
+            runtime
+                .dispatch_before_input(editing, 0, rarog_script::TextEdit::DeleteForward)
+                .is_err()
+        );
+        assert!(
+            runtime
+                .dispatch_before_input(guard, 0, rarog_script::TextEdit::Insert(&"Я".repeat(513)))
+                .is_err()
+        );
+        let blocked = runtime
+            .dispatch_before_input(guard, 0, rarog_script::TextEdit::Insert(literal))
+            .unwrap();
+        assert!(blocked.default_prevented);
+        assert_eq!(blocked.edits.document.title, Some(format!("A:{literal}")));
+        assert!(runtime.realms.is_empty());
+
+        let form_targets = [
+            rarog_script::TextTarget {
+                id: "form",
+                text: "",
+                class_name: None,
+                kind: rarog_script::TargetKind::Form,
+            },
+            rarog_script::TextTarget {
+                id: "send",
+                text: "",
+                class_name: None,
+                kind: rarog_script::TargetKind::Submitter,
+            },
+        ];
+        let submit = ScriptSource::new(
+            r#"
+            const form = document.getElementById("form");
+            const send = document.getElementById("send");
+            form.addEventListener("submit", e => e.preventDefault(), { passive: true });
+            form.addEventListener("submit", function(e) {
+                if (e.target !== form || e.currentTarget !== this || this !== form ||
+                    e.type !== "submit" || !e.cancelable || !e.bubbles || e.defaultPrevented ||
+                    e.submitter !== send || e.submitter.id !== "send") throw Error("submit");
+                e.preventDefault();
+                if (e.defaultPrevented) document.title = "prevented";
+            }, { once: true });
+            form.addEventListener("submit", e => {
+                if (!e.submitter) throw Error("failed dispatch");
+            });
+        "#,
+        );
+        runtime
+            .evaluate_with_text_targets(submit, None, "", &form_targets)
+            .unwrap();
+        let bound = runtime.active_document().unwrap();
+        assert!(runtime.dispatch_submit(guard, 0, Some(1)).is_err());
+        assert!(runtime.dispatch_submit(bound, 0, Some(2)).is_err());
+        let prevented = runtime.dispatch_submit(bound, 0, Some(1)).unwrap();
+        assert!(prevented.default_prevented);
+        assert_eq!(prevented.edits.document.title.as_deref(), Some("prevented"));
+        assert!(
+            !runtime
+                .dispatch_submit(bound, 0, Some(1))
+                .unwrap()
+                .default_prevented
+        );
+        assert!(runtime.dispatch_submit(bound, 0, None).is_err());
+        assert!(runtime.realms.is_empty());
+
+        let spin_click = ScriptSource::new(
+            "document.getElementById('go').addEventListener('click', () => { while(true) {} })",
+        );
+        runtime
+            .evaluate_with_text_targets(spin_click, None, "", &buttons)
+            .unwrap();
+        let active = runtime.active_document().unwrap();
+        assert_eq!(
+            runtime.dispatch_click(active, 0).unwrap_err(),
+            evaluation_timeout()
+        );
+        assert!(runtime.realms.is_empty());
+
         let lifecycle = ScriptSource::new(
             r#"const type = 'DOMContentLoaded', root = document.documentElement;
             const fail = () => { throw Error('unexpected dispatch') };

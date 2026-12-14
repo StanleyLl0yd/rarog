@@ -35,6 +35,16 @@ impl View {
         exchange: NavigationExchangeId,
         response: FetchResponse,
     ) -> NavigationProgress {
+        self.complete_navigation_exchange_with_runtime(exchange, response, None)
+    }
+
+    /// Retire the old document's callbacks only after accepting the final response.
+    pub fn complete_navigation_exchange_with_runtime(
+        &mut self,
+        exchange: NavigationExchangeId,
+        response: FetchResponse,
+        runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
+    ) -> NavigationProgress {
         let Some(pending) = self
             .pending_navigation
             .as_ref()
@@ -43,9 +53,11 @@ impl View {
             return NavigationProgress::Complete(NavigationCompletion::Stale);
         };
         if !matches!(response.status(), 301 | 302 | 303 | 307 | 308) {
-            return NavigationProgress::Complete(
-                self.finish_navigation(exchange.navigation, response),
-            );
+            return NavigationProgress::Complete(self.finish_navigation(
+                exchange.navigation,
+                response,
+                runtime,
+            ));
         }
         let redirect = self.prepare_redirect(pending, &response);
         let Some(pending) = &mut self.pending_navigation else {

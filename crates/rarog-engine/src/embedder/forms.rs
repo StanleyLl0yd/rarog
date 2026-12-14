@@ -1,3 +1,4 @@
+use super::subresources::ControlEvent;
 use super::{
     NavigationError, NavigationStartOutcome, View, document_base_url, has_meta_csp,
     html_ancestor_path, html_elements_from, is_same_origin_http, targets_current_context,
@@ -11,12 +12,13 @@ use rarog_platform::{
     KeyState, KeyValue, PlatformInputEvent, PointerAction, PointerButton, PointerButtons,
     PointerInputEvent, PointerKind, TextInputEvent,
 };
+use rarog_script::TextEdit;
 use rarog_types::Point;
 use rarog_url::WebUrl;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
-const MAX_FORM_TEXT_BYTES: usize = 1024;
+const MAX_FORM_TEXT_BYTES: usize = rarog_script::MAX_TEXT_INPUT_BYTES;
 const MAX_FORM_DATA_BYTES: usize = 4096;
 const MAX_FORM_ENTRIES: usize = 16;
 const MAX_FORM_URL_BYTES: usize = 16 * 1024;
@@ -37,6 +39,7 @@ pub(super) struct FormTextInput {
     caret: usize,
     anchor: usize,
     focused: bool,
+    value_on_focus: String,
     composing: bool,
     drag: Option<TextDrag>,
     pointer_view_offset: Option<i32>,
@@ -62,6 +65,9 @@ impl View {
             .is_some_and(|input| input.focused);
         let focused = match (&mut self.form_text_input, target) {
             (Some(current), Some((node, _))) if current.node == node => {
+                if !current.focused {
+                    current.value_on_focus.clone_from(&current.value);
+                }
                 current.focused = true;
                 true
             }
@@ -70,6 +76,7 @@ impl View {
                     node,
                     caret: value.len(),
                     anchor: value.len(),
+                    value_on_focus: value.clone(),
                     value,
                     focused: true,
                     composing: false,
@@ -102,14 +109,66 @@ impl View {
         &mut self,
         event: &PlatformInputEvent,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        self.route_document_input(event, None)
+    }
+
+    /// Route trusted Host input with the runtime used for this document's deferred script.
+    pub fn handle_scripted_document_input(
+        &mut self,
+        event: &PlatformInputEvent,
+        runtime: &mut impl rarog_script::DocumentScriptRuntime,
+    ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        self.route_document_input(event, Some(runtime))
+    }
+
+    fn dispatch_blur_change(
+        &mut self,
+        runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
+    ) -> Result<(), NavigationError> {
+        if let (Some(runtime), Some(input)) = (runtime, self.current_form_text_input()) {
+            if !input.focused && input.value_on_focus != input.value {
+                let value = input.value.clone();
+                self.dispatch_control_event(input.node, runtime, ControlEvent::Change(&value))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn route_document_input(
+        &mut self,
+        event: &PlatformInputEvent,
+        runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
+    ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
+        if matches!(
+            event,
+            PlatformInputEvent::Text(TextInputEvent::CompositionStart)
+        ) {
+            self.cancel_keyboard_activation();
+        }
         if let PlatformInputEvent::Keyboard(key) = event {
+            if matches!(&key.key, KeyValue::Character(value) if value == " ")
+                || matches!(&key.key, KeyValue::Named(name) if name == "Space")
+            {
+                return if self.space_activates_button(key) {
+                    self.activate_keyboard_focus(runtime)
+                } else {
+                    Ok(None)
+                };
+            }
+            if key.state == KeyState::Pressed {
+                self.cancel_keyboard_activation();
+            }
             if key.state == KeyState::Pressed
                 && !key.modifiers.control
                 && !key.modifiers.alt
                 && !key.modifiers.meta
             {
                 if matches!(&key.key, KeyValue::Named(name) if name == "Tab") {
+                    let was_focused = self.focused_form_input().is_some();
                     self.move_keyboard_focus(key.modifiers.shift);
+                    if was_focused {
+                        self.dispatch_blur_change(runtime)?;
+                    }
                     return Ok(None);
                 }
                 if matches!(&key.key, KeyValue::Named(name) if name == "Enter")
@@ -118,7 +177,7 @@ impl View {
                     && self.keyboard_focus.is_some()
                     && self.focused_form_input().is_none()
                 {
-                    return self.activate_keyboard_focus();
+                    return self.activate_keyboard_focus(runtime);
                 }
             }
         }
@@ -128,28 +187,22 @@ impl View {
                 .is_some_and(|input| input.drag.is_some())
         };
         let was_dragging = form_dragging(self);
+        let pointer_down = matches!(event, PlatformInputEvent::Pointer(pointer) if pointer.action == PointerAction::Down);
+        let had_text_focus = pointer_down && self.focused_form_input().is_some();
         if let PlatformInputEvent::Pointer(pointer) = event {
-            if !was_dragging
-                && pointer.kind == PointerKind::Mouse
-                && pointer.action == PointerAction::Down
-                && pointer.button == Some(PointerButton::Primary)
-                && pointer.buttons.contains(PointerButtons::PRIMARY)
-                && pointer.validate().is_ok()
-                && self.keyboard_focus.take().is_some()
-            {
-                self.set_form_text_focus(None);
-                self.request_frame(FrameCause::SceneChange);
+            self.handle_form_input(event)?;
+            if had_text_focus && self.focused_form_input().is_none() {
+                self.cancel_pointer_activation();
+                self.dispatch_blur_change(runtime)?;
+                return self.handle_activation_pointer(pointer, None);
             }
-        }
-        let outcome = self.handle_form_input(event)?;
-        if let PlatformInputEvent::Pointer(pointer) = event {
             if was_dragging || form_dragging(self) {
                 self.cancel_pointer_activation();
                 return Ok(None);
             }
-            return self.handle_activation_pointer(pointer);
+            return self.handle_activation_pointer(pointer, runtime);
         }
-        Ok(match outcome {
+        Ok(match self.edit_form_input(event, runtime)? {
             FormInputOutcome::Submission(navigation) => Some(navigation),
             _ => None,
         })
@@ -168,6 +221,15 @@ impl View {
             }
             return Ok(outcome);
         }
+        self.edit_form_input(event, None)
+    }
+
+    fn edit_form_input(
+        &mut self,
+        event: &PlatformInputEvent,
+        runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
+    ) -> Result<FormInputOutcome, NavigationError> {
+        use FormInputOutcome as Outcome;
         let Some(input) = self.focused_form_input() else {
             return Ok(Outcome::Ignored);
         };
@@ -182,10 +244,30 @@ impl View {
                 let KeyValue::Named(name) = &key.key else {
                     return Ok(Outcome::Ignored);
                 };
+                if matches!(name.as_str(), "Backspace" | "Delete") && !key.modifiers.shift {
+                    let mut range = input.selection();
+                    let edit = if name == "Backspace" {
+                        if range.is_empty() {
+                            range.start = input.previous_grapheme().unwrap_or(input.caret);
+                        }
+                        TextEdit::DeleteBackward
+                    } else {
+                        if range.is_empty() {
+                            range.end = input.next_grapheme().unwrap_or(input.caret);
+                        }
+                        TextEdit::DeleteForward
+                    };
+                    if range.is_empty() {
+                        return Ok(Outcome::Ignored);
+                    }
+                    return self.replace_form_text(input.node, range, edit, runtime);
+                }
                 if name == "Enter" && !key.repeat && !key.modifiers.shift {
-                    let url = self.implicit_form_target(input.node, &input.value);
+                    let Some(button) = self.implicit_submitter(input.node) else {
+                        return Ok(Outcome::Ignored);
+                    };
                     return Ok(self
-                        .begin_user_navigation(url)?
+                        .activate_element(button, runtime)?
                         .map_or(Outcome::Ignored, Outcome::Submission));
                 }
                 self.form_text_input
@@ -194,16 +276,26 @@ impl View {
                         input.apply_edit_key(name, key.modifiers.shift)
                     })
             }
+            PlatformInputEvent::Text(TextInputEvent::Commit { text }) => {
+                let Some(text) = sanitize_text_input(text) else {
+                    return Ok(Outcome::TextLimitExceeded);
+                };
+                if text.is_empty() {
+                    return Ok(Outcome::Ignored);
+                }
+                let range = input.selection();
+                if input.value.len() - range.len() + text.len() > MAX_FORM_TEXT_BYTES {
+                    return Ok(Outcome::TextLimitExceeded);
+                }
+                return self.replace_form_text(input.node, range, TextEdit::Insert(&text), runtime);
+            }
             PlatformInputEvent::Text(event) => self
                 .form_text_input
                 .as_mut()
                 .map_or(Outcome::Ignored, |input| input.apply_text_event(event)),
             _ => Outcome::Ignored,
         };
-        if matches!(
-            outcome,
-            Outcome::ValueChanged | Outcome::CaretMoved | Outcome::SelectionChanged
-        ) {
+        if matches!(outcome, Outcome::CaretMoved | Outcome::SelectionChanged) {
             if let Some(input) = &mut self.form_text_input {
                 input.drag = None;
                 input.pointer_view_offset = None;
@@ -211,6 +303,53 @@ impl View {
             self.request_frame(FrameCause::SceneChange);
         }
         Ok(outcome)
+    }
+
+    fn replace_form_text(
+        &mut self,
+        node: NodeId,
+        range: Range<usize>,
+        edit: TextEdit<'_>,
+        mut runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
+    ) -> Result<FormInputOutcome, NavigationError> {
+        if let Some(script) = runtime.as_mut() {
+            if self.dispatch_control_event(node, *script, ControlEvent::BeforeInput(edit))? {
+                return Ok(FormInputOutcome::Ignored);
+            }
+        }
+        // Handlers can invalidate layout but cannot mutate the live value or selection.
+        let Some(input) = self
+            .form_text_input
+            .as_mut()
+            .filter(|input| input.node == node && input.focused)
+        else {
+            return Ok(FormInputOutcome::Ignored);
+        };
+        let start = range.start;
+        let data = match edit {
+            TextEdit::Insert(text) => text,
+            TextEdit::DeleteBackward | TextEdit::DeleteForward => "",
+        };
+        input.value.replace_range(range, data);
+        // A replacement may join clusters on either side of the edit.
+        input.caret = match edit {
+            TextEdit::Insert(text) => grapheme_offsets(&input.value)
+                .find(|&offset| offset >= start + text.len())
+                .unwrap_or(input.value.len()),
+            TextEdit::DeleteBackward | TextEdit::DeleteForward => grapheme_offsets(&input.value)
+                .take_while(|&offset| offset <= start)
+                .last()
+                .unwrap_or(0),
+        };
+        input.anchor = input.caret;
+        input.drag = None;
+        input.pointer_view_offset = None;
+        let value = runtime.as_ref().map(|_| input.value.clone());
+        self.request_frame(FrameCause::SceneChange);
+        if let (Some(script), Some(value)) = (runtime, value) {
+            self.dispatch_control_event(node, script, ControlEvent::Input(&value))?;
+        }
+        Ok(FormInputOutcome::ValueChanged)
     }
 
     fn handle_form_pointer(&mut self, event: &PointerInputEvent) -> FormInputOutcome {
@@ -241,11 +380,18 @@ impl View {
             {
                 return Outcome::Ignored;
             }
+            if self.painted_session().is_none() {
+                return Outcome::Ignored;
+            }
+            if self.keyboard_focus.take().is_some() {
+                self.request_frame(FrameCause::SceneChange);
+            }
             let point = Point {
                 x,
                 y: event.position.y,
             };
             let Some((node, default)) = self.form_text_focus_target(point) else {
+                self.set_form_text_focus(None);
                 return Outcome::Ignored;
             };
             let current = self.form_text_input.as_ref();
@@ -362,15 +508,7 @@ impl View {
 
     fn form_text_target(&self, node: NodeId, element: &ElementData) -> Option<(NodeId, String)> {
         let document = self.session.as_ref()?.document();
-        if !is_editable_text_input(document, node, element)
-            || !html_ancestor_path(document, node)
-                .any(|(_, ancestor)| ancestor.tag_name.as_str() == "form")
-        {
-            return None;
-        }
-        let default = element.attributes.get("value").map_or("", String::as_str);
-        let value = sanitize_text_input(default)?;
-        Some((node, value))
+        text_input_default(document, node, element).map(|value| (node, value))
     }
 
     pub(super) fn keyboard_text_target(
@@ -436,7 +574,7 @@ impl View {
         (node == input.node && is_editable_text_input(document, node, element)).then_some(input)
     }
 
-    fn implicit_form_target(&self, field: NodeId, text: &str) -> Option<WebUrl> {
+    fn implicit_submitter(&self, field: NodeId) -> Option<NodeId> {
         let document = self.session.as_ref()?.document();
         let form = html_ancestor_path(document, field)
             .find(|(_, element)| element.tag_name.as_str() == "form")?;
@@ -454,7 +592,7 @@ impl View {
                     _ => false,
                 }
             })?;
-        self.get_form_target(form, button, field, text)
+        Some(button.0)
     }
 
     pub(super) fn live_form_target(
@@ -618,6 +756,10 @@ impl FormTextInput {
         self.anchor.min(self.caret)..self.anchor.max(self.caret)
     }
 
+    fn next_grapheme(&self) -> Option<usize> {
+        grapheme_offsets(&self.value).find(|&offset| offset > self.caret)
+    }
+
     fn previous_grapheme(&self) -> Option<usize> {
         grapheme_offsets(&self.value)
             .take_while(|&offset| offset < self.caret)
@@ -641,7 +783,7 @@ impl FormTextInput {
                 let next = if name == "ArrowLeft" {
                     self.previous_grapheme()
                 } else {
-                    grapheme_offsets(&self.value).find(|&offset| offset > self.caret)
+                    self.next_grapheme()
                 };
                 let Some(next) = next else {
                     return Outcome::Ignored;
@@ -653,25 +795,6 @@ impl FormTextInput {
                     self.anchor = next;
                     Outcome::CaretMoved
                 }
-            }
-            "Backspace" if !extend_selection => {
-                let removed = if selection.is_empty() {
-                    let Some(start) = self.previous_grapheme() else {
-                        return Outcome::Ignored;
-                    };
-                    start..self.caret
-                } else {
-                    selection
-                };
-                let start = removed.start;
-                self.value.replace_range(removed, "");
-                // Deletion can join the clusters on either side of the removed text.
-                self.caret = grapheme_offsets(&self.value)
-                    .take_while(|&offset| offset <= start)
-                    .last()
-                    .unwrap_or(0);
-                self.anchor = self.caret;
-                Outcome::ValueChanged
             }
             _ => Outcome::Ignored,
         }
@@ -685,26 +808,7 @@ impl FormTextInput {
                 self.drag = None;
             }
             TextInputEvent::CompositionEnd { .. } => self.composing = false,
-            TextInputEvent::Commit { text } => {
-                let Some(text) = sanitize_text_input(text) else {
-                    return Outcome::TextLimitExceeded;
-                };
-                let selection = self.selection();
-                if self.value.len() - selection.len() + text.len() > MAX_FORM_TEXT_BYTES {
-                    return Outcome::TextLimitExceeded;
-                }
-                if !text.is_empty() {
-                    let inserted_end = selection.start + text.len();
-                    self.value.replace_range(selection, &text);
-                    // Inserted text can join the following cluster.
-                    self.caret = grapheme_offsets(&self.value)
-                        .find(|&offset| offset >= inserted_end)
-                        .unwrap_or(self.value.len());
-                    self.anchor = self.caret;
-                    return Outcome::ValueChanged;
-                }
-            }
-            TextInputEvent::CompositionUpdate { .. } => {}
+            TextInputEvent::Commit { .. } | TextInputEvent::CompositionUpdate { .. } => {}
         }
         Outcome::Ignored
     }
@@ -719,6 +823,20 @@ fn grapheme_offsets(value: &str) -> impl Iterator<Item = usize> + '_ {
 
 fn sanitize_text_input(text: &str) -> Option<String> {
     (text.len() <= MAX_FORM_TEXT_BYTES).then(|| text.replace(['\r', '\n'], ""))
+}
+
+pub(super) fn text_input_default(
+    document: &Document,
+    node: NodeId,
+    element: &ElementData,
+) -> Option<String> {
+    if !is_editable_text_input(document, node, element)
+        || !html_ancestor_path(document, node)
+            .any(|(_, ancestor)| ancestor.tag_name.as_str() == "form")
+    {
+        return None;
+    }
+    sanitize_text_input(element.attributes.get("value").map_or("", String::as_str))
 }
 
 fn is_editable_text_input(document: &Document, node: NodeId, element: &ElementData) -> bool {

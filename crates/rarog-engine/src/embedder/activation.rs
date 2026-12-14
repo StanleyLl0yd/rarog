@@ -50,15 +50,15 @@ impl View {
         })
     }
 
-    pub(super) fn activation_url(&self, node: NodeId) -> Option<WebUrl> {
+    pub(super) fn activation_target(&self, node: NodeId) -> Option<(WebUrl, Option<NodeId>)> {
         let document = self.session.as_ref()?.document();
         let mut path = html_ancestor_path(document, node);
         let (id, element) = path.next()?;
         match element.tag_name.as_str() {
-            "a" => self.link_target(document, element),
+            "a" => Some((self.link_target(document, element)?, None)),
             "button" => {
                 let form = path.find(|(_, element)| element.tag_name.as_str() == "form")?;
-                self.live_form_target(form, (id, element))
+                Some((self.live_form_target(form, (id, element))?, Some(form.0)))
             }
             _ => None,
         }
@@ -67,6 +67,7 @@ impl View {
     pub(super) fn handle_activation_pointer(
         &mut self,
         event: &PointerInputEvent,
+        runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
         if event.kind != PointerKind::Mouse
             || self
@@ -114,7 +115,7 @@ impl View {
                     return Ok(None);
                 };
                 if !held && self.painted_target_at(point).as_ref() == Some(&press.target) {
-                    return self.begin_user_navigation(self.activation_url(press.target.node));
+                    return self.activate_element(press.target.node, runtime);
                 }
             }
             PointerAction::Cancel | PointerAction::Leave => self.cancel_pointer_activation(),

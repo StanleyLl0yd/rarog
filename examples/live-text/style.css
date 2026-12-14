@@ -1,0 +1,6 @@
+body { margin: 40px; font-size: 18px; color: #172343; }
+h1 { font-size: 32px; }
+input { display: block; width: 320px; height: 28px; padding: 8px; background: #e8ecf6; }
+#preview { width: 440px; padding: 16px; font-size: 24px; background: #e8ecf6; }
+#preview.active { background: #ffce63; }
+#preview.confirmed { background: #25366e; color: white; }

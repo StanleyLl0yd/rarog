@@ -689,6 +689,69 @@ fn document_link_activation_requires_the_same_pointer_anchor_and_frame() {
 }
 
 #[test]
+fn space_requires_a_complete_button_gesture_and_preserves_text_entry() {
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(
+        &mut view,
+        &format!(
+            "{EDITABLE_FORM_STYLE}<a href=/item style='display:block;background:red'>Item</a><form action=/search><input name=q value=a><button name=mode value=go>Search</button></form>"
+        ),
+    );
+    let tab = named_key("Tab");
+    let down = KeyboardInputEvent {
+        key: KeyValue::character(" ").unwrap(),
+        ..named_key("Space")
+    };
+    let up = KeyboardInputEvent {
+        state: KeyState::Released,
+        ..down.clone()
+    };
+    let send = |view: &mut View, key: &KeyboardInputEvent| {
+        assert_eq!(
+            view.handle_document_input(&PlatformInputEvent::Keyboard(key.clone()))
+                .unwrap(),
+            None
+        );
+        view.render(VIEWPORT).unwrap();
+    };
+    for key in [&tab, &down, &up, &tab, &down, &up] {
+        send(&mut view, key);
+    }
+    view.handle_document_input(&PlatformInputEvent::Text(TextInputEvent::Commit {
+        text: " ".into(),
+    }))
+    .unwrap();
+    assert_eq!(view.focused_form_text_value(), Some("a "));
+    view.render(VIEWPORT).unwrap();
+    send(&mut view, &tab);
+    send(&mut view, &down);
+    view.cancel_keyboard_activation();
+    send(&mut view, &up);
+    send(&mut view, &down);
+    view.handle_document_input(&PlatformInputEvent::Text(TextInputEvent::CompositionStart))
+        .unwrap();
+    send(&mut view, &up);
+    for key in [&down, &named_key("Escape"), &up] {
+        send(&mut view, key);
+    }
+    let mut modified = down.clone();
+    modified.modifiers.control = true;
+    for key in [&modified, &up, &down, &tab, &tab, &tab, &up, &down] {
+        send(&mut view, key);
+    }
+    let Some(NavigationStartOutcome::Started(start)) = view
+        .handle_document_input(&PlatformInputEvent::Keyboard(up))
+        .unwrap()
+    else {
+        panic!("expected GET submission")
+    };
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/search?q=a+&mode=go"
+    );
+}
+
+#[test]
 fn keyboard_tabindex_order_preserves_host_navigation_policy() {
     let mut view = new_view(ResourceBudget::default());
     commit_fixture(
@@ -1044,6 +1107,41 @@ fn arrow_keys_and_backspace_edit_graphemes_in_the_frame_and_get_query() {
         start.transport().request().url().as_str(),
         "https://app.example.test/results?q=A%E9%9B%AA+%26%C3%A9Z"
     );
+}
+
+#[test]
+fn forward_delete_respects_graphemes_selection_and_composition() {
+    use FormInputOutcome::{CaretMoved, Ignored, SelectionChanged, ValueChanged};
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(
+        &mut view,
+        &format!("{EDITABLE_FORM_STYLE}<form><input name=q value='Я👩🏽‍💻e\u{301}'></form>"),
+    );
+    assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
+    let press = |view: &mut View, key, shift| {
+        let mut event = named_key(key);
+        event.modifiers.shift = shift;
+        view.handle_form_input(&PlatformInputEvent::Keyboard(event))
+            .unwrap()
+    };
+    assert_eq!(press(&mut view, "Delete", false), Ignored);
+    assert_eq!(press(&mut view, "ArrowLeft", false), CaretMoved);
+    assert_eq!(press(&mut view, "ArrowLeft", false), CaretMoved);
+    view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::CompositionStart))
+        .unwrap();
+    assert_eq!(press(&mut view, "Delete", false), Ignored);
+    view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::CompositionEnd {
+        text: String::new(),
+    }))
+    .unwrap();
+    assert_eq!(press(&mut view, "Delete", true), Ignored);
+    assert_eq!(press(&mut view, "Delete", false), ValueChanged);
+    assert_eq!(view.focused_form_text_value(), Some("Яe\u{301}"));
+    assert_eq!(press(&mut view, "ArrowLeft", true), SelectionChanged);
+    assert_eq!(press(&mut view, "Delete", false), ValueChanged);
+    assert_eq!(view.focused_form_text_value(), Some("e\u{301}"));
+    assert_eq!(press(&mut view, "Delete", false), ValueChanged);
+    assert_eq!(view.focused_form_text_value(), Some(""));
 }
 
 #[test]
@@ -1936,4 +2034,180 @@ fn document_title_writes_are_atomic_bounded_and_scoped_to_navigation() {
     assert_eq!(view.document_title().as_deref(), Some(""));
     commit_fixture(&mut view, "<p>Other page</p>");
     assert_eq!(view.document_title(), None);
+}
+
+#[test]
+fn text_targets_reject_invalid_edits_before_publishing_document_changes() {
+    struct InvalidEdits(Vec<(usize, String)>);
+    impl DocumentScriptRuntime for InvalidEdits {
+        fn evaluate_document_script(
+            &mut self,
+            _: ScriptSource<'_>,
+            _: Option<&str>,
+        ) -> Result<Option<String>, ScriptError> {
+            panic!("expected text binding")
+        }
+        fn evaluate_with_text_targets(
+            &mut self,
+            _: ScriptSource<'_>,
+            _: Option<&str>,
+            _: &str,
+            targets: &[rarog_script::TextTarget<'_>],
+        ) -> Result<rarog_script::ScriptEdits, ScriptError> {
+            assert_eq!(
+                targets.iter().map(|t| (t.id, t.text)).collect::<Vec<_>>(),
+                [("a", "Первый"), ("b", "")]
+            );
+            Ok(rarog_script::ScriptEdits {
+                document: rarog_script::DocumentUpdates {
+                    class_name: Some("bad".into()),
+                    title: Some("bad".into()),
+                },
+                elements: std::mem::take(&mut self.0)
+                    .into_iter()
+                    .map(|(index, text)| rarog_script::ElementEdit {
+                        index,
+                        text: Some(text),
+                        class_name: Some("changed".into()),
+                    })
+                    .collect(),
+            })
+        }
+    }
+    let mut view = new_view(ResourceBudget::default());
+    for edits in [
+        vec![(0, "change".to_owned()), (2, "invalid".to_owned())],
+        vec![(0, "change".to_owned()), (0, "duplicate".to_owned())],
+        vec![(1, "x".repeat(4097))],
+    ] {
+        commit_fixture(
+            &mut view,
+            "<title>Original</title><script defer src=main.js></script><div id=n><p id=a>Первый</p></div><p id=a>Second</p><span id=b></span>",
+        );
+        let before = view.render(VIEWPORT).unwrap().framebuffer.to_rgba8();
+        let script = view
+            .begin_document_subresources_with_deferred_script()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(
+            view.complete_deferred_document_script(
+                script,
+                response(
+                    "https://app.example.test/catalog/main.js",
+                    "text/javascript",
+                    b"1"
+                ),
+                &mut InvalidEdits(edits)
+            )
+            .is_err()
+        );
+        assert_eq!(view.document_element_class(), None);
+        assert_eq!(view.document_title().as_deref(), Some("Original"));
+        assert!(view.render(VIEWPORT).unwrap().framebuffer.to_rgba8() == before);
+    }
+}
+
+#[test]
+fn scripted_submit_preserves_host_policy_and_rejects_stale_or_invalid_dispatch() {
+    use rarog_script::{ControlEventResult, ElementEdit, RealmId, RealmIdAllocator};
+    struct Listener {
+        realm: RealmId,
+        calls: usize,
+    }
+    impl DocumentScriptRuntime for Listener {
+        fn evaluate_document_script(
+            &mut self,
+            _: ScriptSource<'_>,
+            _: Option<&str>,
+        ) -> Result<Option<String>, ScriptError> {
+            Ok(None)
+        }
+        fn active_document(&self) -> Option<RealmId> {
+            Some(self.realm)
+        }
+        fn dispatch_submit(
+            &mut self,
+            realm: RealmId,
+            form: usize,
+            submitter: Option<usize>,
+        ) -> Result<ControlEventResult, ScriptError> {
+            assert_eq!(realm, self.realm);
+            assert_eq!((form, submitter), (0, Some(1)));
+            self.calls += 1;
+            let mut result = ControlEventResult::default();
+            if self.calls == 2 {
+                result.edits.document.title = Some("discard".into());
+                result.edits.elements.push(ElementEdit {
+                    index: form,
+                    text: Some("replace".into()),
+                    class_name: None,
+                });
+            }
+            Ok(result)
+        }
+    }
+    let mut ids = RealmIdAllocator::new().unwrap();
+    let mut listener = Listener {
+        realm: ids.allocate().unwrap(),
+        calls: 0,
+    };
+    let mut stale = Listener {
+        realm: ids.allocate().unwrap(),
+        calls: 0,
+    };
+    let mut view = new_view(ResourceBudget::default());
+    let tab = PlatformInputEvent::Keyboard(named_key("Tab"));
+    let enter = PlatformInputEvent::Keyboard(named_key("Enter"));
+    for action in ["https://other.example.test/", "/denied.html", "/allowed"] {
+        commit_fixture(
+            &mut view,
+            &format!(
+                "{EDITABLE_FORM_STYLE}<title>Original</title><script defer src=main.js></script><form id=f action='{action}'><input name=q value=abc><button id=go>Go</button></form>"
+            ),
+        );
+        let script = view
+            .begin_document_subresources_with_deferred_script()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .into_parts()
+            .0;
+        view.complete_deferred_document_script(
+            script,
+            response(
+                "https://app.example.test/catalog/main.js",
+                "text/javascript",
+                b"1",
+            ),
+            &mut listener,
+        )
+        .unwrap();
+        view.render(VIEWPORT).unwrap();
+        view.handle_scripted_document_input(&tab, &mut listener)
+            .unwrap();
+        view.render(VIEWPORT).unwrap();
+        assert_eq!(view.focused_form_text_value(), Some("abc"));
+        assert_eq!(view.handle_document_input(&enter).unwrap(), None);
+        assert_eq!(
+            view.handle_scripted_document_input(&enter, &mut stale)
+                .unwrap(),
+            None
+        );
+        let outcome = view.handle_scripted_document_input(&enter, &mut listener);
+        match action {
+            "/denied.html" => assert_eq!(outcome.unwrap(), Some(NavigationStartOutcome::Blocked)),
+            "/allowed" => assert_eq!(
+                outcome.unwrap_err().kind(),
+                NavigationErrorKind::DocumentScriptFailed
+            ),
+            _ => assert_eq!(outcome.unwrap(), None),
+        }
+        assert_eq!(view.document_title().as_deref(), Some("Original"));
+        assert!(view.pending_navigation().is_none());
+    }
+    assert_eq!(listener.calls, 2);
+    assert_eq!(stale.calls, 0);
 }

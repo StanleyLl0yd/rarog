@@ -1,0 +1,7 @@
+body { margin: 40px; font-size: 18px; color: #172343; }
+h1 { font-size: 32px; }
+input, button { display: block; width: 280px; height: 28px; margin-top: 12px; padding: 8px; background: #e8ecf6; }
+#preview { background: #25366e; color: white; }
+#send { background: #ffce63; }
+#result { width: 480px; padding: 16px; }
+#result.ready { background: #e8ecf6; }

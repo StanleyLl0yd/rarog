@@ -355,21 +355,25 @@ fn spawn_worker(
 
 /// Applies network replies on the View's owning thread and yields one request at a time.
 #[derive(Default)]
-pub struct DocumentLoad {
+pub struct DocumentLoad<'engine> {
     remaining: VecDeque<DocumentSubresource>,
     loaded: usize,
     discovered: usize,
     #[cfg(feature = "spidermonkey-qualification")]
-    script_engine: Option<SpiderMonkeyEngine>,
+    script_runtime: Option<rarog_script_spidermonkey::SpiderMonkeyRuntime<'engine>>,
+    #[cfg(not(feature = "spidermonkey-qualification"))]
+    marker: std::marker::PhantomData<&'engine ()>,
 }
 
-impl DocumentLoad {
+impl<'engine> DocumentLoad<'engine> {
     /// Opt in to one bounded deferred document script on the View's owning thread.
-    pub fn with_deferred_script() -> Result<Self, Box<dyn Error>> {
+    pub fn with_deferred_script(
+        #[cfg(feature = "spidermonkey-qualification")] engine: &'engine SpiderMonkeyEngine,
+    ) -> Result<Self, Box<dyn Error>> {
         #[cfg(feature = "spidermonkey-qualification")]
         {
             Ok(Self {
-                script_engine: Some(SpiderMonkeyEngine::initialize()?),
+                script_runtime: Some(engine.create_runtime()?),
                 ..Self::default()
             })
         }
@@ -388,7 +392,17 @@ impl DocumentLoad {
                 let response = response.inspect_err(|_| {
                     view.cancel_navigation_exchange(exchange);
                 })?;
-                match view.complete_navigation_exchange(exchange, response) {
+                #[cfg(feature = "spidermonkey-qualification")]
+                let progress = view.complete_navigation_exchange_with_runtime(
+                    exchange,
+                    response,
+                    self.script_runtime
+                        .as_mut()
+                        .map(|runtime| runtime as &mut _),
+                );
+                #[cfg(not(feature = "spidermonkey-qualification"))]
+                let progress = view.complete_navigation_exchange(exchange, response);
+                match progress {
                     NavigationProgress::Follow(request) => {
                         return Ok(Some(NetworkJob::Document(request)));
                     }
@@ -429,14 +443,41 @@ impl DocumentLoad {
         view: &mut View,
     ) -> Result<Vec<DocumentSubresource>, rarog_engine::EngineError> {
         #[cfg(feature = "spidermonkey-qualification")]
-        if self.script_engine.is_some() {
+        if self.script_runtime.is_some() {
             return view.begin_document_subresources_with_deferred_script();
         }
         view.begin_document_subresources()
     }
 
+    /// Present script edits before focus changes or text edits need current layout.
+    #[cfg(feature = "spidermonkey-qualification")]
+    pub fn needs_input_frame(&self, view: &View, event: &PlatformInputEvent) -> bool {
+        matches!(
+            event,
+            PlatformInputEvent::Keyboard(_)
+                | PlatformInputEvent::Text(_)
+                | PlatformInputEvent::Pointer(PointerInputEvent {
+                    action: PointerAction::Down,
+                    ..
+                })
+        ) && self.script_runtime.is_some()
+            && !view.pending_frame_reasons().is_empty()
+    }
+
+    pub fn handle_input(
+        &mut self,
+        view: &mut View,
+        event: &PlatformInputEvent,
+    ) -> Result<Option<NavigationStartOutcome>, rarog_engine::NavigationError> {
+        #[cfg(feature = "spidermonkey-qualification")]
+        if let Some(runtime) = &mut self.script_runtime {
+            return view.handle_scripted_document_input(event, runtime);
+        }
+        view.handle_document_input(event)
+    }
+
     fn complete_subresource(
-        &self,
+        &mut self,
         view: &mut View,
         id: DocumentSubresourceId,
         destination: RequestDestination,
@@ -444,9 +485,8 @@ impl DocumentLoad {
     ) -> Result<bool, Box<dyn Error>> {
         if destination == RequestDestination::Script {
             #[cfg(feature = "spidermonkey-qualification")]
-            if let Some(engine) = &self.script_engine {
-                let mut runtime = engine.create_runtime()?;
-                return Ok(view.complete_deferred_document_script(id, response, &mut runtime)?);
+            if let Some(runtime) = &mut self.script_runtime {
+                return Ok(view.complete_deferred_document_script(id, response, runtime)?);
             }
             return Err("deferred document script was not enabled".into());
         }
@@ -1472,6 +1512,41 @@ mod tests {
 
         let cases = [
             ("/default.html", None, "initial"),
+            (
+                "/class.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
+            (
+                "/click.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
+            (
+                "/live.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
+            (
+                "/input.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
+            (
+                "/input-fail.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
+            (
+                "/change.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
+            (
+                "/before.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
             ("/invalid.html", Some("Content-Type: text/plain"), "initial"),
             (
                 "/throw.html",
@@ -1493,37 +1568,144 @@ mod tests {
                 Some("Content-Type: text/javascript; charset=utf-8"),
                 "ready",
             ),
+            ("/reference.html", None, "initial"),
+            (
+                "/submit.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
         ];
         let mut replies = Vec::new();
         for (path, script_headers, _) in cases {
             replies.push(Reply {
                 path,
                 status: "200 OK",
-                headers: "Content-Type: text/html; charset=utf-8\r\nSet-Cookie: fixture=public-probe",
-                body: b"<!doctype html><html class=initial><head><title> Catalog   &amp; Books </title><script defer src=main.js></script><link rel=stylesheet href=style.css></head><body><p>Catalog</p></body></html>",
+                headers: "Content-Type: text/html\r\nSet-Cookie: fixture=public-probe",
+                body: if path == "/input.html" {
+                   include_bytes!("../../../examples/live-text/index.html")
+                } else if path == "/submit.html" {
+                    include_bytes!("../../../examples/submit/index.html")
+                } else if path == "/change.html" {
+                    br#"<!doctype html><html class=initial><meta charset=utf-8><title>Catalog &amp; Books</title><link rel=stylesheet href=style.css><script defer src=main.js></script><body style="margin:0"><form><input id=name name=q style="display:block;width:120px;height:24px;background:silver"></form>"#
+                } else if matches!(path, "/input-fail.html" | "/before.html") {
+                    br#"<!doctype html><html class=initial><meta charset=utf-8><title>Catalog &amp; Books</title><link rel=stylesheet href=style.css><script defer src=main.js></script><form><input type=password name=p id=secret><input id=fixed readonly name=x><input type=hidden id=token name=t><input id=name name=q value=A style="display:block;width:100px;height:24px;background:silver"></form><a href=/next style="display:block;background:red">Next</a>"#
+                } else if path == "/live.html" {
+                    include_bytes!("../../../examples/counter/index.html")
+                } else if path == "/click.html" {
+                    b"<!doctype html><html class=initial><meta charset=utf-8><title>Catalog &amp; Books</title><script defer src=main.js></script><link rel=stylesheet href=style.css><body style='margin:0'><button type=button id=go style='display:block;width:100px;height:24px;background:silver'>Go</button><p id=label>0</p><button id=off type=button disabled>Disabled</button><button id=send type=submit>Submit</button>"
+                } else if path == "/reference.html" {
+                    "<!doctype html><html class=initial><head><meta charset=utf-8><title> Catalog   &amp; Books </title><link rel=stylesheet href=style.css></head><body><p id=label class=updated>Книга!</p><span id=empty></span></body></html>".as_bytes()
+                } else {
+                    "<!doctype html><html class=initial><head><meta charset=utf-8><title> Catalog   &amp; Books </title><script defer src=main.js></script><link rel=stylesheet href=style.css></head><body><p id=label class=old>Книга</p><span id=empty></span></body></html>".as_bytes()
+                },
             });
             replies.push(Reply {
                 path: "/style.css",
                 status: "200 OK",
                 headers: "Content-Type: text/css",
-                body: b"p { width:20px; height:20px } html.initial p { background:red } html.ready p { background:lime }",
+                body: if path == "/input.html" {
+                   include_bytes!("../../../examples/live-text/style.css")
+                } else if path == "/submit.html" {
+                    include_bytes!("../../../examples/submit/style.css")
+                } else if path == "/live.html" {
+                    include_bytes!("../../../examples/counter/style.css")
+                } else { b"p { width:20px; height:20px } html.initial p { background:red } html.ready p { background:lime } html.initial p.updated { background:blue }" },
             });
             if let Some(headers) = script_headers {
                 replies.push(Reply {
                     path: "/main.js",
                     status: "200 OK",
                     headers,
-                    body: if path == "/throw.html" {
+                    body: if path == "/input.html" {
+                   include_bytes!("../../../examples/live-text/main.js")
+                } else if path == "/submit.html" {
+                    include_bytes!("../../../examples/submit/main.js")
+                } else if path == "/change.html" {
+                    br#"const field = document.getElementById("name");
+                        let changes = 0;
+                        function onEdit(e) {
+                            if (e.type !== "change" || this !== field || e.target !== field ||
+                                e.currentTarget !== field || e.cancelable || !e.bubbles) throw Error("event");
+                            e.preventDefault();
+                            if (e.defaultPrevented) throw Error("canceled");
+                            document.title = ++changes + " " + field.value;
+                            if (changes === 2) throw Error("discard");
+                        }
+                        field.addEventListener("input", onEdit);
+                        field.addEventListener("change", onEdit);
+                        field.removeEventListener("input", onEdit);"#
+                } else if path == "/before.html" {
+                    br#"const field = document.getElementById("name");
+                        let attempts = 0, accepted = 0;
+                        field.addEventListener("beforeinput", e => e.preventDefault(), {passive: true});
+                        field.addEventListener("beforeinput", function(e) {
+                            if (this !== field || e.target !== field || !e.cancelable ||
+                                e.defaultPrevented || e.isComposing || e.type !== "beforeinput") throw Error("event");
+                            const deletion = e.inputType === "deleteContentBackward" || e.inputType === "deleteContentForward";
+                            if (deletion !== (e.data === null) || (!deletion && e.inputType !== "insertText")) throw Error("data");
+                            document.title = ++attempts + " before " + field.value;
+                            if (e.data === "! " || (deletion && field.value === "A")) {
+                                e.preventDefault();
+                                if (!e.defaultPrevented) throw Error("prevent");
+                            }
+                            if (e.data === "fail") throw Error("discard");
+                        });
+                        field.addEventListener("input", e => {
+                            if (e.cancelable || e.defaultPrevented || document.title.indexOf("before") < 0) throw Error("order");
+                            document.title = ++accepted + " " + e.inputType + " " + e.data + " " + field.value;
+                        });
+                        field.addEventListener("change", () => { document.title = "changed" });"#
+                } else if path == "/input-fail.html" {
+                    br#"const field = document.getElementById("name");
+                        if (field.value !== "A" || field.textContent !== "" || document.getElementById("secret") ||
+                            document.getElementById("fixed") || document.getElementById("token")) throw Error("projection");
+                        let edits = 0;
+                        field.addEventListener("input", function(e) {
+                            e.preventDefault();
+                            if (this !== field || e.target !== field || e.currentTarget !== field ||
+                                e.type !== "input" || e.cancelable || e.defaultPrevented) throw Error("event");
+                            document.title = ++edits + " " + field.value;
+                            if (edits === 2) throw Error("discard");
+                        });"#
+                } else if path == "/live.html" {
+                    include_bytes!("../../../examples/counter/main.js")
+                    } else if path == "/click.html" {
+                        br#"if (document.getElementById('off') || document.getElementById('send')) throw Error('unsupported button');
+                            const go = document.getElementById('go');
+                            const label = document.getElementById('label');
+                            let clicks = 0;
+                            go.addEventListener('click', function(e) {
+                                if (e.target !== go || e.currentTarget !== this || e.type !== 'click') throw Error('target');
+                                document.title = label.textContent = String(++clicks);
+                                label.classList.toggle('updated');
+                                if (clicks === 3) throw Error('rollback');
+                            });"#
+                    } else if path == "/throw.html" {
                         b"document.documentElement.classList.add('ready'); throw Error('abort');"
+                    } else if path == "/class.html" {
+                        br#"const label = document.getElementById('label');
+                            const list = label.classList;
+                            document.addEventListener('DOMContentLoaded', () => {
+                                if (!list.replace('old', 'updated') || label.className !== 'updated') throw Error('class');
+                                label.textContent += '!';
+                            });"#
                     } else if path == "/callback-error.html" {
                         br#"document.documentElement.className = 'pending';
                             document.addEventListener('DOMContentLoaded', () => {
                                 document.documentElement.className = 'ready';
                                 document.title = 'discarded';
+                                document.getElementById('label').classList.add('updated');
+                                document.getElementById('label').textContent = 'discarded';
                                 throw Error('abort');
                             });"#
                     } else if path == "/loaded.html" {
                         br#"document.addEventListener('DOMContentLoaded', () => {
+                                const label = document.getElementById('label');
+                                if (!label || label.textContent !== '\u041a\u043d\u0438\u0433\u0430' ||
+                                    label !== document.getElementById('label') ||
+                                    document.getElementById('missing') !== null) throw Error('lookup');
+                                label.textContent = '\u041c\u0438\u0440';
+                                document.getElementById('empty').textContent = 'Hello';
                                 if (document.title !== 'Catalog & Books') throw Error('original');
                                 document.title = '  \u041c\u0438\u0440\t  &   Books ';
                                 if (document.title !== '\u041c\u0438\u0440 & Books') throw Error('updated');
@@ -1532,6 +1714,7 @@ mod tests {
                             document.documentElement.className = 'pending';"#
                     } else {
                         br#"const root = document.documentElement;
+                            if (document.getElementById('label').textContent !== '\u041a\u043d\u0438\u0433\u0430') throw Error('stale');
                             if (!root.classList.contains('initial')) throw Error('initial class');
                             root.classList.remove('initial');
                             root.classList.add('ready');
@@ -1540,6 +1723,12 @@ mod tests {
                 });
             }
         }
+        replies.push(Reply {
+            path: "/done.html?name=%D0%AF+%26+A&mode=send",
+            status: "200 OK",
+            headers: "Content-Type: text/html",
+            body: include_bytes!("../../../examples/submit/done.html"),
+        });
         let (url, server) = serve(replies);
         let (deliver, receiver) = channel();
         let jobs = spawn_worker(
@@ -1557,10 +1746,14 @@ mod tests {
         let engine = Engine::builder().build().unwrap();
         let mut view = engine.create_view(ViewOptions::default()).unwrap();
         let viewport = RenderOptions::default().viewport;
+        let js = super::SpiderMonkeyEngine::initialize().unwrap();
         let mut disabled = DocumentLoad::default();
-        let mut enabled = DocumentLoad::with_deferred_script().unwrap();
+        let mut enabled = DocumentLoad::with_deferred_script(&js).unwrap();
         let has_color =
             |rgba: &[u8], color: [u8; 4]| rgba.chunks_exact(4).any(|pixel| pixel == color);
+        let mut original = None;
+        let mut changed = None;
+        let mut styled = None;
         for (path, script_headers, expected_class) in cases {
             let load = if script_headers.is_some() {
                 &mut enabled
@@ -1577,6 +1770,12 @@ mod tests {
             let style = load.complete(&mut view, reply, viewport).unwrap().unwrap();
             assert!(
                 matches!(&style, NetworkJob::Subresource(resource) if resource.destination() == RequestDestination::Style)
+            );
+            assert!(
+                !load
+                    .script_runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.has_live_document())
             );
             let script = load.complete(&mut view, exchange(style), viewport).unwrap();
             assert_eq!(view.document_element_class(), Some("initial"));
@@ -1595,7 +1794,13 @@ mod tests {
             }
             assert_eq!(view.document_element_class(), Some(expected_class));
             let frame = view.render(viewport).unwrap().framebuffer.to_rgba8();
-            let expected_title = if path == "/loaded.html" {
+            let expected_title = if path == "/submit.html" {
+                "Form preview"
+            } else if path == "/input.html" {
+                "Live text"
+            } else if path == "/live.html" {
+                "Rarog counter"
+            } else if path == "/loaded.html" {
                 "Мир & Books"
             } else {
                 "Catalog & Books"
@@ -1605,13 +1810,385 @@ mod tests {
                 Some(expected_title),
                 "{path}"
             );
+            if path == "/submit.html" {
+                use super::{keyboard_press, mouse_event};
+                use rarog_platform::{PlatformInputEvent, PointerAction, TextInputEvent};
+                let enter = keyboard_press("Enter", false).unwrap();
+                let tab = keyboard_press("Tab", false).unwrap();
+                load.handle_input(&mut view, &tab).unwrap();
+                view.render(viewport).unwrap();
+                assert!(load.handle_input(&mut view, &enter).unwrap().is_none());
+                assert_eq!(view.document_title().as_deref(), Some("Form preview"));
+                let commit = |text: &str| {
+                    PlatformInputEvent::Text(TextInputEvent::Commit { text: text.into() })
+                };
+                load.handle_input(&mut view, &commit("Я")).unwrap();
+                let unsubmitted = view.render(viewport).unwrap().framebuffer.stable_hash64();
+                assert!(load.handle_input(&mut view, &enter).unwrap().is_none());
+                assert_eq!(view.document_title().as_deref(), Some("Preview — Я"));
+                assert_ne!(
+                    view.render(viewport).unwrap().framebuffer.stable_hash64(),
+                    unsubmitted
+                );
+                assert_eq!(view.focused_form_text_value(), Some("Я"));
+                load.handle_input(&mut view, &commit(" & A")).unwrap();
+                let pixels = view.render(viewport).unwrap().framebuffer.to_rgba8();
+                let button_point = |color: [u8; 4]| {
+                    let offset = pixels
+                        .chunks_exact(4)
+                        .position(|pixel| pixel == color)
+                        .unwrap();
+                    let width = viewport.width as usize;
+                    Point {
+                        x: (offset % width + 4) as f32,
+                        y: (offset / width + 4) as f32,
+                    }
+                };
+                let preview = button_point([37, 54, 110, 255]);
+                for action in [PointerAction::Down, PointerAction::Up] {
+                    assert!(
+                        load.handle_input(&mut view, &mouse_event(action, preview))
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                assert!(view.pending_navigation().is_none());
+                assert_eq!(view.document_title().as_deref(), Some("Preview — Я & A"));
+                view.render(viewport).unwrap();
+                let send = button_point([255, 206, 99, 255]);
+                load.handle_input(&mut view, &mouse_event(PointerAction::Down, send))
+                    .unwrap();
+                let Some(NavigationStartOutcome::Started(start)) = load
+                    .handle_input(&mut view, &mouse_event(PointerAction::Up, send))
+                    .unwrap()
+                else {
+                    panic!("expected uncanceled submission")
+                };
+                let reply = exchange(NetworkJob::Document(start.into_parts().0));
+                assert!(load.complete(&mut view, reply, viewport).unwrap().is_none());
+                assert_eq!(view.document_title().as_deref(), Some("Form received"));
+                assert!(!load.script_runtime.as_ref().unwrap().has_live_document());
+                assert_ne!(
+                    view.render(viewport).unwrap().framebuffer.stable_hash64(),
+                    unsubmitted
+                );
+                continue;
+            }
+            if path == "/change.html" {
+                use rarog_platform::{
+                    PlatformInputEvent::Text,
+                    PointerAction::{Down, Up},
+                    TextInputEvent,
+                };
+                let inside = Point { x: 90.0, y: 10.0 };
+                let outside = Point { x: 160.0, y: 10.0 };
+                let click = |view: &mut rarog_engine::View, load: &mut DocumentLoad<'_>, point| {
+                    for action in [Down, Up] {
+                        load.handle_input(view, &super::mouse_event(action, point))
+                            .unwrap();
+                    }
+                    view.render(viewport).unwrap();
+                };
+                click(&mut view, load, inside);
+                assert_eq!(view.focused_form_text_value(), Some(""));
+                let commit = Text(TextInputEvent::Commit { text: "Я".into() });
+                load.handle_input(&mut view, &commit).unwrap();
+                assert!(load.needs_input_frame(&view, &super::mouse_event(Down, outside)));
+                view.render(viewport).unwrap();
+                click(&mut view, load, inside);
+                assert_eq!(view.focused_form_text_value(), Some("Я"));
+                assert_eq!(view.document_title().as_deref(), Some(expected_title));
+                click(&mut view, load, outside);
+                assert_eq!(view.focused_form_text_value(), None);
+                assert_eq!(view.document_title().as_deref(), Some("1 Я"));
+                click(&mut view, load, outside);
+                click(&mut view, load, inside);
+                click(&mut view, load, outside);
+                click(&mut view, load, inside);
+                load.handle_input(&mut view, &commit).unwrap();
+                view.render(viewport).unwrap();
+                let error = load
+                    .handle_input(&mut view, &super::mouse_event(Down, outside))
+                    .unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    rarog_engine::NavigationErrorKind::DocumentScriptFailed
+                );
+                assert_eq!(view.document_title().as_deref(), Some("1 Я"));
+                assert!(!load.script_runtime.as_ref().unwrap().has_live_document());
+                click(&mut view, load, inside);
+                assert_eq!(view.focused_form_text_value(), Some("ЯЯ"));
+                continue;
+            }
+            if matches!(path, "/input.html" | "/input-fail.html" | "/before.html") {
+                use rarog_platform::{PlatformInputEvent::Text, TextInputEvent};
+                let commit = |text: &str| Text(TextInputEvent::Commit { text: text.into() });
+                let back = super::keyboard_press("Backspace", false).unwrap();
+                load.handle_input(&mut view, &super::keyboard_press("Tab", false).unwrap())
+                    .unwrap();
+                view.render(viewport).unwrap();
+                assert!(load.script_runtime.as_ref().unwrap().has_live_document());
+                if path == "/before.html" {
+                    let tab = super::keyboard_press("Tab", false).unwrap();
+                    let select = super::keyboard_press("ArrowLeft", true).unwrap();
+                    let send =
+                        |view: &mut rarog_engine::View,
+                         load: &mut DocumentLoad<'_>,
+                         event: &rarog_platform::PlatformInputEvent| {
+                            load.handle_input(view, event).unwrap();
+                            view.render(viewport).unwrap().framebuffer.to_rgba8()
+                        };
+                    let delete = super::keyboard_press("Delete", false).unwrap();
+                    send(&mut view, load, &delete);
+                    let selected = send(&mut view, load, &select);
+                    for (event, title) in [
+                        (&commit(&"x".repeat(1025)), "Catalog & Books"),
+                        (&commit("\r\n"), "Catalog & Books"),
+                        (&commit("! "), "1 before A"),
+                        (&back, "2 before A"),
+                        (&delete, "3 before A"),
+                    ] {
+                        assert!(send(&mut view, load, event) == selected);
+                        assert_eq!(view.document_title().as_deref(), Some(title));
+                        assert_eq!(view.focused_form_text_value(), Some("A"));
+                    }
+                    send(&mut view, load, &tab);
+                    assert_eq!(view.focused_form_text_value(), None);
+                    assert_eq!(view.document_title().as_deref(), Some("3 before A"));
+                    send(&mut view, load, &tab);
+                    send(&mut view, load, &select);
+                    send(&mut view, load, &commit("! "));
+                    send(&mut view, load, &commit("Я\r\n😀"));
+                    assert_eq!(view.focused_form_text_value(), Some("Я😀"));
+                    assert_eq!(
+                        view.document_title().as_deref(),
+                        Some("1 insertText Я😀 Я😀")
+                    );
+                    send(&mut view, load, &back);
+                    assert_eq!(view.focused_form_text_value(), Some("Я"));
+                    assert_eq!(
+                        view.document_title().as_deref(),
+                        Some("2 deleteContentBackward null Я")
+                    );
+                    send(&mut view, load, &commit("e\u{301}"));
+                    send(
+                        &mut view,
+                        load,
+                        &super::keyboard_press("ArrowLeft", false).unwrap(),
+                    );
+                    send(&mut view, load, &delete);
+                    assert_eq!(view.focused_form_text_value(), Some("Я"));
+                    assert_eq!(
+                        view.document_title().as_deref(),
+                        Some("4 deleteContentForward null Я")
+                    );
+                    let error = load.handle_input(&mut view, &commit("fail")).unwrap_err();
+                    assert_eq!(
+                        error.kind(),
+                        rarog_engine::NavigationErrorKind::DocumentScriptFailed
+                    );
+                    assert_eq!(view.focused_form_text_value(), Some("Я"));
+                    assert_eq!(
+                        view.document_title().as_deref(),
+                        Some("4 deleteContentForward null Я")
+                    );
+                    assert!(!load.script_runtime.as_ref().unwrap().has_live_document());
+                } else if path == "/input-fail.html" {
+                    for event in [
+                        Text(TextInputEvent::CompositionStart),
+                        Text(TextInputEvent::CompositionEnd {
+                            text: String::new(),
+                        }),
+                        super::keyboard_press("ArrowLeft", false).unwrap(),
+                        super::keyboard_press("ArrowRight", false).unwrap(),
+                        commit("\r\n"),
+                        commit(&"x".repeat(1025)),
+                    ] {
+                        load.handle_input(&mut view, &event).unwrap();
+                    }
+                    assert_eq!(view.document_title().as_deref(), Some(expected_title));
+                    load.handle_input(&mut view, &commit("Я")).unwrap();
+                    assert_eq!(view.document_title().as_deref(), Some("1 AЯ"));
+                    view.render(viewport).unwrap();
+                    let error = load.handle_input(&mut view, &back).unwrap_err();
+                    assert_eq!(
+                        error.kind(),
+                        rarog_engine::NavigationErrorKind::DocumentScriptFailed
+                    );
+                    assert_eq!(view.document_title().as_deref(), Some("1 AЯ"));
+                    assert_eq!(view.focused_form_text_value(), Some("A"));
+                    assert!(!load.script_runtime.as_ref().unwrap().has_live_document());
+                } else {
+                    for (event, name) in [
+                        (commit("Ю"), "Ю"),
+                        (commit("á"), "Юá"),
+                        (commit("😀"), "Юá😀"),
+                        (super::keyboard_press("ArrowLeft", true).unwrap(), "Юá😀"),
+                        (commit("Я"), "ЮáЯ"),
+                        (back.clone(), "Юá"),
+                        (back.clone(), "Ю"),
+                        (back, ""),
+                    ] {
+                        load.handle_input(&mut view, &event).unwrap();
+                        assert!(load.needs_input_frame(&view, &event));
+                        let pixels = view.render(viewport).unwrap().framebuffer.to_rgba8();
+                        assert_eq!(view.focused_form_text_value(), Some(name));
+                        assert_eq!(
+                            view.document_title().unwrap(),
+                            if name.is_empty() {
+                                "Live text".into()
+                            } else {
+                                format!("Live text — {name}")
+                            }
+                        );
+                        assert_eq!(has_color(&pixels, [255, 206, 99, 255]), !name.is_empty());
+                    }
+                    let tab = super::keyboard_press("Tab", false).unwrap();
+                    let previous = super::keyboard_press("Tab", true).unwrap();
+                    for (event, title) in [
+                        (&commit("A1"), "Live text — digits blocked"),
+                        (&tab, "Live text — digits blocked"),
+                        (&previous, "Live text — digits blocked"),
+                        (&commit("Мир"), "Live text — Мир"),
+                        (&tab, "Change 1 — Мир"),
+                        (&previous, "Change 1 — Мир"),
+                        (&tab, "Change 1 — Мир"),
+                        (&previous, "Change 1 — Мир"),
+                        (&commit("!"), "Live text — Мир!"),
+                        (&previous, "Change 2 — Мир!"),
+                    ] {
+                        load.handle_input(&mut view, event).unwrap();
+                        let pixels = view.render(viewport).unwrap().framebuffer.to_rgba8();
+                        assert_eq!(view.document_title().as_deref(), Some(title));
+                        assert_eq!(
+                            has_color(&pixels, [37, 54, 110, 255]),
+                            title.starts_with("Change")
+                        );
+                    }
+                    load.handle_input(&mut view, &tab).unwrap();
+                    view.render(viewport).unwrap();
+                    load.handle_input(&mut view, &commit("?")).unwrap();
+                    view.render(viewport).unwrap();
+                    assert_eq!(view.focused_form_text_value(), Some("Мир!?"));
+                    let _pending = view
+                        .begin_navigation(NavigationRequest::new(format!("{url}/next.html")))
+                        .unwrap();
+                    load.handle_input(&mut view, &tab).unwrap();
+                    assert_eq!(view.focused_form_text_value(), None);
+                    assert_eq!(view.document_title().as_deref(), Some("Live text — Мир!?"));
+                }
+                continue;
+            }
+            if path == "/live.html" {
+                for (key, title) in [
+                    ("Tab", "Rarog counter"),
+                    ("Enter", "Rarog counter — 1"),
+                    ("Enter", "Rarog counter — 2"),
+                    ("Tab", "Rarog counter — 2"),
+                    ("Enter", "Rarog counter — 0"),
+                ] {
+                    load.handle_input(&mut view, &super::keyboard_press(key, false).unwrap())
+                        .unwrap();
+                    let pixels = view.render(viewport).unwrap().framebuffer.to_rgba8();
+                    assert_eq!(view.document_title().as_deref(), Some(title));
+                    assert_eq!(
+                        has_color(&pixels, [255, 206, 99, 255]),
+                        title.ends_with('1') || title.ends_with('2')
+                    );
+                }
+                use rarog_platform::{KeyState, PlatformInputEvent};
+                let PlatformInputEvent::Keyboard(mut space) =
+                    super::keyboard_press("Space", false).unwrap()
+                else {
+                    unreachable!()
+                };
+                space.key = rarog_platform::KeyValue::character(" ").unwrap();
+                load.handle_input(&mut view, &super::keyboard_press("Tab", false).unwrap())
+                    .unwrap();
+                view.render(viewport).unwrap();
+                for (state, repeat, count) in [
+                    (KeyState::Released, false, 0),
+                    (KeyState::Pressed, false, 0),
+                    (KeyState::Pressed, true, 0),
+                    (KeyState::Released, false, 1),
+                    (KeyState::Released, false, 1),
+                ] {
+                    space.state = state;
+                    space.repeat = repeat;
+                    load.handle_input(&mut view, &PlatformInputEvent::Keyboard(space.clone()))
+                        .unwrap();
+                    let pixels = view.render(viewport).unwrap().framebuffer.to_rgba8();
+                    assert_eq!(
+                        view.document_title().unwrap(),
+                        format!("Rarog counter — {count}")
+                    );
+                    assert_eq!(has_color(&pixels, [255, 206, 99, 255]), count == 1);
+                }
+                assert!(load.script_runtime.as_ref().unwrap().has_live_document());
+                continue;
+            }
+            if path == "/click.html" {
+                use super::{keyboard_press, mouse_event};
+                use rarog_platform::PointerAction;
+                let point = Point { x: 8.0, y: 8.0 };
+                for action in [
+                    PointerAction::Down,
+                    PointerAction::Cancel,
+                    PointerAction::Up,
+                ] {
+                    load.handle_input(&mut view, &mouse_event(action, point))
+                        .unwrap();
+                }
+                assert_eq!(view.document_title().as_deref(), Some("Catalog & Books"));
+                for action in [PointerAction::Down, PointerAction::Up] {
+                    assert!(
+                        load.handle_input(&mut view, &mouse_event(action, point))
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                assert_eq!(view.document_title().as_deref(), Some("1"));
+                let first = view.render(viewport).unwrap().framebuffer.to_rgba8();
+                assert!(has_color(&first, [0, 0, 255, 255]));
+                load.handle_input(&mut view, &keyboard_press("Tab", false).unwrap())
+                    .unwrap();
+                view.render(viewport).unwrap();
+                let enter = keyboard_press("Enter", false).unwrap();
+                load.handle_input(&mut view, &enter).unwrap();
+                assert_eq!(view.document_title().as_deref(), Some("2"));
+                let second = view.render(viewport).unwrap().framebuffer.to_rgba8();
+                assert!(has_color(&second, [255, 0, 0, 255]));
+                let error = load.handle_input(&mut view, &enter).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    rarog_engine::NavigationErrorKind::DocumentScriptFailed
+                );
+                assert_eq!(view.document_title().as_deref(), Some("2"));
+                assert!(view.render(viewport).unwrap().framebuffer.to_rgba8() == second);
+                assert!(view.pending_navigation().is_none());
+                continue;
+            }
+            match path {
+                "/class.html" => styled = Some(frame.clone()),
+                "/reference.html" => assert!(
+                    styled.as_ref() == Some(&frame),
+                    "scripted frame differs from static HTML"
+                ),
+                "/default.html" => original = Some(frame.clone()),
+                "/callback-error.html" => assert!(original.as_ref() == Some(&frame)),
+                "/loaded.html" => changed = Some(frame.clone()),
+                "/enabled.html" => assert!(changed.as_ref().is_some_and(|pixels| pixels != &frame)),
+                _ => {}
+            }
             let ran = expected_class == "ready";
             assert_eq!(has_color(&frame, [0, 255, 0, 255]), ran, "{path}");
-            assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran, "{path}");
+            let blue = matches!(path, "/class.html" | "/reference.html");
+            assert_eq!(has_color(&frame, [0, 0, 255, 255]), blue, "{path}");
+            assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran && !blue, "{path}");
         }
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 17);
-        for request in requests.iter().skip(4).step_by(3) {
+        assert_eq!(requests.len(), 44);
+        for request in &requests {
             let request = request.to_ascii_lowercase();
             assert!(!request.contains("\r\ncookie:"));
             assert!(!request.contains("\r\nauthorization:"));

@@ -81,11 +81,22 @@ mod windows {
 
     pub fn run() -> Result<(), Box<dyn Error>> {
         let source = WindowSource::parse(std::env::args().skip(1))?;
+        #[cfg(feature = "spidermonkey-qualification")]
+        let js;
         let document_load = match &source {
             WindowSource::Network {
                 deferred_script: true,
                 ..
-            } => DocumentLoad::with_deferred_script()?,
+            } => {
+                #[cfg(feature = "spidermonkey-qualification")]
+                {
+                    js = rarog_script_spidermonkey::SpiderMonkeyEngine::initialize()?;
+                }
+                DocumentLoad::with_deferred_script(
+                    #[cfg(feature = "spidermonkey-qualification")]
+                    &js,
+                )?
+            }
             _ => DocumentLoad::default(),
         };
         let platform = Arc::new(WindowsPlatformHost::try_new()?);
@@ -134,8 +145,9 @@ mod windows {
 
     type WindowEventMessage = Result<NetworkReply, String>;
 
-    struct WindowApp {
+    struct WindowApp<'engine> {
         input: String,
+        document_load: DocumentLoad<'engine>,
         view: View,
         platform: Arc<WindowsPlatformHost>,
         window: Option<Arc<Window>>,
@@ -143,13 +155,12 @@ mod windows {
         planner: FramePlanner,
         input_events: WindowInput,
         network: Option<SyncSender<NetworkJob>>,
-        document_load: DocumentLoad,
         loading: bool,
         presented: bool,
         fatal_error: Option<String>,
     }
 
-    impl WindowApp {
+    impl WindowApp<'_> {
         fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
             if let Some(window) = &self.window {
                 window.request_redraw();
@@ -250,17 +261,29 @@ mod windows {
         }
 
         fn handle_input(&mut self, event: PlatformInputEvent) -> Result<(), Box<dyn Error>> {
-            let Some(network) = &self.network else {
-                return Ok(());
-            };
             if self.loading {
                 return Ok(());
             }
+            #[cfg(feature = "spidermonkey-qualification")]
+            if self.document_load.needs_input_frame(&self.view, &event) {
+                self.render()?;
+            }
+            let Some(network) = &self.network else {
+                return Ok(());
+            };
             if matches!(&event, PlatformInputEvent::Pointer(_)) && !self.presented {
                 self.view.cancel_pointer_activation();
                 return Ok(());
             }
-            let outcome = self.view.handle_document_input(&event)?;
+            let outcome = match self.document_load.handle_input(&mut self.view, &event) {
+                Err(error)
+                    if error.kind() == rarog_engine::NavigationErrorKind::DocumentScriptFailed =>
+                {
+                    eprintln!("rarog-window: {error}");
+                    None
+                }
+                result => result?,
+            };
             if let Some(NavigationStartOutcome::Started(start)) = outcome {
                 network.try_send(NetworkJob::Document(start.into_parts().0))?;
                 self.loading = true;
@@ -269,6 +292,7 @@ mod windows {
                 }
             } else if !self.view.pending_frame_reasons().is_empty() {
                 if let Some(window) = &self.window {
+                    window.set_title(&self.title());
                     window.request_redraw();
                 }
             }
@@ -445,7 +469,7 @@ mod windows {
         ))
     }
 
-    impl ApplicationHandler<WindowEventMessage> for WindowApp {
+    impl ApplicationHandler<WindowEventMessage> for WindowApp<'_> {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             if let Err(error) = self.initialize(event_loop) {
                 self.fail(event_loop, error.as_ref());
@@ -479,6 +503,7 @@ mod windows {
                 }
             }
             match event {
+                WindowEvent::Focused(false) => self.view.cancel_keyboard_activation(),
                 WindowEvent::CloseRequested => event_loop.exit(),
                 WindowEvent::Resized(_) => {
                     self.resize();

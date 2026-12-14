@@ -357,6 +357,55 @@ pub const MAX_DOCUMENT_CLASS_CODE_UNITS: usize = 4096;
 
 pub const MAX_DOCUMENT_TITLE_CODE_UNITS: usize = 4096;
 
+pub const MAX_TEXT_INPUT_BYTES: usize = 1024;
+pub const MAX_TEXT_TARGETS: usize = 32;
+pub const MAX_TEXT_CODE_UNITS: usize = 4096;
+
+#[derive(Clone, Debug)]
+pub enum TargetKind {
+    Text,
+    Button,
+    TextInput(String),
+    Form,
+    Submitter,
+}
+
+/// Simple element projections in document order, with no DOM handles.
+#[derive(Clone, Debug)]
+pub struct TextTarget<'a> {
+    pub id: &'a str,
+    pub text: &'a str,
+    pub class_name: Option<&'a str>,
+    pub kind: TargetKind,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ElementEdit {
+    pub index: usize,
+    pub text: Option<String>,
+    pub class_name: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ScriptEdits {
+    pub document: DocumentUpdates,
+    /// Replacements indexed by the supplied text target list.
+    pub elements: Vec<ElementEdit>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextEdit<'a> {
+    Insert(&'a str),
+    DeleteBackward,
+    DeleteForward,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ControlEventResult {
+    pub edits: ScriptEdits,
+    pub default_prevented: bool,
+}
+
 /// Staged writes from a single successful document evaluation.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DocumentUpdates {
@@ -385,6 +434,75 @@ pub trait DocumentScriptRuntime {
                 title: None,
             })
     }
+
+    fn evaluate_with_text_targets(
+        &mut self,
+        source: ScriptSource<'_>,
+        initial_class: Option<&str>,
+        initial_title: &str,
+        _targets: &[TextTarget<'_>],
+    ) -> Result<ScriptEdits, ScriptError> {
+        self.evaluate_document_updates(source, initial_class, initial_title)
+            .map(|document| ScriptEdits {
+                document,
+                elements: Vec::new(),
+            })
+    }
+
+    /// One live document on the owning thread. The View retains only this opaque identity.
+    fn active_document(&self) -> Option<RealmId> {
+        None
+    }
+    fn dispatch_click(
+        &mut self,
+        _realm: RealmId,
+        _index: usize,
+    ) -> Result<ScriptEdits, ScriptError> {
+        Err(ScriptError::new(
+            ScriptErrorKind::InvalidRealm,
+            "no interactive document",
+        ))
+    }
+    /// An eligible text edit before the View applies it.
+    fn dispatch_before_input(
+        &mut self,
+        _realm: RealmId,
+        _index: usize,
+        _edit: TextEdit<'_>,
+    ) -> Result<ControlEventResult, ScriptError> {
+        Ok(ControlEventResult::default())
+    }
+    fn dispatch_input(
+        &mut self,
+        _realm: RealmId,
+        _index: usize,
+        _value: &str,
+    ) -> Result<ScriptEdits, ScriptError> {
+        Err(ScriptError::new(
+            ScriptErrorKind::InvalidRealm,
+            "no interactive document",
+        ))
+    }
+    fn dispatch_submit(
+        &mut self,
+        _realm: RealmId,
+        _index: usize,
+        _submitter: Option<usize>,
+    ) -> Result<ControlEventResult, ScriptError> {
+        Ok(ControlEventResult::default())
+    }
+    fn dispatch_change(
+        &mut self,
+        _realm: RealmId,
+        _index: usize,
+        _value: &str,
+    ) -> Result<ScriptEdits, ScriptError> {
+        Err(ScriptError::new(
+            ScriptErrorKind::InvalidRealm,
+            "no interactive document",
+        ))
+    }
+    fn clear_document(&mut self) {}
 }
 
 pub trait ScriptRuntime {

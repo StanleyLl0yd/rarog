@@ -189,6 +189,12 @@ $env:MOZJS_ATTESTATION = 'strict'
 cargo run --locked -p rarog-shell --features spidermonkey-qualification --bin rarog-window -- --url URL --deferred-script
 ```
 
+The [counter example](examples/counter/index.html) exercises the opt-in button binding. From the repository root, serve only the example on loopback with `python -m http.server 8765 --bind 127.0.0.1 --directory examples/counter`. Use `http://127.0.0.1:8765/` as the URL in the Windows command above. Click Add one and Reset, or use Tab followed by Enter or Space. The bilingual label, background and window title update together. Only simple, enabled buttons with explicit `type="button"` and an ID support this click path.
+
+For the [live text example](examples/live-text/index.html), serve `examples/live-text` with the same loopback command and opt-in window. Press Tab, type a name and use Backspace or Delete. Try inserting a digit (0–9). The example cancels the entire insertion with `beforeinput` and keeps the selection intact. The greeting and title follow edits through a target-phase `input` listener. Press Tab again or click outside the field to confirm a changed name. The `change` listener turns the preview navy and counts confirmed edits in the title. The binding exposes a read-only `value` for supported named text inputs in forms. Scripting remains disabled by default.
+
+For the [form example](examples/submit/index.html), serve `examples/submit` on loopback and use the same opt-in window. Enter a sample name. Enter or Preview updates a bilingual greeting locally through a cancelable `submit` listener. Send navigates to the result page with the name and button value in the URL. Without scripting both buttons use normal GET submission.
+
 ## Development checks
 
 The same core checks used by CI include:

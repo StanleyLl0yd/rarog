@@ -1,0 +1,6 @@
+body { margin: 40px; font-size: 18px; color: #172343; }
+h1 { font-size: 32px; }
+#count { width: 320px; background: #e8ecf6; padding: 18px; font-size: 24px; }
+#count.active { background: #ffce63; }
+button { display: block; width: 160px; padding: 12px; margin-top: 12px; background: #25366e; color: white; }
+#reset { background: #e8ecf6; color: #172343; }

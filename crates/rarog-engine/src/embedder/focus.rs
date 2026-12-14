@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 pub(super) struct KeyboardFocus {
     pub(super) node: NodeId,
     reveal: bool,
+    is_button: bool,
+    space_pressed: bool,
 }
 
 impl View {
@@ -46,6 +48,7 @@ impl View {
             }
             let eligible = match element.tag_name.as_str() {
                 "a" => attrs.contains_key("href") && !attrs.contains_key("download"),
+                "button" if self.scripted_button(node) => true,
                 "button" => {
                     let mut path = html_ancestor_path(document, node);
                     !attrs.contains_key("disabled")
@@ -92,6 +95,8 @@ impl View {
         self.keyboard_focus = Some(KeyboardFocus {
             node: *node,
             reveal: true,
+            is_button: element.tag_name.as_str() == "button",
+            space_pressed: false,
         });
         self.cancel_pointer_activation();
         self.cancel_text_drag();
@@ -99,17 +104,54 @@ impl View {
         self.request_frame(FrameCause::SceneChange);
     }
 
+    /// Cancel a pending Space gesture on Host focus loss without removing DOM focus.
+    pub fn cancel_keyboard_activation(&mut self) {
+        if let Some(focus) = &mut self.keyboard_focus {
+            focus.space_pressed = false;
+        }
+    }
+
+    pub(super) fn space_activates_button(
+        &mut self,
+        key: &rarog_platform::KeyboardInputEvent,
+    ) -> bool {
+        let Some(focus) = self.keyboard_focus else {
+            return false;
+        };
+        let modifiers = key.modifiers;
+        if modifiers.shift || modifiers.control || modifiers.alt || modifiers.meta {
+            self.cancel_keyboard_activation();
+            return false;
+        }
+        if key.state == rarog_platform::KeyState::Released {
+            self.cancel_keyboard_activation();
+            return focus.space_pressed && !key.repeat;
+        }
+        if !key.repeat {
+            let space_pressed = focus.is_button && self.painted_focus_target().is_some();
+            self.keyboard_focus = Some(KeyboardFocus {
+                space_pressed,
+                ..focus
+            });
+        }
+        false
+    }
+
+    fn painted_focus_target(&self) -> Option<NodeId> {
+        let focus = self.keyboard_focus?;
+        let session = self.painted_session()?;
+        focused_fragment(&session.layout().fragments, focus.node)?;
+        focus_ancestry_is_visible(session.document(), focus.node).then_some(focus.node)
+    }
+
     pub(super) fn activate_keyboard_focus(
         &mut self,
+        runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
     ) -> Result<Option<NavigationStartOutcome>, NavigationError> {
-        let target = self.keyboard_focus.and_then(|focus| {
-            let session = self.painted_session()?;
-            focused_fragment(&session.layout().fragments, focus.node)?;
-            focus_ancestry_is_visible(session.document(), focus.node)
-                .then(|| self.activation_url(focus.node))
-                .flatten()
-        });
-        self.begin_user_navigation(target)
+        match self.painted_focus_target() {
+            Some(node) => self.activate_element(node, runtime),
+            None => Ok(None),
+        }
     }
 
     pub(super) fn reveal_keyboard_focus(&mut self, viewport: Size) -> Result<(), EngineError> {
