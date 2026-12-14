@@ -49,13 +49,13 @@ R1 uses `html5ever` for standards-oriented HTML tokenization and tree constructi
 
 R2 pins package `weedle2` 5.0.0 (imported as `weedle`) behind `rarog-webidl::StandardsWebIdlFrontend`. The dependency parses syntax; Rarog owns normalization, validation, binding metadata and the public WebIDL IR. The frontend has a dedicated fuzz target.
 
-### `url` 2.5.9 and `psl` 2.1.226
+### `url` 2.5.9 and `psl` 2.1.278
 
-`rarog-url` pins the patched `url` 2.5.9 and `psl` 2.1.226. Callers consume Rarog-owned URL, origin and site identity types. URL parsing and resolution have a dedicated fuzz target. The workspace and fuzz locks use the same Rust 1.85-compatible IDNA adapter and ICU releases. Document fragment lookup uses `url`'s existing `percent-encoding` 2.3.2 dependency for UTF-8 decoding.
+`rarog-url` pins the patched `url` 2.5.9 and `psl` 2.1.278. Callers consume Rarog-owned URL, origin and site identity types. URL parsing and resolution have a dedicated fuzz target. The workspace and fuzz locks use the same Rust 1.85-compatible IDNA adapter and ICU releases. Document fragment lookup uses `url`'s existing `percent-encoding` 2.3.2 dependency for UTF-8 decoding.
 
-### `ureq` 3.5.2 and `png` 0.18.1
+### `ureq` 3.6.0 and `png` 0.18.1
 
-The CLI network renderer confines `ureq` with Rustls and platform certificate verification to its Host transport adapter. It uses `png` for bounded static PNG decoding. The engine receives existing Fetch and image resource types.
+The CLI network renderer confines `ureq` with Rustls and platform certificate verification to its Host transport adapter. The Rustls feature in 3.6 uses AWS-LC by default. Building the native provider from source may require CMake and a C compiler. It uses `png` for bounded static PNG decoding. The engine receives existing Fetch and image resource types.
 
 ### `harfrust` 0.13.3
 
@@ -71,7 +71,7 @@ R2 pins optional `mozjs` 0.21.6 in the isolated `rarog-script-spidermonkey` crat
 
 ### Windows platform adapters
 
-The Windows platform crate currently uses `font-kit` 0.14.3 for system-font selection, `clipboard-win` 5.4.1 for clipboard integration and pinned `interprocess` 2.4.3 for bounded local Host↔Site IPC transport. These remain target-specific implementation details behind Rarog-owned platform, IPC and Host contracts. Windows GPU selection and presentation enable the DX12 backend of the same pinned `wgpu` 26.0.1 release used by the compositor adapter.
+The Windows platform crate currently uses `font-kit` 0.14.3 for system-font selection, `clipboard-win` 5.5.0 for clipboard integration and pinned `interprocess` 2.4.11 for bounded local Host↔Site IPC transport. These remain target-specific implementation details behind Rarog-owned platform, IPC and Host contracts. Windows GPU selection and presentation enable the DX12 backend of the same pinned `wgpu` 26.0.1 release used by the compositor adapter.
 
 The isolated `rarog-platform-windows-native` crate pins `windows-sys` 0.61.2 for Win32 process, mitigation-policy, Job Object and low-level window/subclass operations, plus `windows` 0.58.0 and `windows-core` 0.58.0 for the HWND-bound UI Automation COM provider bridge. Raw HANDLE/PID/Job Object/HWND/COM/UIA types remain confined to this reviewed native boundary; its safe public API exposes only Rarog-owned values, and ordinary workspace crates continue to inherit `unsafe_code = "forbid"`.
 

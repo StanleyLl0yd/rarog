@@ -229,6 +229,20 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_private_suffix_separates_tenants_but_keeps_their_subdomains() {
+        let site = |url| WebUrl::parse(url).unwrap().site_identity().unwrap();
+        let alice = site("https://alice.region.airoapp.ai/");
+        let assets = site("https://cdn.alice.region.airoapp.ai/");
+        let bob = site("https://bob.region.airoapp.ai/");
+        assert_eq!(
+            alice.ascii_serialization(),
+            "https://alice.region.airoapp.ai"
+        );
+        assert!(alice.same_site(&assets));
+        assert!(!alice.same_site(&bob));
+    }
+
+    #[test]
     fn ip_hosts_remain_exact_site_boundaries() {
         let first = WebUrl::parse("https://127.0.0.1:8443/")
             .unwrap()
