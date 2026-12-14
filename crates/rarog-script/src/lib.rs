@@ -459,6 +459,17 @@ pub trait DocumentScriptRuntime {
             "no interactive document",
         ))
     }
+    fn dispatch_change(
+        &mut self,
+        _realm: RealmId,
+        _index: usize,
+        _value: &str,
+    ) -> Result<ScriptEdits, ScriptError> {
+        Err(ScriptError::new(
+            ScriptErrorKind::InvalidRealm,
+            "no interactive document",
+        ))
+    }
     fn clear_document(&mut self) {}
 }
 

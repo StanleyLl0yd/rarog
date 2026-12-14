@@ -1,3 +1,4 @@
+use super::subresources::ControlEvent;
 use super::{
     NavigationError, NavigationStartOutcome, View, document_base_url, has_meta_csp,
     html_ancestor_path, html_elements_from, is_same_origin_http, targets_current_context,
@@ -37,6 +38,7 @@ pub(super) struct FormTextInput {
     caret: usize,
     anchor: usize,
     focused: bool,
+    value_on_focus: String,
     composing: bool,
     drag: Option<TextDrag>,
     pointer_view_offset: Option<i32>,
@@ -62,6 +64,9 @@ impl View {
             .is_some_and(|input| input.focused);
         let focused = match (&mut self.form_text_input, target) {
             (Some(current), Some((node, _))) if current.node == node => {
+                if !current.focused {
+                    current.value_on_focus.clone_from(&current.value);
+                }
                 current.focused = true;
                 true
             }
@@ -70,6 +75,7 @@ impl View {
                     node,
                     caret: value.len(),
                     anchor: value.len(),
+                    value_on_focus: value.clone(),
                     value,
                     focused: true,
                     composing: false,
@@ -114,6 +120,19 @@ impl View {
         self.route_document_input(event, Some(runtime))
     }
 
+    fn dispatch_blur_change(
+        &mut self,
+        runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
+    ) -> Result<(), NavigationError> {
+        if let (Some(runtime), Some(input)) = (runtime, self.current_form_text_input()) {
+            if !input.focused && input.value_on_focus != input.value {
+                let value = input.value.clone();
+                self.dispatch_control_event(input.node, runtime, ControlEvent::Change(&value))?;
+            }
+        }
+        Ok(())
+    }
+
     fn route_document_input(
         &mut self,
         event: &PlatformInputEvent,
@@ -144,7 +163,11 @@ impl View {
                 && !key.modifiers.meta
             {
                 if matches!(&key.key, KeyValue::Named(name) if name == "Tab") {
+                    let was_focused = self.focused_form_input().is_some();
                     self.move_keyboard_focus(key.modifiers.shift);
+                    if was_focused {
+                        self.dispatch_blur_change(runtime)?;
+                    }
                     return Ok(None);
                 }
                 if matches!(&key.key, KeyValue::Named(name) if name == "Enter")
@@ -163,21 +186,15 @@ impl View {
                 .is_some_and(|input| input.drag.is_some())
         };
         let was_dragging = form_dragging(self);
-        if let PlatformInputEvent::Pointer(pointer) = event {
-            if !was_dragging
-                && pointer.kind == PointerKind::Mouse
-                && pointer.action == PointerAction::Down
-                && pointer.button == Some(PointerButton::Primary)
-                && pointer.buttons.contains(PointerButtons::PRIMARY)
-                && pointer.validate().is_ok()
-                && self.keyboard_focus.take().is_some()
-            {
-                self.set_form_text_focus(None);
-                self.request_frame(FrameCause::SceneChange);
-            }
-        }
+        let pointer_down = matches!(event, PlatformInputEvent::Pointer(pointer) if pointer.action == PointerAction::Down);
+        let had_text_focus = pointer_down && self.focused_form_input().is_some();
         let outcome = self.handle_form_input(event)?;
         if let PlatformInputEvent::Pointer(pointer) = event {
+            if had_text_focus && self.focused_form_input().is_none() {
+                self.cancel_pointer_activation();
+                self.dispatch_blur_change(runtime)?;
+                return self.handle_activation_pointer(pointer, None);
+            }
             if was_dragging || form_dragging(self) {
                 self.cancel_pointer_activation();
                 return Ok(None);
@@ -187,7 +204,7 @@ impl View {
         if outcome == FormInputOutcome::ValueChanged {
             if let (Some(runtime), Some(input)) = (runtime, self.focused_form_input()) {
                 let value = input.value.clone();
-                self.dispatch_control_event(input.node, runtime, Some(&value))?;
+                self.dispatch_control_event(input.node, runtime, ControlEvent::Input(&value))?;
             }
         }
         Ok(match outcome {
@@ -282,11 +299,18 @@ impl View {
             {
                 return Outcome::Ignored;
             }
+            if self.painted_session().is_none() {
+                return Outcome::Ignored;
+            }
+            if self.keyboard_focus.take().is_some() {
+                self.request_frame(FrameCause::SceneChange);
+            }
             let point = Point {
                 x,
                 y: event.position.y,
             };
             let Some((node, default)) = self.form_text_focus_target(point) else {
+                self.set_form_text_focus(None);
                 return Outcome::Ignored;
             };
             let current = self.form_text_input.as_ref();

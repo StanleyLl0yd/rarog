@@ -656,6 +656,44 @@ mod tests {
         );
         assert!(runtime.realms.is_empty());
 
+        let both = ScriptSource::new(
+            r#"
+            const field = document.getElementById("q");
+            function report(e) { document.title = e.type + ":" + this.value; }
+            field.addEventListener("input", report, {once: true});
+            field.addEventListener("change", report, {once: true});
+        "#,
+        );
+        runtime
+            .evaluate_with_text_targets(both, None, "", &fields)
+            .unwrap();
+        let editing = runtime.active_document().unwrap();
+        assert!(runtime.dispatch_change(active, 0, "stale").is_err());
+        assert!(
+            runtime
+                .dispatch_change(editing, 0, &"x".repeat(1025))
+                .is_err()
+        );
+        assert_eq!(
+            runtime
+                .dispatch_input(editing, 0, "Я")
+                .unwrap()
+                .document
+                .title
+                .as_deref(),
+            Some("input:Я")
+        );
+        assert_eq!(
+            runtime
+                .dispatch_change(editing, 0, "Я")
+                .unwrap()
+                .document
+                .title
+                .as_deref(),
+            Some("change:Я")
+        );
+        assert!(runtime.realms.is_empty());
+
         let spin_click = ScriptSource::new(
             "document.getElementById('go').addEventListener('click', () => { while(true) {} })",
         );

@@ -18,6 +18,12 @@ use rarog_script::{
 use rarog_url::WebUrl;
 use std::{collections::BTreeMap, fmt};
 
+pub(super) enum ControlEvent<'a> {
+    Click,
+    Input(&'a str),
+    Change(&'a str),
+}
+
 const MAX_DOCUMENT_SUBRESOURCES: usize = 64;
 const MAX_SUBRESOURCE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -463,7 +469,7 @@ impl View {
         let Some(runtime) = runtime else {
             return Ok(None);
         };
-        self.dispatch_control_event(node, runtime, None)?;
+        self.dispatch_control_event(node, runtime, ControlEvent::Click)?;
         Ok(None)
     }
 
@@ -471,7 +477,7 @@ impl View {
         &mut self,
         node: NodeId,
         runtime: &mut dyn DocumentScriptRuntime,
-        input: Option<&str>,
+        event: ControlEvent<'_>,
     ) -> Result<(), super::NavigationError> {
         let Some((binding, nodes)) = self.document_subresources.interactive.as_ref() else {
             return Ok(());
@@ -483,9 +489,10 @@ impl View {
             return Ok(());
         };
         let nodes = nodes.clone();
-        let result = match input {
-            Some(value) => runtime.dispatch_input(*binding, index, value),
-            None => runtime.dispatch_click(*binding, index),
+        let result = match event {
+            ControlEvent::Input(value) => runtime.dispatch_input(*binding, index, value),
+            ControlEvent::Change(value) => runtime.dispatch_change(*binding, index, value),
+            ControlEvent::Click => runtime.dispatch_click(*binding, index),
         }
         .map_err(|error| DocumentSubresourceError::ScriptEvaluationFailed(error.kind))
         .and_then(|edits| self.apply_script_edits(&nodes, edits));

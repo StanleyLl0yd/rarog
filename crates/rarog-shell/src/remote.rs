@@ -449,12 +449,17 @@ impl<'engine> DocumentLoad<'engine> {
         view.begin_document_subresources()
     }
 
-    /// Present script edits before the next key or text event needs current layout.
+    /// Present script edits before focus changes or text edits need current layout.
     #[cfg(feature = "spidermonkey-qualification")]
     pub fn needs_input_frame(&self, view: &View, event: &PlatformInputEvent) -> bool {
         matches!(
             event,
-            PlatformInputEvent::Keyboard(_) | PlatformInputEvent::Text(_)
+            PlatformInputEvent::Keyboard(_)
+                | PlatformInputEvent::Text(_)
+                | PlatformInputEvent::Pointer(PointerInputEvent {
+                    action: PointerAction::Down,
+                    ..
+                })
         ) && self.script_runtime.is_some()
             && !view.pending_frame_reasons().is_empty()
     }
@@ -1532,6 +1537,11 @@ mod tests {
                 Some("Content-Type: text/javascript"),
                 "initial",
             ),
+            (
+                "/change.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
             ("/invalid.html", Some("Content-Type: text/plain"), "initial"),
             (
                 "/throw.html",
@@ -1563,6 +1573,8 @@ mod tests {
                 headers: "Content-Type: text/html\r\nSet-Cookie: fixture=public-probe",
                 body: if path == "/input.html" {
                    include_bytes!("../../../examples/live-text/index.html")
+                } else if path == "/change.html" {
+                    br#"<!doctype html><html class=initial><meta charset=utf-8><title>Catalog &amp; Books</title><link rel=stylesheet href=style.css><script defer src=main.js></script><body style="margin:0"><form><input id=name name=q style="display:block;width:120px;height:24px;background:silver"></form>"#
                 } else if path == "/input-fail.html" {
                     br#"<!doctype html><html class=initial><meta charset=utf-8><title>Catalog &amp; Books</title><link rel=stylesheet href=style.css><script defer src=main.js></script><form><input type=password name=p id=secret><input id=fixed readonly name=x><input type=hidden id=token name=t><input id=name name=q value=A style="display:block;width:100px;height:24px;background:silver"></form>"#
                 } else if path == "/live.html" {
@@ -1592,6 +1604,20 @@ mod tests {
                     headers,
                     body: if path == "/input.html" {
                    include_bytes!("../../../examples/live-text/main.js")
+                } else if path == "/change.html" {
+                    br#"const field = document.getElementById("name");
+                        let changes = 0;
+                        function onEdit(e) {
+                            if (e.type !== "change" || this !== field || e.target !== field ||
+                                e.currentTarget !== field || e.cancelable || !e.bubbles) throw Error("event");
+                            e.preventDefault();
+                            if (e.defaultPrevented) throw Error("canceled");
+                            document.title = ++changes + " " + field.value;
+                            if (changes === 2) throw Error("discard");
+                        }
+                        field.addEventListener("input", onEdit);
+                        field.addEventListener("change", onEdit);
+                        field.removeEventListener("input", onEdit);"#
                 } else if path == "/input-fail.html" {
                     br#"const field = document.getElementById("name");
                         if (field.value !== "A" || field.textContent !== "" || document.getElementById("secret") ||
@@ -1739,6 +1765,52 @@ mod tests {
                 Some(expected_title),
                 "{path}"
             );
+            if path == "/change.html" {
+                use rarog_platform::{
+                    PlatformInputEvent::Text,
+                    PointerAction::{Down, Up},
+                    TextInputEvent,
+                };
+                let inside = Point { x: 90.0, y: 10.0 };
+                let outside = Point { x: 160.0, y: 10.0 };
+                let click = |view: &mut rarog_engine::View, load: &mut DocumentLoad<'_>, point| {
+                    for action in [Down, Up] {
+                        load.handle_input(view, &super::mouse_event(action, point))
+                            .unwrap();
+                    }
+                    view.render(viewport).unwrap();
+                };
+                click(&mut view, load, inside);
+                assert_eq!(view.focused_form_text_value(), Some(""));
+                let commit = Text(TextInputEvent::Commit { text: "Я".into() });
+                load.handle_input(&mut view, &commit).unwrap();
+                assert!(load.needs_input_frame(&view, &super::mouse_event(Down, outside)));
+                view.render(viewport).unwrap();
+                click(&mut view, load, inside);
+                assert_eq!(view.focused_form_text_value(), Some("Я"));
+                assert_eq!(view.document_title().as_deref(), Some(expected_title));
+                click(&mut view, load, outside);
+                assert_eq!(view.focused_form_text_value(), None);
+                assert_eq!(view.document_title().as_deref(), Some("1 Я"));
+                click(&mut view, load, outside);
+                click(&mut view, load, inside);
+                click(&mut view, load, outside);
+                click(&mut view, load, inside);
+                load.handle_input(&mut view, &commit).unwrap();
+                view.render(viewport).unwrap();
+                let error = load
+                    .handle_input(&mut view, &super::mouse_event(Down, outside))
+                    .unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    rarog_engine::NavigationErrorKind::DocumentScriptFailed
+                );
+                assert_eq!(view.document_title().as_deref(), Some("1 Я"));
+                assert!(!load.script_runtime.as_ref().unwrap().has_live_document());
+                click(&mut view, load, inside);
+                assert_eq!(view.focused_form_text_value(), Some("ЯЯ"));
+                continue;
+            }
             if matches!(path, "/input.html" | "/input-fail.html") {
                 use rarog_platform::{PlatformInputEvent::Text, TextInputEvent};
                 let commit = |text: &str| Text(TextInputEvent::Commit { text: text.into() });
@@ -1797,6 +1869,38 @@ mod tests {
                         );
                         assert_eq!(has_color(&pixels, [255, 206, 99, 255]), !name.is_empty());
                     }
+                    let tab = super::keyboard_press("Tab", false).unwrap();
+                    let previous = super::keyboard_press("Tab", true).unwrap();
+                    for (event, title) in [
+                        (&tab, "Live text"),
+                        (&previous, "Live text"),
+                        (&commit("Мир"), "Live text — Мир"),
+                        (&tab, "Change 1 — Мир"),
+                        (&previous, "Change 1 — Мир"),
+                        (&tab, "Change 1 — Мир"),
+                        (&previous, "Change 1 — Мир"),
+                        (&commit("!"), "Live text — Мир!"),
+                        (&previous, "Change 2 — Мир!"),
+                    ] {
+                        load.handle_input(&mut view, event).unwrap();
+                        let pixels = view.render(viewport).unwrap().framebuffer.to_rgba8();
+                        assert_eq!(view.document_title().as_deref(), Some(title));
+                        assert_eq!(
+                            has_color(&pixels, [37, 54, 110, 255]),
+                            title.starts_with("Change")
+                        );
+                    }
+                    load.handle_input(&mut view, &tab).unwrap();
+                    view.render(viewport).unwrap();
+                    load.handle_input(&mut view, &commit("?")).unwrap();
+                    view.render(viewport).unwrap();
+                    assert_eq!(view.focused_form_text_value(), Some("Мир!?"));
+                    let _pending = view
+                        .begin_navigation(NavigationRequest::new(format!("{url}/next.html")))
+                        .unwrap();
+                    load.handle_input(&mut view, &tab).unwrap();
+                    assert_eq!(view.focused_form_text_value(), None);
+                    assert_eq!(view.document_title().as_deref(), Some("Live text — Мир!?"));
                 }
                 continue;
             }
@@ -1908,7 +2012,7 @@ mod tests {
             assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran && !blue, "{path}");
         }
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 34);
+        assert_eq!(requests.len(), 37);
         for request in requests.iter().skip(4).step_by(3) {
             let request = request.to_ascii_lowercase();
             assert!(!request.contains("\r\ncookie:"));

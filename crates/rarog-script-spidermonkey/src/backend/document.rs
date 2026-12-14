@@ -98,7 +98,7 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
         realm: rarog_script::RealmId,
         index: usize,
     ) -> Result<ScriptEdits, ScriptError> {
-        self.dispatch_control(realm, index, None)
+        self.dispatch_control(realm, index, "click", None)
     }
 
     fn dispatch_input(
@@ -107,10 +107,16 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
         index: usize,
         value: &str,
     ) -> Result<ScriptEdits, ScriptError> {
-        if value.len() > rarog_script::MAX_TEXT_INPUT_BYTES {
-            return Err(binding_limit());
-        }
-        self.dispatch_control(realm, index, Some(value))
+        self.dispatch_control(realm, index, "input", Some(value))
+    }
+
+    fn dispatch_change(
+        &mut self,
+        realm: rarog_script::RealmId,
+        index: usize,
+        value: &str,
+    ) -> Result<ScriptEdits, ScriptError> {
+        self.dispatch_control(realm, index, "change", Some(value))
     }
 }
 
@@ -119,13 +125,16 @@ impl SpiderMonkeyRuntime<'_> {
         &mut self,
         realm: rarog_script::RealmId,
         index: usize,
+        event: &'static str,
         input: Option<&str>,
     ) -> Result<ScriptEdits, ScriptError> {
+        if input.is_some_and(|value| value.len() > rarog_script::MAX_TEXT_INPUT_BYTES) {
+            return Err(binding_limit());
+        }
         let (binding, count) = self
             .document
             .filter(|(active, count)| active.realm() == realm && index < *count)
             .ok_or_else(binding_failed)?;
-        let event = if input.is_some() { "input" } else { "click" };
         let key =
             std::ffi::CString::new(format!("{event}{index}")).map_err(|_| binding_failed())?;
         let result = self.run_event(binding, Instant::now(), count, &key, input);

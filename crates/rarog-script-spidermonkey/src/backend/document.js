@@ -170,16 +170,16 @@
         const capture = dictionary ? !!options.capture : !!options;
         const once = register && dictionary && !!options.once;
         if (register && dictionary && options.signal != null) throw new TypeError("unsupported signal");
-        if (type !== supported) return;
+        if (type !== supported && !(supported === "input" && type === "change")) return;
         let existing;
         visit(listeners, entry => {
-            if (entry.target === target && entry.callback === callback && entry.capture === capture) existing = entry;
+            if (entry.target === target && entry.type === type && entry.callback === callback && entry.capture === capture) existing = entry;
         });
         if (!register) {
             remove(listeners, existing);
         } else if (!existing) {
             if (count(listeners) >= 128) throw new RangeError("document listener limit");
-            add(listeners, { target, callback, capture, once });
+            add(listeners, { target, type, callback, capture, once });
         }
     }
     const byId = Object.create(null);
@@ -209,10 +209,12 @@
                     if (this !== target) throw new TypeError("input receiver");
                     return value;
                 } });
-                state["input" + i] = next => {
-                    value = next;
-                    return dispatchAt(target, "input");
-                };
+                for (const type of ["input", "change"]) {
+                    state[type + i] = next => {
+                        value = next;
+                        return dispatchAt(target, type);
+                    };
+                }
             } else {
                 state["click" + i] = () => dispatchAt(target, "click");
             }
@@ -267,7 +269,7 @@
             // Snapshot each phase, but honor removals before a listener's turn.
             const snapshot = new NativeSet();
             visit(listeners, entry => {
-                if (entry.target === target && entry.capture === capture) add(snapshot, entry);
+                if (entry.target === target && entry.type === type && entry.capture === capture) add(snapshot, entry);
             });
             visit(snapshot, entry => {
                 if (immediate || !has(listeners, entry)) return;
