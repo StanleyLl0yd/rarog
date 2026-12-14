@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-html5ever = "0.39"
+html5ever = "0.40.1"
 rarog-dom = { path = "../rarog-dom" }
 
 [lints]

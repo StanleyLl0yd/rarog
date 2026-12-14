@@ -1,7 +1,7 @@
 use cssparser::{
     AtRuleParser, BasicParseErrorKind, CowRcStr, DeclarationParser, ParseError, Parser,
-    ParserInput, ParserState, QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser,
-    StyleSheetParser, Token, parse_important,
+    ParserState, QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token,
+    parse_important,
 };
 
 use super::{MAX_FONT_SIZE_PX, PropertyValue, TextAlign};
@@ -20,8 +20,7 @@ pub(crate) struct ParsedRule {
 }
 
 pub(crate) fn parse_stylesheet(input: &str) -> Vec<ParsedRule> {
-    let mut input_state = ParserInput::new(input);
-    let mut input = Parser::new(&mut input_state);
+    let mut input = Parser::new(input);
     let mut parser = StylesheetRuleParser;
     StyleSheetParser::new(&mut input, &mut parser)
         .filter_map(Result::ok)
@@ -29,14 +28,12 @@ pub(crate) fn parse_stylesheet(input: &str) -> Vec<ParsedRule> {
 }
 
 pub(crate) fn parse_declarations(input: &str) -> Vec<ParsedDeclaration> {
-    let mut input_state = ParserInput::new(input);
-    let mut input = Parser::new(&mut input_state);
+    let mut input = Parser::new(input);
     parse_declaration_body(&mut input)
 }
 
 pub(crate) fn parse_font_size(value: &str) -> Option<PropertyValue> {
-    let mut input = ParserInput::new(value);
-    let mut parser = Parser::new(&mut input);
+    let mut parser = Parser::new(value);
     let size = match parser.next().ok()? {
         Token::Number { value: 0.0, .. } => PropertyValue::Length(0.0),
         Token::Dimension { value, unit, .. } if unit.eq_ignore_ascii_case("px") => {
@@ -60,8 +57,7 @@ pub(crate) fn parse_font_size(value: &str) -> Option<PropertyValue> {
 }
 
 pub(crate) fn parse_font_weight(value: &str) -> Option<PropertyValue> {
-    let mut input = ParserInput::new(value);
-    let mut parser = Parser::new(&mut input);
+    let mut parser = Parser::new(value);
     let weight = match parser.next().ok()? {
         Token::Ident(keyword) if keyword.eq_ignore_ascii_case("normal") => {
             PropertyValue::Number(400.0)
@@ -81,8 +77,7 @@ pub(crate) fn parse_font_weight(value: &str) -> Option<PropertyValue> {
 }
 
 pub(crate) fn parse_text_align(value: &str) -> Option<TextAlign> {
-    let mut input = ParserInput::new(value);
-    let mut parser = Parser::new(&mut input);
+    let mut parser = Parser::new(value);
     let keyword = parser.expect_ident().ok()?;
     let alignment = if keyword.eq_ignore_ascii_case("left") {
         TextAlign::Left
@@ -110,28 +105,28 @@ impl<'i> QualifiedRuleParser<'i> for StylesheetRuleParser {
     type QualifiedRule = ParsedRule;
     type Error = ();
 
-    fn parse_prelude<'t>(
+    fn parse_prelude(
         &mut self,
-        input: &mut Parser<'i, 't>,
-    ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
+        input: &mut Parser<'i>,
+    ) -> Result<Self::Prelude, ParseError<Self::Error>> {
         input.parse_comma_separated(|input| {
             let start = input.position();
             while input.next().is_ok() {}
             let selector = input.slice_from(start).trim();
             if selector.is_empty() {
-                Err(input.new_custom_error(()))
+                Err(ParseError::custom(()))
             } else {
                 Ok(selector.to_owned())
             }
         })
     }
 
-    fn parse_block<'t>(
+    fn parse_block(
         &mut self,
         selectors: Self::Prelude,
         _start: &ParserState,
-        input: &mut Parser<'i, 't>,
-    ) -> Result<Self::QualifiedRule, ParseError<'i, Self::Error>> {
+        input: &mut Parser<'i>,
+    ) -> Result<Self::QualifiedRule, ParseError<Self::Error>> {
         Ok(ParsedRule {
             selectors,
             declarations: parse_declaration_body(input),
@@ -145,18 +140,18 @@ impl<'i> DeclarationParser<'i> for DeclarationListParser {
     type Declaration = ParsedDeclaration;
     type Error = ();
 
-    fn parse_value<'t>(
+    fn parse_value(
         &mut self,
         name: CowRcStr<'i>,
-        input: &mut Parser<'i, 't>,
+        input: &mut Parser<'i>,
         _declaration_start: &ParserState,
-    ) -> Result<Self::Declaration, ParseError<'i, Self::Error>> {
+    ) -> Result<Self::Declaration, ParseError<Self::Error>> {
         let start = input.position();
         while input.next().is_ok() {}
         let raw_value = input.slice_from(start).trim();
         let (value, important) = split_important(raw_value);
         if value.is_empty() {
-            return Err(input.new_custom_error(()));
+            return Err(ParseError::custom(()));
         }
         Ok(ParsedDeclaration {
             name: name.to_ascii_lowercase(),
@@ -189,8 +184,7 @@ impl<'i> RuleBodyItemParser<'i, ParsedDeclaration, ()> for DeclarationListParser
 }
 
 fn split_important(value: &str) -> (&str, bool) {
-    let mut input_state = ParserInput::new(value);
-    let mut input = Parser::new(&mut input_state);
+    let mut input = Parser::new(value);
     let start = input.position();
     let mut important_start = None;
 
@@ -214,7 +208,7 @@ fn split_important(value: &str) -> (&str, bool) {
     (value.trim(), false)
 }
 
-fn parse_declaration_body<'i>(input: &mut Parser<'i, '_>) -> Vec<ParsedDeclaration> {
+fn parse_declaration_body<'i>(input: &mut Parser<'i>) -> Vec<ParsedDeclaration> {
     let mut parser = DeclarationListParser;
     RuleBodyParser::new(input, &mut parser)
         .filter_map(Result::ok)

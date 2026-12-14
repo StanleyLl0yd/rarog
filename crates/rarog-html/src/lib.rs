@@ -282,6 +282,18 @@ mod tests {
     }
 
     #[test]
+    fn nested_template_contents_stay_out_of_the_live_document() {
+        let output = parse_with_diagnostics(
+            "<!doctype html><body><template>hidden<template>nested</template></template><p>Видно</p>",
+        );
+        assert_eq!(output.document.validate_invariants(), Ok(()));
+        let snapshot = output.document.snapshot();
+        assert!(snapshot.contains("Видно"));
+        assert!(!snapshot.contains("hidden"));
+        assert!(!snapshot.contains("nested"));
+    }
+
+    #[test]
     fn streaming_input_limit_is_enforced_before_retaining_chunk_bytes() {
         let mut input = StreamingInput::try_with_max_bytes(4).unwrap();
         input.feed("ab").unwrap();
