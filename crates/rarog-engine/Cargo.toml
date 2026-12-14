@@ -21,7 +21,7 @@ rarog-scheduler = { path = "../rarog-scheduler" }
 rarog-script = { path = "../rarog-script" }
 rarog-types = { path = "../rarog-types" }
 rarog-url = { path = "../rarog-url" }
-unicode-segmentation = "1.13.3"
+unicode-segmentation = "1.14.0"
 
 [dev-dependencies]
 rarog-broker = { path = "../rarog-broker" }
