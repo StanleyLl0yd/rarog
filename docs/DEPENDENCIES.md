@@ -67,7 +67,7 @@ R1 uses `harfrust` in `rarog-text-opentype` behind the Rarog-owned shaping inter
 
 ### `mozjs` 0.29.1
 
-The adapter pins optional `mozjs` 0.29.1 (mozjs_sys 153.9.0-0) in the isolated `rarog-script-spidermonkey` crate. Ordinary engine crates depend only on `rarog-script`. SpiderMonkey builds are exercised through dedicated Linux and Windows feature lanes; the adapter is the intentional narrow exception to the workspace-wide no-`unsafe` policy.
+The isolated `rarog-script-spidermonkey` crate pins optional `mozjs` 0.29.1 (`mozjs_sys` 153.9.0-0). Use current stable Rust for this feature. Its locked encoding and ICU glue dependencies require at least Rust 1.88. The default workspace still supports Rust 1.85. Ordinary engine crates depend only on `rarog-script`. SpiderMonkey builds are exercised through dedicated Linux and Windows feature lanes; the adapter is the intentional narrow exception to the workspace-wide no-`unsafe` policy.
 
 ### Windows platform adapters
 
