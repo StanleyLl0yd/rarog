@@ -10,7 +10,7 @@ SpiderMonkey's JSAPI is a C++ FFI surface with tracing-GC invariants. Raw JSAPI 
 
 ## Decision
 
-The first backend lives in the dedicated `rarog-script-spidermonkey` crate and is enabled explicitly through its `spidermonkey` feature. The crate pins `mozjs` 0.21.6, which binds SpiderMonkey 140.14.0 from the Firefox ESR 140 line.
+The first backend lives in the dedicated `rarog-script-spidermonkey` crate and is enabled explicitly through its `spidermonkey` feature. The original pin was `mozjs` 0.21.6 for SpiderMonkey 140.14.0 ESR. See [the dependency inventory](../DEPENDENCIES.md) for the current pin.
 
 The adapter owns all SpiderMonkey-specific types. Its public surface exposes only `SpiderMonkeyEngine`, `SpiderMonkeyRuntime` and the Rarog-owned script contract. No JSAPI, `mozjs`, GC pointer, rooting type or backend exception type crosses into `rarog-script`, DOM or Web API crates.
 
