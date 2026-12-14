@@ -1,5 +1,5 @@
 use crate::{SelectorDependency, SelectorDependencyScope, SelectorInvalidationKey, Specificity};
-use cssparser::{BasicParseErrorKind, ParseError, Parser, ParserInput, Token};
+use cssparser::{BasicParseErrorKind, ParseError, Parser, Token};
 use rarog_dom::{Directionality, Document, NodeId, NodeKind};
 
 const MAX_SELECTOR_COMPOUNDS: usize = 64;
@@ -353,15 +353,14 @@ impl Selector {
 }
 
 pub fn parse_selector(input: &str) -> Option<Selector> {
-    let mut input_state = ParserInput::new(input);
-    let mut input = Parser::new(&mut input_state);
+    let mut input = Parser::new(input);
     parse_selector_input(&mut input, 0).ok()
 }
 
 fn parse_selector_input<'i>(
-    input: &mut Parser<'i, '_>,
+    input: &mut Parser<'i>,
     negation_depth: usize,
-) -> Result<Selector, ParseError<'i, ()>> {
+) -> Result<Selector, ParseError<()>> {
     let mut compounds = Vec::new();
     let mut combinators = Vec::new();
     let mut current = CompoundSelector::default();
@@ -384,9 +383,9 @@ fn parse_selector_input<'i>(
             }
             Token::Delim('>') | Token::Delim('+') | Token::Delim('~') => {
                 if current.is_empty() || negation_depth != 0 {
-                    return Err(input.new_custom_error(()));
+                    return Err(ParseError::custom(()));
                 }
-                push_compound(input, &mut compounds, std::mem::take(&mut current))?;
+                push_compound(&mut compounds, std::mem::take(&mut current))?;
                 combinators.push(match token {
                     Token::Delim('>') => Combinator::Child,
                     Token::Delim('+') => Combinator::NextSibling,
@@ -398,15 +397,15 @@ fn parse_selector_input<'i>(
             token => {
                 if pending_whitespace && !current.is_empty() {
                     if negation_depth != 0 {
-                        return Err(input.new_custom_error(()));
+                        return Err(ParseError::custom(()));
                     }
-                    push_compound(input, &mut compounds, std::mem::take(&mut current))?;
+                    push_compound(&mut compounds, std::mem::take(&mut current))?;
                     combinators.push(Combinator::Descendant);
                 }
                 pending_whitespace = false;
                 parse_simple_selector(input, token, &mut current, negation_depth)?;
                 if current.simple_count() > MAX_SIMPLE_SELECTORS {
-                    return Err(input.new_custom_error(()));
+                    return Err(ParseError::custom(()));
                 }
             }
         }
@@ -414,14 +413,14 @@ fn parse_selector_input<'i>(
 
     if current.is_empty() {
         if compounds.is_empty() || combinators.len() >= compounds.len() {
-            return Err(input.new_custom_error(()));
+            return Err(ParseError::custom(()));
         }
     } else {
-        push_compound(input, &mut compounds, current)?;
+        push_compound(&mut compounds, current)?;
     }
 
     if compounds.len() != combinators.len().saturating_add(1) {
-        return Err(input.new_custom_error(()));
+        return Err(ParseError::custom(()));
     }
 
     Ok(Selector {
@@ -430,24 +429,23 @@ fn parse_selector_input<'i>(
     })
 }
 
-fn push_compound<'i>(
-    input: &Parser<'i, '_>,
+fn push_compound(
     compounds: &mut Vec<CompoundSelector>,
     compound: CompoundSelector,
-) -> Result<(), ParseError<'i, ()>> {
+) -> Result<(), ParseError<()>> {
     if compound.is_empty() || compounds.len() >= MAX_SELECTOR_COMPOUNDS {
-        return Err(input.new_custom_error(()));
+        return Err(ParseError::custom(()));
     }
     compounds.push(compound);
     Ok(())
 }
 
 fn parse_simple_selector<'i>(
-    input: &mut Parser<'i, '_>,
+    input: &mut Parser<'i>,
     token: Token<'i>,
     compound: &mut CompoundSelector,
     negation_depth: usize,
-) -> Result<(), ParseError<'i, ()>> {
+) -> Result<(), ParseError<()>> {
     match token {
         Token::Ident(tag) if compound.is_empty() => {
             compound.tag = Some(tag.to_ascii_lowercase());
@@ -460,7 +458,7 @@ fn parse_simple_selector<'i>(
         }
         Token::Delim('.') => match next_compact_token(input)? {
             Token::Ident(class) => compound.classes.push(class.to_string()),
-            _ => return Err(input.new_custom_error(())),
+            _ => return Err(ParseError::custom(())),
         },
         Token::SquareBracketBlock => {
             let attribute = input.parse_nested_block(parse_attribute_selector)?;
@@ -472,7 +470,7 @@ fn parse_simple_selector<'i>(
                     "root" => PseudoClass::Root,
                     "first-child" => PseudoClass::FirstChild,
                     "last-child" => PseudoClass::LastChild,
-                    _ => return Err(input.new_custom_error(())),
+                    _ => return Err(ParseError::custom(())),
                 };
                 compound.pseudo_classes.push(pseudo_class);
             }
@@ -491,42 +489,42 @@ fn parse_simple_selector<'i>(
                     input.parse_comma_separated(|input| {
                         count += 1;
                         if count > MAX_NEGATION_ARGUMENTS {
-                            return Err(input.new_custom_error(()));
+                            return Err(ParseError::custom(()));
                         }
                         let selector = parse_selector_input(input, negation_depth + 1)?;
                         selector
                             .compounds
                             .into_iter()
                             .next()
-                            .ok_or_else(|| input.new_custom_error(()))
+                            .ok_or_else(|| ParseError::custom(()))
                     })
                 })?;
                 compound.pseudo_classes.push(PseudoClass::Not(arguments));
             }
-            _ => return Err(input.new_custom_error(())),
+            _ => return Err(ParseError::custom(())),
         },
-        _ => return Err(input.new_custom_error(())),
+        _ => return Err(ParseError::custom(())),
     }
     Ok(())
 }
 
-fn next_compact_token<'i>(input: &mut Parser<'i, '_>) -> Result<Token<'i>, ParseError<'i, ()>> {
+fn next_compact_token<'i>(input: &mut Parser<'i>) -> Result<Token<'i>, ParseError<()>> {
     loop {
         let token = input.next_including_whitespace_and_comments()?.clone();
         match token {
             Token::Comment(_) => continue,
-            Token::WhiteSpace(_) => return Err(input.new_custom_error(())),
+            Token::WhiteSpace(_) => return Err(ParseError::custom(())),
             token => return Ok(token),
         }
     }
 }
 
 fn parse_attribute_selector<'i>(
-    input: &mut Parser<'i, '_>,
-) -> Result<AttributeSelector, ParseError<'i, ()>> {
+    input: &mut Parser<'i>,
+) -> Result<AttributeSelector, ParseError<()>> {
     let name = match input.next() {
         Ok(Token::Ident(name)) => name.to_ascii_lowercase(),
-        Ok(_) => return Err(input.new_custom_error(())),
+        Ok(_) => return Err(ParseError::custom(())),
         Err(error) => return Err(error.into()),
     };
 
@@ -536,12 +534,12 @@ fn parse_attribute_selector<'i>(
 
     match input.next() {
         Ok(Token::Delim('=')) => {}
-        Ok(_) => return Err(input.new_custom_error(())),
+        Ok(_) => return Err(ParseError::custom(())),
         Err(error) => return Err(error.into()),
     }
     let value = match input.next() {
         Ok(Token::Ident(value) | Token::QuotedString(value)) => value.to_string(),
-        Ok(_) => return Err(input.new_custom_error(())),
+        Ok(_) => return Err(ParseError::custom(())),
         Err(error) => return Err(error.into()),
     };
     input.expect_exhausted().map_err(ParseError::from)?;

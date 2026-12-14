@@ -33,15 +33,15 @@ Components should be selected by technical evaluation and isolated behind adapte
 
 ## Selected adapters
 
-### `cssparser` 0.37
+### `cssparser` 0.38
 
-R1 uses the published `cssparser` 0.37 release as the CSS Syntax tokenizer/parser backend with default features disabled.
+R1 uses the published `cssparser` 0.38 release as the CSS Syntax tokenizer/parser backend with default features disabled.
 
 The dependency is limited to the private `rarog-css` syntax adapter. Rarog continues to own selector representation and matching, specificity, cascade, invalidation dependencies, typed property/value conversion and computed style. No `cssparser` type is part of a public Rarog API.
 
 The dependency is MPL-2.0 licensed and satisfies the workspace Rust 1.85 build gate. The adapter is covered by malformed-input regression tests and a dedicated CSS stylesheet fuzz target. Upgrading the backend must preserve these boundaries and pass the same compatibility and deterministic-render gates.
 
-### `html5ever` 0.39
+### `html5ever` 0.40.1
 
 R1 uses `html5ever` for standards-oriented HTML tokenization and tree construction behind `rarog-html`. The tree sink, tendril and parser types remain private to the adapter; output is converted into the Rarog-owned DOM and diagnostics types. The HTML parser has a dedicated fuzz target.
 
