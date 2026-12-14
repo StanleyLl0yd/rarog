@@ -9,6 +9,8 @@ static NEXT_OPAQUE_ORIGIN: AtomicU64 = AtomicU64::new(1);
 pub struct OpaqueOriginId(NonZeroU64);
 
 impl OpaqueOriginId {
+    // `AtomicU64::try_update` requires Rust 1.95; the workspace MSRV is 1.85.
+    #[allow(deprecated)]
     fn allocate() -> Result<Self, UrlError> {
         let raw = NEXT_OPAQUE_ORIGIN
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -227,6 +229,20 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_private_suffix_separates_tenants_but_keeps_their_subdomains() {
+        let site = |url| WebUrl::parse(url).unwrap().site_identity().unwrap();
+        let alice = site("https://alice.region.airoapp.ai/");
+        let assets = site("https://cdn.alice.region.airoapp.ai/");
+        let bob = site("https://bob.region.airoapp.ai/");
+        assert_eq!(
+            alice.ascii_serialization(),
+            "https://alice.region.airoapp.ai"
+        );
+        assert!(alice.same_site(&assets));
+        assert!(!alice.same_site(&bob));
+    }
+
+    #[test]
     fn ip_hosts_remain_exact_site_boundaries() {
         let first = WebUrl::parse("https://127.0.0.1:8443/")
             .unwrap()
@@ -264,5 +280,39 @@ mod tests {
             .origin()
             .unwrap();
         assert_eq!(origin.ascii_serialization(), "https://example.com");
+    }
+
+    #[test]
+    fn nested_blob_urls_have_fresh_opaque_origin_and_site_identities() {
+        let url = WebUrl::parse("blob:blob:https://example.com/id").unwrap();
+        let tuple = WebUrl::parse("https://example.com/")
+            .unwrap()
+            .origin()
+            .unwrap();
+        let first = url.origin().unwrap();
+        let second = url.origin().unwrap();
+        assert!(first.is_opaque());
+        assert_eq!(first.ascii_serialization(), "null");
+        assert_ne!(first, second);
+        assert!(!first.same_origin(&tuple));
+        assert!(!first.site().same_site(&tuple.site()));
+        assert!(url.site_identity().unwrap().is_opaque());
+    }
+
+    #[test]
+    fn deeply_nested_blob_urls_do_not_recurse_in_origin_resolution() {
+        let input = format!("{}https://example.com/id", "blob:".repeat(10_000));
+        let url = WebUrl::parse(&input).unwrap();
+        assert!(url.origin().unwrap().is_opaque());
+        assert!(url.site_identity().unwrap().is_opaque());
+    }
+
+    #[test]
+    fn blob_urls_with_non_http_inner_schemes_remain_opaque() {
+        for input in ["blob:ws://example.com/id", "blob:ftp://example.com/id"] {
+            let url = WebUrl::parse(input).unwrap();
+            assert!(url.origin().unwrap().is_opaque());
+            assert!(url.site_identity().unwrap().is_opaque());
+        }
     }
 }

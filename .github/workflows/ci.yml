@@ -26,6 +26,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           components: rustfmt, clippy
+      - name: Compatibility evidence and signing tests
+        run: python -m unittest discover -s scripts/tests -p 'test_compat_profile_signature.py'
       - name: Format
         run: cargo fmt --all -- --check
       - name: Check
@@ -56,6 +58,8 @@ jobs:
         run: cargo test --locked -p rarog-engine --test r3_exit
       - name: R4 exit gate
         run: cargo test --locked -p rarog-engine --test r4_exit
+      - name: R5 exit gate
+        run: cargo test --locked -p rarog-engine --test r5_exit
       - name: Bootstrap render
         run: cargo run --locked -p rarog-shell -- examples/hello.html rarog.ppm
 
@@ -86,6 +90,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Repository policy scan
+        run: python3 scripts/repository_audit.py
+      - name: Compatibility evidence tooling tests
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
       - name: Check
         run: cargo check --locked --workspace --all-targets
       - name: Check fuzz targets
@@ -106,6 +114,8 @@ jobs:
         run: cargo test --locked -p rarog-engine --test r3_exit
       - name: R4 exit gate
         run: cargo test --locked -p rarog-engine --test r4_exit
+      - name: R5 exit gate
+        run: cargo test --locked -p rarog-engine --test r5_exit
       - name: Bootstrap render
         run: cargo run --locked -p rarog-shell -- examples/hello.html rarog.ppm
 
@@ -131,6 +141,8 @@ jobs:
         run: cargo clippy --locked -p rarog-script-spidermonkey --all-targets --features spidermonkey -- -D warnings
       - name: Test adapter
         run: cargo test --locked -p rarog-script-spidermonkey --features spidermonkey
+      - name: Qualify deferred document script over HTTP
+        run: cargo test --locked -p rarog-shell --features spidermonkey-qualification --lib --bin rarog-window
 
   spidermonkey-windows:
     name: SpiderMonkey Windows
@@ -154,7 +166,10 @@ jobs:
         run: cargo clippy --locked -p rarog-script-spidermonkey --all-targets --features spidermonkey -- -D warnings
       - name: Test adapter
         run: cargo test --locked -p rarog-script-spidermonkey --features spidermonkey
-
+      - name: Qualify deferred document script over HTTP
+        run: cargo test --locked -p rarog-shell --features spidermonkey-qualification --lib --bin rarog-window
+      - name: Build the opt-in Windows window
+        run: cargo build --locked -p rarog-shell --features spidermonkey-qualification --bin rarog-window
 
   verify:
     name: Verify

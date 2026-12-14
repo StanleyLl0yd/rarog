@@ -3,7 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+mod directionality;
+
+pub use directionality::Directionality;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(usize);
@@ -261,6 +265,7 @@ pub struct Document {
     generation: u64,
     mutation_floor: u64,
     mutations: Vec<MutationRecord>,
+    auto_directionalities: OnceLock<BTreeMap<NodeId, Directionality>>,
 }
 
 impl Document {
@@ -276,6 +281,7 @@ impl Document {
             generation: 0,
             mutation_floor: 0,
             mutations: Vec::new(),
+            auto_directionalities: OnceLock::new(),
         }
     }
 
@@ -708,6 +714,10 @@ impl Document {
 
     fn record_mutation(&mut self, generation: u64, kind: MutationKind) {
         self.generation = generation;
+        if !matches!(&kind, MutationKind::Attribute { name, .. } if !matches!(name.as_str(), "dir" | "type" | "value"))
+        {
+            self.auto_directionalities.take();
+        }
         self.mutations.push(MutationRecord { generation, kind });
     }
 }

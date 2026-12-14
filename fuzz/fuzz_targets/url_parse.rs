@@ -10,5 +10,7 @@ fuzz_target!(|data: &[u8]| {
 
     let _ = WebUrl::parse(source);
     let base = WebUrl::parse("https://example.test/a/b/").expect("static fuzz base is valid");
-    let _ = WebUrl::resolve(&base, source);
+    if let Ok(url) = WebUrl::resolve(&base, source) {
+        let _ = url.decoded_fragment();
+    }
 });
