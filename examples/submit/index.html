@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en" class="initial">
+<head>
+  <meta charset="utf-8">
+  <title>Form preview</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="main.js"></script>
+</head>
+<body>
+  <h1>Form preview</h1>
+  <p>Enter a sample name. Press Enter to preview it here.</p>
+  <form id="greeting" method="get" action="done.html">
+    <label for="name">Name · Имя</label>
+    <input id="name" name="name" required>
+    <button id="preview" type="submit" name="mode" value="preview">Preview</button>
+    <button id="send" type="submit" name="mode" value="send">Send to local server</button>
+  </form>
+  <p id="result">Only Send puts the name in the URL when scripting is enabled.</p>
+</body>
+</html>

@@ -366,6 +366,8 @@ pub enum TargetKind {
     Text,
     Button,
     TextInput(String),
+    Form,
+    Submitter,
 }
 
 /// Simple element projections in document order, with no DOM handles.
@@ -480,6 +482,14 @@ pub trait DocumentScriptRuntime {
             ScriptErrorKind::InvalidRealm,
             "no interactive document",
         ))
+    }
+    fn dispatch_submit(
+        &mut self,
+        _realm: RealmId,
+        _index: usize,
+        _submitter: Option<usize>,
+    ) -> Result<ControlEventResult, ScriptError> {
+        Ok(ControlEventResult::default())
     }
     fn dispatch_change(
         &mut self,

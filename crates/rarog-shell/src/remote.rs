@@ -1569,6 +1569,11 @@ mod tests {
                 "ready",
             ),
             ("/reference.html", None, "initial"),
+            (
+                "/submit.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
         ];
         let mut replies = Vec::new();
         for (path, script_headers, _) in cases {
@@ -1578,6 +1583,8 @@ mod tests {
                 headers: "Content-Type: text/html\r\nSet-Cookie: fixture=public-probe",
                 body: if path == "/input.html" {
                    include_bytes!("../../../examples/live-text/index.html")
+                } else if path == "/submit.html" {
+                    include_bytes!("../../../examples/submit/index.html")
                 } else if path == "/change.html" {
                     br#"<!doctype html><html class=initial><meta charset=utf-8><title>Catalog &amp; Books</title><link rel=stylesheet href=style.css><script defer src=main.js></script><body style="margin:0"><form><input id=name name=q style="display:block;width:120px;height:24px;background:silver"></form>"#
                 } else if matches!(path, "/input-fail.html" | "/before.html") {
@@ -1598,6 +1605,8 @@ mod tests {
                 headers: "Content-Type: text/css",
                 body: if path == "/input.html" {
                    include_bytes!("../../../examples/live-text/style.css")
+                } else if path == "/submit.html" {
+                    include_bytes!("../../../examples/submit/style.css")
                 } else if path == "/live.html" {
                     include_bytes!("../../../examples/counter/style.css")
                 } else { b"p { width:20px; height:20px } html.initial p { background:red } html.ready p { background:lime } html.initial p.updated { background:blue }" },
@@ -1609,6 +1618,8 @@ mod tests {
                     headers,
                     body: if path == "/input.html" {
                    include_bytes!("../../../examples/live-text/main.js")
+                } else if path == "/submit.html" {
+                    include_bytes!("../../../examples/submit/main.js")
                 } else if path == "/change.html" {
                     br#"const field = document.getElementById("name");
                         let changes = 0;
@@ -1712,6 +1723,12 @@ mod tests {
                 });
             }
         }
+        replies.push(Reply {
+            path: "/done.html?name=%D0%AF+%26+A&mode=send",
+            status: "200 OK",
+            headers: "Content-Type: text/html",
+            body: include_bytes!("../../../examples/submit/done.html"),
+        });
         let (url, server) = serve(replies);
         let (deliver, receiver) = channel();
         let jobs = spawn_worker(
@@ -1777,7 +1794,9 @@ mod tests {
             }
             assert_eq!(view.document_element_class(), Some(expected_class));
             let frame = view.render(viewport).unwrap().framebuffer.to_rgba8();
-            let expected_title = if path == "/input.html" {
+            let expected_title = if path == "/submit.html" {
+                "Form preview"
+            } else if path == "/input.html" {
                 "Live text"
             } else if path == "/live.html" {
                 "Rarog counter"
@@ -1791,6 +1810,70 @@ mod tests {
                 Some(expected_title),
                 "{path}"
             );
+            if path == "/submit.html" {
+                use super::{keyboard_press, mouse_event};
+                use rarog_platform::{PlatformInputEvent, PointerAction, TextInputEvent};
+                let enter = keyboard_press("Enter", false).unwrap();
+                let tab = keyboard_press("Tab", false).unwrap();
+                load.handle_input(&mut view, &tab).unwrap();
+                view.render(viewport).unwrap();
+                assert!(load.handle_input(&mut view, &enter).unwrap().is_none());
+                assert_eq!(view.document_title().as_deref(), Some("Form preview"));
+                let commit = |text: &str| {
+                    PlatformInputEvent::Text(TextInputEvent::Commit { text: text.into() })
+                };
+                load.handle_input(&mut view, &commit("Я")).unwrap();
+                let unsubmitted = view.render(viewport).unwrap().framebuffer.stable_hash64();
+                assert!(load.handle_input(&mut view, &enter).unwrap().is_none());
+                assert_eq!(view.document_title().as_deref(), Some("Preview — Я"));
+                assert_ne!(
+                    view.render(viewport).unwrap().framebuffer.stable_hash64(),
+                    unsubmitted
+                );
+                assert_eq!(view.focused_form_text_value(), Some("Я"));
+                load.handle_input(&mut view, &commit(" & A")).unwrap();
+                let pixels = view.render(viewport).unwrap().framebuffer.to_rgba8();
+                let button_point = |color: [u8; 4]| {
+                    let offset = pixels
+                        .chunks_exact(4)
+                        .position(|pixel| pixel == color)
+                        .unwrap();
+                    let width = viewport.width as usize;
+                    Point {
+                        x: (offset % width + 4) as f32,
+                        y: (offset / width + 4) as f32,
+                    }
+                };
+                let preview = button_point([37, 54, 110, 255]);
+                for action in [PointerAction::Down, PointerAction::Up] {
+                    assert!(
+                        load.handle_input(&mut view, &mouse_event(action, preview))
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                assert!(view.pending_navigation().is_none());
+                assert_eq!(view.document_title().as_deref(), Some("Preview — Я & A"));
+                view.render(viewport).unwrap();
+                let send = button_point([255, 206, 99, 255]);
+                load.handle_input(&mut view, &mouse_event(PointerAction::Down, send))
+                    .unwrap();
+                let Some(NavigationStartOutcome::Started(start)) = load
+                    .handle_input(&mut view, &mouse_event(PointerAction::Up, send))
+                    .unwrap()
+                else {
+                    panic!("expected uncanceled submission")
+                };
+                let reply = exchange(NetworkJob::Document(start.into_parts().0));
+                assert!(load.complete(&mut view, reply, viewport).unwrap().is_none());
+                assert_eq!(view.document_title().as_deref(), Some("Form received"));
+                assert!(!load.script_runtime.as_ref().unwrap().has_live_document());
+                assert_ne!(
+                    view.render(viewport).unwrap().framebuffer.stable_hash64(),
+                    unsubmitted
+                );
+                continue;
+            }
             if path == "/change.html" {
                 use rarog_platform::{
                     PlatformInputEvent::Text,
@@ -2104,8 +2187,8 @@ mod tests {
             assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran && !blue, "{path}");
         }
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 40);
-        for request in requests.iter().skip(4).step_by(3) {
+        assert_eq!(requests.len(), 44);
+        for request in &requests {
             let request = request.to_ascii_lowercase();
             assert!(!request.contains("\r\ncookie:"));
             assert!(!request.contains("\r\nauthorization:"));

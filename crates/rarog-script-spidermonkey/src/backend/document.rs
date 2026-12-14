@@ -127,6 +127,19 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
             .map(|result| result.edits)
     }
 
+    fn dispatch_submit(
+        &mut self,
+        realm: rarog_script::RealmId,
+        index: usize,
+        submitter: Option<usize>,
+    ) -> Result<ControlEventResult, ScriptError> {
+        if submitter.is_some_and(|slot| self.document.is_none_or(|(_, count)| slot >= count)) {
+            return Err(binding_failed());
+        }
+        let slot = submitter.map(|slot| slot.to_string());
+        self.dispatch_control(realm, index, "submit", slot.as_deref())
+    }
+
     fn dispatch_change(
         &mut self,
         realm: rarog_script::RealmId,
@@ -354,6 +367,8 @@ fn binding_source(
             None => "null".to_owned(),
         };
         let (event, initial) = match &target.kind {
+            rarog_script::TargetKind::Form => ("submit", String::new()),
+            rarog_script::TargetKind::Submitter => ("submitter", String::new()),
             rarog_script::TargetKind::Button => ("click", String::new()),
             rarog_script::TargetKind::Text => ("", String::new()),
             rarog_script::TargetKind::TextInput(value) => {

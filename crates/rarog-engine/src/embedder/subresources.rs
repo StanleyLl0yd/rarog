@@ -20,6 +20,7 @@ use std::{collections::BTreeMap, fmt};
 
 pub(super) enum ControlEvent<'a> {
     Click,
+    Submit(NodeId),
     BeforeInput(rarog_script::TextEdit<'a>),
     Input(&'a str),
     Change(&'a str),
@@ -464,14 +465,31 @@ impl View {
         node: NodeId,
         runtime: Option<&mut dyn DocumentScriptRuntime>,
     ) -> Result<Option<super::NavigationStartOutcome>, super::NavigationError> {
-        if !self.scripted_button(node) {
-            return self.begin_user_navigation(self.activation_url(node));
+        if self.scripted_button(node) {
+            if let Some(runtime) = runtime {
+                self.dispatch_control_event(node, runtime, ControlEvent::Click)?;
+            }
+            return Ok(None);
         }
-        let Some(runtime) = runtime else {
+        let Some((url, form)) = self.activation_target(node) else {
             return Ok(None);
         };
-        self.dispatch_control_event(node, runtime, ControlEvent::Click)?;
-        Ok(None)
+        if let (Some(form), Some((binding, nodes))) =
+            (form, &self.document_subresources.interactive)
+        {
+            if nodes.contains(&form) {
+                let Some(runtime) = runtime else {
+                    return Ok(None);
+                };
+                if self.pending_navigation.is_some()
+                    || runtime.active_document() != Some(*binding)
+                    || self.dispatch_control_event(form, runtime, ControlEvent::Submit(node))?
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        self.begin_user_navigation(Some(url))
     }
 
     pub(super) fn dispatch_control_event(
@@ -495,6 +513,9 @@ impl View {
             default_prevented: false,
         };
         let result = match event {
+            ControlEvent::Submit(button) => {
+                runtime.dispatch_submit(*binding, index, nodes.iter().position(|id| *id == button))
+            }
             ControlEvent::BeforeInput(data) => runtime.dispatch_before_input(*binding, index, data),
             ControlEvent::Input(value) => {
                 runtime.dispatch_input(*binding, index, value).map(ordinary)
@@ -558,6 +579,17 @@ impl View {
                 let index = edit.index;
                 let node = *nodes.get(index).ok_or(Error::ScriptMutationFailed)?;
                 if std::mem::replace(&mut used[index], true) {
+                    return Err(Error::ScriptMutationFailed);
+                }
+                if super::html_ancestor_path(&candidate, node)
+                    .next()
+                    .is_some_and(|(_, element)| match element.tag_name.as_str() {
+                        "form" => true,
+                        "button" => !button_enabled(&candidate, node),
+                        "input" => edit.text.is_some(),
+                        _ => false,
+                    })
+                {
                     return Err(Error::ScriptMutationFailed);
                 }
                 if let Some(text) = edit.text {
@@ -643,6 +675,26 @@ fn text_targets(document: &Document) -> (Vec<NodeId>, Vec<TextTarget<'_>>) {
         use rarog_script::TargetKind;
         let kind = match element.tag_name.as_str() {
             "button" if button_enabled(document, node) => TargetKind::Button,
+            "form"
+                if element
+                    .attributes
+                    .get("method")
+                    .is_none_or(|method| method.eq_ignore_ascii_case("get")) =>
+            {
+                TargetKind::Form
+            }
+            "button"
+                if element
+                    .attributes
+                    .get("type")
+                    .is_none_or(|kind| kind.eq_ignore_ascii_case("submit"))
+                    && !element.attributes.contains_key("disabled")
+                    && !element.attributes.contains_key("form")
+                    && super::html_ancestor_path(document, node)
+                        .any(|(_, parent)| parent.tag_name.as_str() == "form") =>
+            {
+                TargetKind::Submitter
+            }
             "input" => {
                 let Some(value) = super::forms::text_input_default(document, node, element) else {
                     continue;
@@ -652,7 +704,9 @@ fn text_targets(document: &Document) -> (Vec<NodeId>, Vec<TextTarget<'_>>) {
             "p" | "span" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => TargetKind::Text,
             _ => continue,
         };
+        let event_only = matches!(kind, TargetKind::Form | TargetKind::Submitter);
         let text = match document.children(node) {
+            _ if event_only => "",
             Some([]) => "",
             Some([child]) => match document.node(*child).map(|child| &child.kind) {
                 Some(NodeKind::Text(text)) => text.as_str(),
@@ -660,7 +714,11 @@ fn text_targets(document: &Document) -> (Vec<NodeId>, Vec<TextTarget<'_>>) {
             },
             _ => continue,
         };
-        let class_name = element.attributes.get("class").map(String::as_str);
+        let class_name = if event_only {
+            None
+        } else {
+            element.attributes.get("class").map(String::as_str)
+        };
         let initial = match &kind {
             TargetKind::TextInput(value) => value.as_str(),
             _ => "",

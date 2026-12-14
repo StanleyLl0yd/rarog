@@ -263,9 +263,11 @@ impl View {
                     return self.replace_form_text(input.node, range, edit, runtime);
                 }
                 if name == "Enter" && !key.repeat && !key.modifiers.shift {
-                    let url = self.implicit_form_target(input.node, &input.value);
+                    let Some(button) = self.implicit_submitter(input.node) else {
+                        return Ok(Outcome::Ignored);
+                    };
                     return Ok(self
-                        .begin_user_navigation(url)?
+                        .activate_element(button, runtime)?
                         .map_or(Outcome::Ignored, Outcome::Submission));
                 }
                 self.form_text_input
@@ -572,7 +574,7 @@ impl View {
         (node == input.node && is_editable_text_input(document, node, element)).then_some(input)
     }
 
-    fn implicit_form_target(&self, field: NodeId, text: &str) -> Option<WebUrl> {
+    fn implicit_submitter(&self, field: NodeId) -> Option<NodeId> {
         let document = self.session.as_ref()?.document();
         let form = html_ancestor_path(document, field)
             .find(|(_, element)| element.tag_name.as_str() == "form")?;
@@ -590,7 +592,7 @@ impl View {
                     _ => false,
                 }
             })?;
-        self.get_form_target(form, button, field, text)
+        Some(button.0)
     }
 
     pub(super) fn live_form_target(

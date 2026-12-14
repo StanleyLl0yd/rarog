@@ -184,10 +184,26 @@
         }
     }
     const byId = Object.create(null);
+    const submitters = Object.create(null);
     for (let i = 0; i < targets.length; i++) {
         const [id, initialText, initialClass, eventType, initialValue] = targets[i];
         const key = "text" + i;
         state[key] = null;
+        if (eventType === "submit" || eventType === "submitter") {
+            state["class" + i] = null;
+            const control = { id };
+            if (eventType === "submit") {
+                control.addEventListener = function(type, callback) { changeListener(control, this, arguments, true, "submit"); };
+                control.removeEventListener = function(type, callback) { changeListener(control, this, arguments, false, "submit"); };
+                state["submit" + i] = slot => dispatchAt(control, "submit", {
+                    submitter: submitters[slot] ?? null
+                });
+            } else {
+                submitters[i] = control;
+            }
+            if (id && !byId[id]) byId[id] = freeze(control);
+            continue;
+        }
         const target = {
             get textContent() {
                 if (this !== target) throw new TypeError("text receiver");
@@ -267,8 +283,8 @@
     Object.defineProperty(globalThis, "document", { value: doc });
 
     state.finish = () => dispatchAt(doc, loaded);
-    function dispatchAt(target, type, edit) {
-        const cancelable = type === "click" || type === "beforeinput";
+    function dispatchAt(target, type, details) {
+        const cancelable = type === "click" || type === "beforeinput" || type === "submit";
         let invoked = false;
         let passive = false;
         let stopped = false;
@@ -277,7 +293,7 @@
         const event = freeze({
             type, target, currentTarget: target, eventPhase: 2,
             bubbles: true, cancelable,
-            ...edit,
+            ...details,
             get defaultPrevented() { return prevented; },
             preventDefault() { if (cancelable && !passive) prevented = true; },
             stopPropagation() { stopped = true; },

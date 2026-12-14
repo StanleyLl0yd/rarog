@@ -50,15 +50,15 @@ impl View {
         })
     }
 
-    pub(super) fn activation_url(&self, node: NodeId) -> Option<WebUrl> {
+    pub(super) fn activation_target(&self, node: NodeId) -> Option<(WebUrl, Option<NodeId>)> {
         let document = self.session.as_ref()?.document();
         let mut path = html_ancestor_path(document, node);
         let (id, element) = path.next()?;
         match element.tag_name.as_str() {
-            "a" => self.link_target(document, element),
+            "a" => Some((self.link_target(document, element)?, None)),
             "button" => {
                 let form = path.find(|(_, element)| element.tag_name.as_str() == "form")?;
-                self.live_form_target(form, (id, element))
+                Some((self.live_form_target(form, (id, element))?, Some(form.0)))
             }
             _ => None,
         }

@@ -724,6 +724,55 @@ mod tests {
         assert_eq!(blocked.edits.document.title, Some(format!("A:{literal}")));
         assert!(runtime.realms.is_empty());
 
+        let form_targets = [
+            rarog_script::TextTarget {
+                id: "form",
+                text: "",
+                class_name: None,
+                kind: rarog_script::TargetKind::Form,
+            },
+            rarog_script::TextTarget {
+                id: "send",
+                text: "",
+                class_name: None,
+                kind: rarog_script::TargetKind::Submitter,
+            },
+        ];
+        let submit = ScriptSource::new(
+            r#"
+            const form = document.getElementById("form");
+            const send = document.getElementById("send");
+            form.addEventListener("submit", e => e.preventDefault(), { passive: true });
+            form.addEventListener("submit", function(e) {
+                if (e.target !== form || e.currentTarget !== this || this !== form ||
+                    e.type !== "submit" || !e.cancelable || !e.bubbles || e.defaultPrevented ||
+                    e.submitter !== send || e.submitter.id !== "send") throw Error("submit");
+                e.preventDefault();
+                if (e.defaultPrevented) document.title = "prevented";
+            }, { once: true });
+            form.addEventListener("submit", e => {
+                if (!e.submitter) throw Error("failed dispatch");
+            });
+        "#,
+        );
+        runtime
+            .evaluate_with_text_targets(submit, None, "", &form_targets)
+            .unwrap();
+        let bound = runtime.active_document().unwrap();
+        assert!(runtime.dispatch_submit(guard, 0, Some(1)).is_err());
+        assert!(runtime.dispatch_submit(bound, 0, Some(2)).is_err());
+        let prevented = runtime.dispatch_submit(bound, 0, Some(1)).unwrap();
+        assert!(prevented.default_prevented);
+        assert_eq!(prevented.edits.document.title.as_deref(), Some("prevented"));
+        assert!(
+            !runtime
+                .dispatch_submit(bound, 0, Some(1))
+                .unwrap()
+                .default_prevented
+        );
+        assert!(runtime.dispatch_submit(bound, 0, None).is_err());
+        assert!(runtime.realms.is_empty());
+
         let spin_click = ScriptSource::new(
             "document.getElementById('go').addEventListener('click', () => { while(true) {} })",
         );

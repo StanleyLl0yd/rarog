@@ -2109,3 +2109,105 @@ fn text_targets_reject_invalid_edits_before_publishing_document_changes() {
         assert!(view.render(VIEWPORT).unwrap().framebuffer.to_rgba8() == before);
     }
 }
+
+#[test]
+fn scripted_submit_preserves_host_policy_and_rejects_stale_or_invalid_dispatch() {
+    use rarog_script::{ControlEventResult, ElementEdit, RealmId, RealmIdAllocator};
+    struct Listener {
+        realm: RealmId,
+        calls: usize,
+    }
+    impl DocumentScriptRuntime for Listener {
+        fn evaluate_document_script(
+            &mut self,
+            _: ScriptSource<'_>,
+            _: Option<&str>,
+        ) -> Result<Option<String>, ScriptError> {
+            Ok(None)
+        }
+        fn active_document(&self) -> Option<RealmId> {
+            Some(self.realm)
+        }
+        fn dispatch_submit(
+            &mut self,
+            realm: RealmId,
+            form: usize,
+            submitter: Option<usize>,
+        ) -> Result<ControlEventResult, ScriptError> {
+            assert_eq!(realm, self.realm);
+            assert_eq!((form, submitter), (0, Some(1)));
+            self.calls += 1;
+            let mut result = ControlEventResult::default();
+            if self.calls == 2 {
+                result.edits.document.title = Some("discard".into());
+                result.edits.elements.push(ElementEdit {
+                    index: form,
+                    text: Some("replace".into()),
+                    class_name: None,
+                });
+            }
+            Ok(result)
+        }
+    }
+    let mut ids = RealmIdAllocator::new().unwrap();
+    let mut listener = Listener {
+        realm: ids.allocate().unwrap(),
+        calls: 0,
+    };
+    let mut stale = Listener {
+        realm: ids.allocate().unwrap(),
+        calls: 0,
+    };
+    let mut view = new_view(ResourceBudget::default());
+    let tab = PlatformInputEvent::Keyboard(named_key("Tab"));
+    let enter = PlatformInputEvent::Keyboard(named_key("Enter"));
+    for action in ["https://other.example.test/", "/denied.html", "/allowed"] {
+        commit_fixture(
+            &mut view,
+            &format!(
+                "{EDITABLE_FORM_STYLE}<title>Original</title><script defer src=main.js></script><form id=f action='{action}'><input name=q value=abc><button id=go>Go</button></form>"
+            ),
+        );
+        let script = view
+            .begin_document_subresources_with_deferred_script()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .into_parts()
+            .0;
+        view.complete_deferred_document_script(
+            script,
+            response(
+                "https://app.example.test/catalog/main.js",
+                "text/javascript",
+                b"1",
+            ),
+            &mut listener,
+        )
+        .unwrap();
+        view.render(VIEWPORT).unwrap();
+        view.handle_scripted_document_input(&tab, &mut listener)
+            .unwrap();
+        view.render(VIEWPORT).unwrap();
+        assert_eq!(view.focused_form_text_value(), Some("abc"));
+        assert_eq!(view.handle_document_input(&enter).unwrap(), None);
+        assert_eq!(
+            view.handle_scripted_document_input(&enter, &mut stale)
+                .unwrap(),
+            None
+        );
+        let outcome = view.handle_scripted_document_input(&enter, &mut listener);
+        match action {
+            "/denied.html" => assert_eq!(outcome.unwrap(), Some(NavigationStartOutcome::Blocked)),
+            "/allowed" => assert_eq!(
+                outcome.unwrap_err().kind(),
+                NavigationErrorKind::DocumentScriptFailed
+            ),
+            _ => assert_eq!(outcome.unwrap(), None),
+        }
+        assert_eq!(view.document_title().as_deref(), Some("Original"));
+        assert!(view.pending_navigation().is_none());
+    }
+    assert_eq!(listener.calls, 2);
+    assert_eq!(stale.calls, 0);
+}
