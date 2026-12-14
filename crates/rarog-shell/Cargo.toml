@@ -18,7 +18,7 @@ rarog-platform = { path = "../rarog-platform" }
 rarog-resources = { path = "../rarog-resources" }
 rarog-script-spidermonkey = { path = "../rarog-script-spidermonkey", features = ["spidermonkey"], optional = true }
 rarog-types = { path = "../rarog-types" }
-ureq = { version = "=3.5.2", default-features = false, features = ["rustls", "platform-verifier"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls", "platform-verifier"] }
 
 [dev-dependencies]
 rarog-url = { path = "../rarog-url" }
