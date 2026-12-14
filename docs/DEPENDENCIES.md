@@ -65,9 +65,9 @@ R1 uses `harfrust` in `rarog-text-opentype` behind the Rarog-owned shaping inter
 
 `rarog-paint` uses `skrifa` to read bundled OpenType character maps, metrics and outlines and `zeno` to generate grayscale coverage masks for document text and edited form values. Single-line controls use the regular Sans fallback when the monospace face lacks a glyph. Painting, selection and hit testing share the selected glyph’s advance. The adapters keep font and rasterizer types private. The bundled regular and bold DejaVu Sans Mono and DejaVu Sans faces come from Debian packages `fonts-dejavu-mono` and `fonts-dejavu-core` at `2.37-8`. See the [DejaVu font license](../crates/rarog-paint/assets/LICENSE-DejaVu.txt).
 
-### `mozjs` 0.21.6
+### `mozjs` 0.29.1
 
-R2 pins optional `mozjs` 0.21.6 in the isolated `rarog-script-spidermonkey` crate. Ordinary engine crates depend only on `rarog-script`. SpiderMonkey builds are exercised through dedicated Linux and Windows feature lanes; the adapter is the intentional narrow exception to the workspace-wide no-`unsafe` policy.
+The adapter pins optional `mozjs` 0.29.1 (mozjs_sys 153.9.0-0) in the isolated `rarog-script-spidermonkey` crate. Ordinary engine crates depend only on `rarog-script`. SpiderMonkey builds are exercised through dedicated Linux and Windows feature lanes; the adapter is the intentional narrow exception to the workspace-wide no-`unsafe` policy.
 
 ### Windows platform adapters
 

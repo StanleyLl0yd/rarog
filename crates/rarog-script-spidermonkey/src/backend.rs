@@ -17,7 +17,7 @@ use mozjs::rust::wrappers2::{
 };
 use mozjs::rust::{
     CompileOptionsWrapper, JSEngine, RealmOptions, Runtime, SIMPLE_GLOBAL_CLASS,
-    error_info_from_exception_stack_safe, evaluate_script,
+    error_info_from_exception_stack, evaluate_script,
 };
 use rarog_script::{
     EvaluationOutcome, RealmId, RealmIdAllocator, RootedValueId, RootedValueIdAllocator,
@@ -284,7 +284,7 @@ impl ScriptRuntime for SpiderMonkeyRuntime<'_> {
                     Err(()) => {
                         let mut entered =
                             AutoRealm::new_from_handle(runtime.cx(), state.global.handle());
-                        error_info_from_exception_stack_safe(&mut entered, result.handle_mut())
+                        error_info_from_exception_stack(&mut entered, result.handle_mut())
                             .map(Some)
                             .ok_or_else(|| {
                                 ScriptError::new(
@@ -406,6 +406,35 @@ mod tests {
             ScriptErrorKind::ResourceLimit
         );
 
+        // Keep a live object in a second realm while tearing down the first.
+        let other = runtime.create_realm(limits()).unwrap();
+        let other_value = runtime
+            .evaluate(
+                other.id(),
+                ScriptSource::new(
+                    r#"
+                    globalThis.label = 'и\u0306'.normalize('NFC').toLocaleUpperCase('ru');
+                    if (label !== 'Й') throw Error('case mapping');
+                    new Intl.Collator('ru')
+                "#,
+                ),
+            )
+            .unwrap();
+        assert!(matches!(
+            other_value.completion,
+            ScriptCompletion::Normal(_)
+        ));
+        let isolated = runtime
+            .evaluate(
+                realm.id(),
+                ScriptSource::new("if ('label' in globalThis) throw Error('shared global')"),
+            )
+            .unwrap();
+        assert!(matches!(isolated.completion, ScriptCompletion::Normal(_)));
+        runtime
+            .release_root(isolated.completion.rooted_value())
+            .unwrap();
+
         let stale_realm = realm.id();
         runtime.destroy_realm(stale_realm).unwrap();
         assert_eq!(
@@ -415,6 +444,22 @@ mod tests {
                 .kind,
             ScriptErrorKind::InvalidRealm
         );
+
+        let live = other_value.completion.rooted_value();
+        let copy = runtime.duplicate_root(live).unwrap();
+        runtime.release_root(live).unwrap();
+        let retained = runtime
+            .evaluate(
+                other.id(),
+                ScriptSource::new("if (label !== 'Й') throw Error('lost global')"),
+            )
+            .unwrap();
+        assert!(matches!(retained.completion, ScriptCompletion::Normal(_)));
+        runtime
+            .release_root(retained.completion.rooted_value())
+            .unwrap();
+        runtime.release_root(copy).unwrap();
+        runtime.destroy_realm(other.id()).unwrap();
 
         let limited = runtime
             .create_realm(
@@ -430,7 +475,13 @@ mod tests {
                 1,
             ),
             (
-                "throw new Proxy({ toString() { stage = 2; while (true) {} } }, { has() { stage = 3; while (true) {} } })",
+                // SpiderMonkey 153 disables duck-typed error probing. The
+                // reporter still invokes ToString and can enter a proxy getter.
+                "throw { toString() { stage = 2; while (true) {} } }",
+                2,
+            ),
+            (
+                "throw new Proxy({}, { get() { stage = 3; while (true) {} } })",
                 3,
             ),
         ] {
