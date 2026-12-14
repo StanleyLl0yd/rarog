@@ -449,6 +449,16 @@ impl<'engine> DocumentLoad<'engine> {
         view.begin_document_subresources()
     }
 
+    /// Present script edits before the next key or text event needs current layout.
+    #[cfg(feature = "spidermonkey-qualification")]
+    pub fn needs_input_frame(&self, view: &View, event: &PlatformInputEvent) -> bool {
+        matches!(
+            event,
+            PlatformInputEvent::Keyboard(_) | PlatformInputEvent::Text(_)
+        ) && self.script_runtime.is_some()
+            && !view.pending_frame_reasons().is_empty()
+    }
+
     pub fn handle_input(
         &mut self,
         view: &mut View,
@@ -1512,6 +1522,16 @@ mod tests {
                 Some("Content-Type: text/javascript"),
                 "initial",
             ),
+            (
+                "/input.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
+            (
+                "/input-fail.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
             ("/invalid.html", Some("Content-Type: text/plain"), "initial"),
             (
                 "/throw.html",
@@ -1541,7 +1561,11 @@ mod tests {
                 path,
                 status: "200 OK",
                 headers: "Content-Type: text/html\r\nSet-Cookie: fixture=public-probe",
-                body: if path == "/live.html" {
+                body: if path == "/input.html" {
+                   include_bytes!("../../../examples/live-text/index.html")
+                } else if path == "/input-fail.html" {
+                    br#"<!doctype html><html class=initial><meta charset=utf-8><title>Catalog &amp; Books</title><link rel=stylesheet href=style.css><script defer src=main.js></script><form><input type=password name=p id=secret><input id=fixed readonly name=x><input type=hidden id=token name=t><input id=name name=q value=A style="display:block;width:100px;height:24px;background:silver"></form>"#
+                } else if path == "/live.html" {
                     include_bytes!("../../../examples/counter/index.html")
                 } else if path == "/click.html" {
                     b"<!doctype html><html class=initial><meta charset=utf-8><title>Catalog &amp; Books</title><script defer src=main.js></script><link rel=stylesheet href=style.css><body style='margin:0'><button type=button id=go style='display:block;width:100px;height:24px;background:silver'>Go</button><p id=label>0</p><button id=off type=button disabled>Disabled</button><button id=send type=submit>Submit</button>"
@@ -1555,7 +1579,9 @@ mod tests {
                 path: "/style.css",
                 status: "200 OK",
                 headers: "Content-Type: text/css",
-                body: if path == "/live.html" {
+                body: if path == "/input.html" {
+                   include_bytes!("../../../examples/live-text/style.css")
+                } else if path == "/live.html" {
                     include_bytes!("../../../examples/counter/style.css")
                 } else { b"p { width:20px; height:20px } html.initial p { background:red } html.ready p { background:lime } html.initial p.updated { background:blue }" },
             });
@@ -1564,8 +1590,22 @@ mod tests {
                     path: "/main.js",
                     status: "200 OK",
                     headers,
-                    body: if path == "/live.html" {
-                        include_bytes!("../../../examples/counter/main.js")
+                    body: if path == "/input.html" {
+                   include_bytes!("../../../examples/live-text/main.js")
+                } else if path == "/input-fail.html" {
+                    br#"const field = document.getElementById("name");
+                        if (field.value !== "A" || field.textContent !== "" || document.getElementById("secret") ||
+                            document.getElementById("fixed") || document.getElementById("token")) throw Error("projection");
+                        let edits = 0;
+                        field.addEventListener("input", function(e) {
+                            e.preventDefault();
+                            if (this !== field || e.target !== field || e.currentTarget !== field ||
+                                e.type !== "input" || e.cancelable || e.defaultPrevented) throw Error("event");
+                            document.title = ++edits + " " + field.value;
+                            if (edits === 2) throw Error("discard");
+                        });"#
+                } else if path == "/live.html" {
+                    include_bytes!("../../../examples/counter/main.js")
                     } else if path == "/click.html" {
                         br#"if (document.getElementById('off') || document.getElementById('send')) throw Error('unsupported button');
                             const go = document.getElementById('go');
@@ -1685,7 +1725,9 @@ mod tests {
             }
             assert_eq!(view.document_element_class(), Some(expected_class));
             let frame = view.render(viewport).unwrap().framebuffer.to_rgba8();
-            let expected_title = if path == "/live.html" {
+            let expected_title = if path == "/input.html" {
+                "Live text"
+            } else if path == "/live.html" {
                 "Rarog counter"
             } else if path == "/loaded.html" {
                 "Мир & Books"
@@ -1697,6 +1739,67 @@ mod tests {
                 Some(expected_title),
                 "{path}"
             );
+            if matches!(path, "/input.html" | "/input-fail.html") {
+                use rarog_platform::{PlatformInputEvent::Text, TextInputEvent};
+                let commit = |text: &str| Text(TextInputEvent::Commit { text: text.into() });
+                let back = super::keyboard_press("Backspace", false).unwrap();
+                load.handle_input(&mut view, &super::keyboard_press("Tab", false).unwrap())
+                    .unwrap();
+                view.render(viewport).unwrap();
+                assert!(load.script_runtime.as_ref().unwrap().has_live_document());
+                if path == "/input-fail.html" {
+                    for event in [
+                        Text(TextInputEvent::CompositionStart),
+                        Text(TextInputEvent::CompositionEnd {
+                            text: String::new(),
+                        }),
+                        super::keyboard_press("ArrowLeft", false).unwrap(),
+                        super::keyboard_press("ArrowRight", false).unwrap(),
+                        commit("\r\n"),
+                        commit(&"x".repeat(1025)),
+                    ] {
+                        load.handle_input(&mut view, &event).unwrap();
+                    }
+                    assert_eq!(view.document_title().as_deref(), Some(expected_title));
+                    load.handle_input(&mut view, &commit("Я")).unwrap();
+                    assert_eq!(view.document_title().as_deref(), Some("1 AЯ"));
+                    view.render(viewport).unwrap();
+                    let error = load.handle_input(&mut view, &back).unwrap_err();
+                    assert_eq!(
+                        error.kind(),
+                        rarog_engine::NavigationErrorKind::DocumentScriptFailed
+                    );
+                    assert_eq!(view.document_title().as_deref(), Some("1 AЯ"));
+                    assert_eq!(view.focused_form_text_value(), Some("A"));
+                    assert!(!load.script_runtime.as_ref().unwrap().has_live_document());
+                } else {
+                    for (event, name) in [
+                        (commit("Ю"), "Ю"),
+                        (commit("á"), "Юá"),
+                        (commit("😀"), "Юá😀"),
+                        (super::keyboard_press("ArrowLeft", true).unwrap(), "Юá😀"),
+                        (commit("Я"), "ЮáЯ"),
+                        (back.clone(), "Юá"),
+                        (back.clone(), "Ю"),
+                        (back, ""),
+                    ] {
+                        load.handle_input(&mut view, &event).unwrap();
+                        assert!(load.needs_input_frame(&view, &event));
+                        let pixels = view.render(viewport).unwrap().framebuffer.to_rgba8();
+                        assert_eq!(view.focused_form_text_value(), Some(name));
+                        assert_eq!(
+                            view.document_title().unwrap(),
+                            if name.is_empty() {
+                                "Live text".into()
+                            } else {
+                                format!("Live text — {name}")
+                            }
+                        );
+                        assert_eq!(has_color(&pixels, [255, 206, 99, 255]), !name.is_empty());
+                    }
+                }
+                continue;
+            }
             if path == "/live.html" {
                 for (key, title) in [
                     ("Tab", "Rarog counter"),
@@ -1805,7 +1908,7 @@ mod tests {
             assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran && !blue, "{path}");
         }
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 28);
+        assert_eq!(requests.len(), 34);
         for request in requests.iter().skip(4).step_by(3) {
             let request = request.to_ascii_lowercase();
             assert!(!request.contains("\r\ncookie:"));

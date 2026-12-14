@@ -535,13 +535,13 @@ mod tests {
             rarog_script::TextTarget {
                 id: "__proto__",
                 text: "Книга",
-                button: false,
+                kind: rarog_script::TargetKind::Text,
                 class_name: Some("old old"),
             },
             rarog_script::TextTarget {
                 id: "x",
                 text: "",
-                button: false,
+                kind: rarog_script::TargetKind::Text,
                 class_name: None,
             },
         ];
@@ -588,7 +588,7 @@ mod tests {
             id: "go",
             text: "Go",
             class_name: None,
-            button: true,
+            kind: rarog_script::TargetKind::Button,
         }];
         let register = ScriptSource::new(
             r#"
@@ -618,6 +618,43 @@ mod tests {
         );
         assert!(runtime.realms.is_empty());
         assert!(runtime.dispatch_click(current, 0).is_err());
+
+        let fields = [rarog_script::TextTarget {
+            id: "q",
+            text: "",
+            class_name: None,
+            kind: rarog_script::TargetKind::TextInput("A".into()),
+        }];
+        let on_input = ScriptSource::new(
+            r#"
+            const field = document.getElementById('q');
+            const removed = () => { throw Error('removed') };
+            field.addEventListener('input', removed);
+            field.removeEventListener('input', removed);
+            field.addEventListener('input', e => { document.title = e.target.value }, {once: true});
+        "#,
+        );
+        runtime
+            .evaluate_with_text_targets(on_input, None, "", &fields)
+            .unwrap();
+        let active = runtime.active_document().unwrap();
+        assert!(runtime.dispatch_input(current, 0, "stale").is_err());
+        assert!(
+            runtime
+                .dispatch_input(active, 0, &"x".repeat(1025))
+                .is_err()
+        );
+        let literal = "Я😀'\\\0; throw Error()";
+        assert_eq!(
+            runtime
+                .dispatch_input(active, 0, literal)
+                .unwrap()
+                .document
+                .title
+                .as_deref(),
+            Some(literal)
+        );
+        assert!(runtime.realms.is_empty());
 
         let spin_click = ScriptSource::new(
             "document.getElementById('go').addEventListener('click', () => { while(true) {} })",

@@ -191,6 +191,8 @@ cargo run --locked -p rarog-shell --features spidermonkey-qualification --bin ra
 
 The [counter example](examples/counter/index.html) exercises the opt-in button binding. From the repository root, serve only the example on loopback with `python -m http.server 8765 --bind 127.0.0.1 --directory examples/counter`. Use `http://127.0.0.1:8765/` as the URL in the Windows command above. Click Add one and Reset, or use Tab followed by Enter or Space. The bilingual label, background and window title update together. Only simple, enabled buttons with explicit `type="button"` and an ID support this click path.
 
+For the [live text example](examples/live-text/index.html), serve `examples/live-text` with the same loopback command and opt-in window. Press Tab, type a name and use Backspace. The greeting and title follow edits through a target-phase `input` listener. The binding exposes a read-only `value` for supported named text inputs in forms. Scripting remains disabled by default.
+
 ## Development checks
 
 The same core checks used by CI include:

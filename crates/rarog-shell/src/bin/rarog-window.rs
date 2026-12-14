@@ -261,12 +261,16 @@ mod windows {
         }
 
         fn handle_input(&mut self, event: PlatformInputEvent) -> Result<(), Box<dyn Error>> {
-            let Some(network) = &self.network else {
-                return Ok(());
-            };
             if self.loading {
                 return Ok(());
             }
+            #[cfg(feature = "spidermonkey-qualification")]
+            if self.document_load.needs_input_frame(&self.view, &event) {
+                self.render()?;
+            }
+            let Some(network) = &self.network else {
+                return Ok(());
+            };
             if matches!(&event, PlatformInputEvent::Pointer(_)) && !self.presented {
                 self.view.cancel_pointer_activation();
                 return Ok(());
@@ -276,7 +280,7 @@ mod windows {
                     if error.kind() == rarog_engine::NavigationErrorKind::DocumentScriptFailed =>
                 {
                     eprintln!("rarog-window: {error}");
-                    return Ok(());
+                    None
                 }
                 result => result?,
             };

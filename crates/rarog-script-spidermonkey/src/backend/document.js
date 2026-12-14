@@ -157,7 +157,7 @@
     const call = Reflect.apply;
     const listeners = new NativeSet();
     const loaded = "DOMContentLoaded";
-    function changeListener(target, receiver, args, register) {
+    function changeListener(target, receiver, args, register, supported = loaded) {
         if (receiver !== target || args.length < 2) throw new TypeError("document listener invocation");
         const type = `${args[0]}`;
         const callback = args[1];
@@ -170,7 +170,7 @@
         const capture = dictionary ? !!options.capture : !!options;
         const once = register && dictionary && !!options.once;
         if (register && dictionary && options.signal != null) throw new TypeError("unsupported signal");
-        if (type !== (target === doc ? loaded : "click")) return;
+        if (type !== supported) return;
         let existing;
         visit(listeners, entry => {
             if (entry.target === target && entry.callback === callback && entry.capture === capture) existing = entry;
@@ -184,7 +184,7 @@
     }
     const byId = Object.create(null);
     for (let i = 0; i < targets.length; i++) {
-        const [id, initialText, initialClass, button] = targets[i];
+        const [id, initialText, initialClass, eventType, initialValue] = targets[i];
         const key = "text" + i;
         state[key] = null;
         const target = {
@@ -194,15 +194,28 @@
             },
             set textContent(value) {
                 if (this !== target) throw new TypeError("text receiver");
+                if (eventType === "input") throw new TypeError("unsupported input text");
                 const text = value == null ? "" : `${value}`;
                 if (text.length > textLimit) throw new RangeError("element text limit");
                 state[key] = text;
             }
         };
-        if (button) {
-            target.addEventListener = function(type, callback) { changeListener(target, this, arguments, true); };
-            target.removeEventListener = function(type, callback) { changeListener(target, this, arguments, false); };
-            state["click" + i] = () => dispatchAt(target, "click");
+        if (eventType) {
+            target.addEventListener = function(type, callback) { changeListener(target, this, arguments, true, eventType); };
+            target.removeEventListener = function(type, callback) { changeListener(target, this, arguments, false, eventType); };
+            if (eventType === "input") {
+                let value = initialValue;
+                Object.defineProperty(target, "value", { get() {
+                    if (this !== target) throw new TypeError("input receiver");
+                    return value;
+                } });
+                state["input" + i] = next => {
+                    value = next;
+                    return dispatchAt(target, "input");
+                };
+            } else {
+                state["click" + i] = () => dispatchAt(target, "click");
+            }
         }
         bindClasses(target, "class" + i, initialClass);
         if (id && !byId[id]) byId[id] = freeze(target);

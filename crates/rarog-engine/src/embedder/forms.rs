@@ -16,7 +16,7 @@ use rarog_url::WebUrl;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
-const MAX_FORM_TEXT_BYTES: usize = 1024;
+const MAX_FORM_TEXT_BYTES: usize = rarog_script::MAX_TEXT_INPUT_BYTES;
 const MAX_FORM_DATA_BYTES: usize = 4096;
 const MAX_FORM_ENTRIES: usize = 16;
 const MAX_FORM_URL_BYTES: usize = 16 * 1024;
@@ -183,6 +183,12 @@ impl View {
                 return Ok(None);
             }
             return self.handle_activation_pointer(pointer, runtime);
+        }
+        if outcome == FormInputOutcome::ValueChanged {
+            if let (Some(runtime), Some(input)) = (runtime, self.focused_form_input()) {
+                let value = input.value.clone();
+                self.dispatch_control_event(input.node, runtime, Some(&value))?;
+            }
         }
         Ok(match outcome {
             FormInputOutcome::Submission(navigation) => Some(navigation),
@@ -397,15 +403,7 @@ impl View {
 
     fn form_text_target(&self, node: NodeId, element: &ElementData) -> Option<(NodeId, String)> {
         let document = self.session.as_ref()?.document();
-        if !is_editable_text_input(document, node, element)
-            || !html_ancestor_path(document, node)
-                .any(|(_, ancestor)| ancestor.tag_name.as_str() == "form")
-        {
-            return None;
-        }
-        let default = element.attributes.get("value").map_or("", String::as_str);
-        let value = sanitize_text_input(default)?;
-        Some((node, value))
+        text_input_default(document, node, element).map(|value| (node, value))
     }
 
     pub(super) fn keyboard_text_target(
@@ -754,6 +752,20 @@ fn grapheme_offsets(value: &str) -> impl Iterator<Item = usize> + '_ {
 
 fn sanitize_text_input(text: &str) -> Option<String> {
     (text.len() <= MAX_FORM_TEXT_BYTES).then(|| text.replace(['\r', '\n'], ""))
+}
+
+pub(super) fn text_input_default(
+    document: &Document,
+    node: NodeId,
+    element: &ElementData,
+) -> Option<String> {
+    if !is_editable_text_input(document, node, element)
+        || !html_ancestor_path(document, node)
+            .any(|(_, ancestor)| ancestor.tag_name.as_str() == "form")
+    {
+        return None;
+    }
+    sanitize_text_input(element.attributes.get("value").map_or("", String::as_str))
 }
 
 fn is_editable_text_input(document: &Document, node: NodeId, element: &ElementData) -> bool {

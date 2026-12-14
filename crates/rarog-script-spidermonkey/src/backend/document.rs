@@ -4,6 +4,7 @@ use mozjs::jsapi::JS_GetStringLength;
 use mozjs::jsval::UndefinedValue;
 use mozjs::realm::AutoRealm;
 use mozjs::rooted;
+use mozjs::rust::IntoHandle;
 use mozjs::rust::wrappers2::{
     JS_CallFunctionName, JS_ClearPendingException, JS_GetProperty, JS_GetStringCharAt,
 };
@@ -70,7 +71,7 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
             }
             self.release_root(script.completion.rooted_value())?;
             let (edits, interactive) =
-                self.run_event(binding, started, targets.len(), c"finish")?;
+                self.run_event(binding, started, targets.len(), c"finish", None)?;
             if interactive {
                 self.document = Some((binding, targets.len()));
             }
@@ -97,20 +98,43 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
         realm: rarog_script::RealmId,
         index: usize,
     ) -> Result<ScriptEdits, ScriptError> {
+        self.dispatch_control(realm, index, None)
+    }
+
+    fn dispatch_input(
+        &mut self,
+        realm: rarog_script::RealmId,
+        index: usize,
+        value: &str,
+    ) -> Result<ScriptEdits, ScriptError> {
+        if value.len() > rarog_script::MAX_TEXT_INPUT_BYTES {
+            return Err(binding_limit());
+        }
+        self.dispatch_control(realm, index, Some(value))
+    }
+}
+
+impl SpiderMonkeyRuntime<'_> {
+    fn dispatch_control(
+        &mut self,
+        realm: rarog_script::RealmId,
+        index: usize,
+        input: Option<&str>,
+    ) -> Result<ScriptEdits, ScriptError> {
         let (binding, count) = self
             .document
             .filter(|(active, count)| active.realm() == realm && index < *count)
             .ok_or_else(binding_failed)?;
-        let key = std::ffi::CString::new(format!("click{index}")).map_err(|_| binding_failed())?;
-        let result = self.run_event(binding, Instant::now(), count, &key);
+        let event = if input.is_some() { "input" } else { "click" };
+        let key =
+            std::ffi::CString::new(format!("{event}{index}")).map_err(|_| binding_failed())?;
+        let result = self.run_event(binding, Instant::now(), count, &key, input);
         if !matches!(result, Ok((_, true))) {
             self.clear_document();
         }
         result.map(|(edits, _)| edits)
     }
-}
 
-impl SpiderMonkeyRuntime<'_> {
     pub fn has_live_document(&self) -> bool {
         self.document.is_some()
     }
@@ -121,6 +145,7 @@ impl SpiderMonkeyRuntime<'_> {
         started: Instant,
         count: usize,
         method: &std::ffi::CStr,
+        input: Option<&str>,
     ) -> Result<(ScriptEdits, bool), ScriptError> {
         let state = self
             .realms
@@ -144,14 +169,31 @@ impl SpiderMonkeyRuntime<'_> {
             }
             rooted!(&in(cx) let object = value.to_object());
             rooted!(&in(cx) let mut assigned = UndefinedValue());
-            // SAFETY: the setup object and result stay rooted in their owning realm
-            // across callback execution. Only the private setup installs event methods.
+            rooted!(&in(cx) let mut argument = UndefinedValue());
+            // SAFETY: the UTF-16 buffer lives through the copying call. Root the
+            // resulting string before any further GC, alongside the receiver and result.
             if !unsafe {
+                let args = if let Some(text) = input {
+                    let units: Vec<_> = text.encode_utf16().collect();
+                    let string = mozjs::rust::wrappers2::JS_NewUCStringCopyN(
+                        &mut cx,
+                        units.as_ptr(),
+                        units.len(),
+                    );
+                    let Some(string) = string.as_ref() else {
+                        JS_ClearPendingException(&cx);
+                        return Err(binding_failed());
+                    };
+                    argument.set(mozjs::jsval::StringValue(string));
+                    HandleValueArray::from(argument.handle().into_handle())
+                } else {
+                    HandleValueArray::empty()
+                };
                 JS_CallFunctionName(
                     &mut cx,
                     object.handle(),
                     method.as_ptr(),
-                    &HandleValueArray::empty(),
+                    &args,
                     assigned.handle_mut(),
                 )
             } {
@@ -271,8 +313,23 @@ fn binding_source(
             }
             None => "null".to_owned(),
         };
-        write!(entries, r#"["{id}","{text}",{classes},{}],"#, target.button)
-            .map_err(|_| binding_failed())?;
+        let (event, initial) = match &target.kind {
+            rarog_script::TargetKind::Button => ("click", String::new()),
+            rarog_script::TargetKind::Text => ("", String::new()),
+            rarog_script::TargetKind::TextInput(value) => {
+                if value.len() > rarog_script::MAX_TEXT_INPUT_BYTES {
+                    return Err(binding_limit());
+                }
+                let escaped = literal(value, remaining)?;
+                remaining -= value.encode_utf16().count();
+                ("input", escaped)
+            }
+        };
+        write!(
+            entries,
+            r#"["{id}","{text}",{classes},"{event}","{initial}"],"#
+        )
+        .map_err(|_| binding_failed())?;
     }
     // The setup runs before guest code and returns state that is never placed on the global.
     let binding = include_str!("document.js");

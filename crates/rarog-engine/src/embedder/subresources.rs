@@ -463,27 +463,39 @@ impl View {
         let Some(runtime) = runtime else {
             return Ok(None);
         };
+        self.dispatch_control_event(node, runtime, None)?;
+        Ok(None)
+    }
+
+    pub(super) fn dispatch_control_event(
+        &mut self,
+        node: NodeId,
+        runtime: &mut dyn DocumentScriptRuntime,
+        input: Option<&str>,
+    ) -> Result<(), super::NavigationError> {
         let Some((binding, nodes)) = self.document_subresources.interactive.as_ref() else {
-            return Ok(None);
+            return Ok(());
         };
         if runtime.active_document() != Some(*binding) || self.pending_navigation.is_some() {
-            return Ok(None);
+            return Ok(());
         }
         let Some(index) = nodes.iter().position(|id| *id == node) else {
-            return Ok(None);
+            return Ok(());
         };
         let nodes = nodes.clone();
-        let result = runtime
-            .dispatch_click(*binding, index)
-            .map_err(|error| DocumentSubresourceError::ScriptEvaluationFailed(error.kind))
-            .and_then(|edits| self.apply_script_edits(&nodes, edits));
+        let result = match input {
+            Some(value) => runtime.dispatch_input(*binding, index, value),
+            None => runtime.dispatch_click(*binding, index),
+        }
+        .map_err(|error| DocumentSubresourceError::ScriptEvaluationFailed(error.kind))
+        .and_then(|edits| self.apply_script_edits(&nodes, edits));
         if result.is_err() {
             runtime.clear_document();
         }
         if runtime.active_document().is_none() {
             self.document_subresources.interactive = None;
         }
-        result.map(|_| None).map_err(|error| {
+        result.map(|_| ()).map_err(|error| {
             super::NavigationError::new(
                 super::NavigationErrorKind::DocumentScriptFailed,
                 error.to_string(),
@@ -605,16 +617,21 @@ fn text_targets(document: &Document) -> (Vec<NodeId>, Vec<TextTarget<'_>>) {
         if seen.len() == MAX_TEXT_TARGETS {
             break;
         }
-        let button = button_enabled(document, node);
-        if !seen.insert(id)
-            || !button
-                && !matches!(
-                    element.tag_name.as_str(),
-                    "p" | "span" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-                )
-        {
+        if !seen.insert(id) {
             continue;
         }
+        use rarog_script::TargetKind;
+        let kind = match element.tag_name.as_str() {
+            "button" if button_enabled(document, node) => TargetKind::Button,
+            "input" => {
+                let Some(value) = super::forms::text_input_default(document, node, element) else {
+                    continue;
+                };
+                TargetKind::TextInput(value)
+            }
+            "p" | "span" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => TargetKind::Text,
+            _ => continue,
+        };
         let text = match document.children(node) {
             Some([]) => "",
             Some([child]) => match document.node(*child).map(|child| &child.kind) {
@@ -624,9 +641,14 @@ fn text_targets(document: &Document) -> (Vec<NodeId>, Vec<TextTarget<'_>>) {
             _ => continue,
         };
         let class_name = element.attributes.get("class").map(String::as_str);
+        let initial = match &kind {
+            TargetKind::TextInput(value) => value.as_str(),
+            _ => "",
+        };
         let units = id
             .encode_utf16()
             .chain(text.encode_utf16())
+            .chain(initial.encode_utf16())
             .chain(class_name.unwrap_or_default().encode_utf16())
             .take(remaining + 1)
             .count();
@@ -636,7 +658,7 @@ fn text_targets(document: &Document) -> (Vec<NodeId>, Vec<TextTarget<'_>>) {
         remaining -= units;
         nodes.push(node);
         targets.push(TextTarget {
-            button,
+            kind,
             id,
             text,
             class_name,

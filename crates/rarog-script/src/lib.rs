@@ -357,16 +357,24 @@ pub const MAX_DOCUMENT_CLASS_CODE_UNITS: usize = 4096;
 
 pub const MAX_DOCUMENT_TITLE_CODE_UNITS: usize = 4096;
 
+pub const MAX_TEXT_INPUT_BYTES: usize = 1024;
 pub const MAX_TEXT_TARGETS: usize = 32;
 pub const MAX_TEXT_CODE_UNITS: usize = 4096;
 
+#[derive(Clone, Debug)]
+pub enum TargetKind {
+    Text,
+    Button,
+    TextInput(String),
+}
+
 /// Simple element projections in document order, with no DOM handles.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct TextTarget<'a> {
     pub id: &'a str,
     pub text: &'a str,
     pub class_name: Option<&'a str>,
-    pub button: bool,
+    pub kind: TargetKind,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -434,6 +442,17 @@ pub trait DocumentScriptRuntime {
         &mut self,
         _realm: RealmId,
         _index: usize,
+    ) -> Result<ScriptEdits, ScriptError> {
+        Err(ScriptError::new(
+            ScriptErrorKind::InvalidRealm,
+            "no interactive document",
+        ))
+    }
+    fn dispatch_input(
+        &mut self,
+        _realm: RealmId,
+        _index: usize,
+        _value: &str,
     ) -> Result<ScriptEdits, ScriptError> {
         Err(ScriptError::new(
             ScriptErrorKind::InvalidRealm,
