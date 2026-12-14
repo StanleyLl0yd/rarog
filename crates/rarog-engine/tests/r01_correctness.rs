@@ -1,4 +1,4 @@
-use rarog_dom::{Document, ElementData, NodeId, NodeKind};
+use rarog_dom::{Directionality, Document, ElementData, NodeId, NodeKind};
 use rarog_engine::{
     IncrementalMode, RenderError, RenderLimits, RenderOptions, RenderSession, render_html,
     render_html_with_limits,
@@ -93,6 +93,171 @@ fn incremental_paths_match_fresh_render() {
     let (geometry, geometry_mode) = update_style(base, geometry_style);
     assert_eq!(geometry_mode, IncrementalMode::SubtreeRelayout);
     assert_matches_fresh(&geometry, geometry_source);
+}
+
+#[test]
+fn directionality_changes_update_sibling_paint_with_and_without_layout_reuse() {
+    let style = "<style>#swatch { width:20px; height:20px; background:blue }
+        :not(:dir(ltr)) + #swatch { background:LiMe }</style>";
+    let initial = format!("{style}<div id=trigger dir=ltr></div><div id=swatch></div>");
+    let expected = format!("{style}<div id=trigger dir=rtl></div><div id=swatch></div>");
+    let mut session = RenderSession::new(&initial, options()).unwrap();
+    let trigger = element_with_id(session.document(), "trigger");
+    let initial_pixels = session.framebuffer().stable_hash64();
+    session
+        .document_mut()
+        .set_attribute(trigger, "dir", "rtl")
+        .unwrap();
+    let report = session.update().unwrap();
+    assert_eq!(report.mode, IncrementalMode::PaintOnlyReuse);
+    assert_ne!(session.framebuffer().stable_hash64(), initial_pixels);
+    assert_matches_fresh(&session, &expected);
+
+    let initial = format!(
+        "<title>Metadata</title>{style}<div id=trigger dir=auto>123 A</div><div id=swatch></div>"
+    );
+    let expected = format!(
+        "<title>Metadata</title>{style}<div id=trigger dir=auto>123 א</div><div id=swatch></div>"
+    );
+    let mut session = RenderSession::new(&initial, options()).unwrap();
+    let trigger = element_with_id(session.document(), "trigger");
+    let text = session.document().children(trigger).unwrap()[0];
+    session.document_mut().set_text(text, "123 א").unwrap();
+    let report = session.update().unwrap();
+    assert_eq!(report.mode, IncrementalMode::FullRebuild);
+    let pixels = session.framebuffer().to_rgba8();
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .any(|pixel| pixel == [0, 255, 0, 255])
+    );
+    assert_matches_fresh(&session, &expected);
+}
+
+#[test]
+fn document_metadata_stays_in_dom_and_out_of_paint() {
+    let page = "<!doctype html><title>Document metadata</title><style>p { color: blue }</style><p>Visible</p>";
+    let reference = "<!doctype html><style>p { color: #0000ff }</style><p>Visible</p>";
+    let actual = render_html(page, options()).unwrap();
+    let expected = render_html(reference, options()).unwrap();
+    assert!(actual.document.snapshot().contains("Document metadata"));
+    assert_eq!(
+        actual.framebuffer.to_rgba8(),
+        expected.framebuffer.to_rgba8()
+    );
+    assert!(
+        actual
+            .framebuffer
+            .to_rgba8()
+            .chunks_exact(4)
+            .any(|pixel| pixel == [0, 0, 255, 255])
+    );
+}
+
+#[test]
+fn normal_whitespace_collapses_across_inline_boundaries_without_rewriting_dom() {
+    let source = "<div> \n <span id=word>  A \t </span><span> \n <span>B</span></span> \n</div>
+        <div><span> \t </span></div>\n<div>C&nbsp; D</div>";
+    let reference = "<div>A B</div><div></div><div>C&nbsp; D</div>";
+    let session = RenderSession::new(source, options()).unwrap();
+    assert_matches_fresh(&session, reference);
+    let word = element_with_id(session.document(), "word");
+    let text = session.document().children(word).unwrap()[0];
+    assert_eq!(
+        session.document().node(text).unwrap().kind,
+        NodeKind::Text("  A \t ".into())
+    );
+    let fragments = rarog_layout::fragments_for_dom(&session.layout().fragments, text);
+    assert_eq!(fragments.len(), 1);
+    assert_eq!(
+        fragments[0].text_range,
+        Some(rarog_layout::TextRange::new(2, 4))
+    );
+}
+
+#[test]
+fn incremental_whitespace_updates_rebuild_the_affected_inline_flow() {
+    let source = "<div id=target><span id=first>A </span><span> \t B</span></div>";
+    let mut session = RenderSession::new(source, options()).unwrap();
+    let first = element_with_id(session.document(), "first");
+    let text = session.document().children(first).unwrap()[0];
+    session.document_mut().set_text(text, "").unwrap();
+    let report = session.update().unwrap();
+    assert_eq!(report.mode, IncrementalMode::FlowRelayout);
+    assert_matches_fresh(&session, "<div><span></span><span>B</span></div>");
+
+    let target = element_with_id(session.document(), "target");
+    session
+        .document_mut()
+        .set_attribute(target, "style", "white-space:pre")
+        .unwrap();
+    session.update().unwrap();
+    assert_matches_fresh(
+        &session,
+        "<div style='white-space:pre'><span></span><span> \t B</span></div>",
+    );
+}
+
+#[test]
+fn preformatted_text_keeps_spaces_and_hard_breaks_with_soft_wrapping_disabled() {
+    let source = "<pre id=pre style='width:16px'>A  B\nC</pre>";
+    let session = RenderSession::new(source, options()).unwrap();
+    let pre = element_with_id(session.document(), "pre");
+    let text = session.document().children(pre).unwrap()[0];
+    let fragments = rarog_layout::fragments_for_dom(&session.layout().fragments, text);
+    assert_eq!(fragments.len(), 2);
+    assert!(fragments[0].boxes.content_box.size.width > 16.0);
+    assert_eq!(
+        fragments[0].text_range,
+        Some(rarog_layout::TextRange::new(0, 5))
+    );
+}
+
+#[test]
+fn collapsing_whitespace_matches_fresh_render_when_update_falls_back() {
+    let source = "<div><span id=first>A </span><span>  B</span></div>
+        <div id=hidden style='display:none'>Old</div>";
+    let mut session = RenderSession::new(source, options()).unwrap();
+    let first = element_with_id(session.document(), "first");
+    let first = session.document().children(first).unwrap()[0];
+    let hidden = element_with_id(session.document(), "hidden");
+    let hidden = session.document().children(hidden).unwrap()[0];
+    session.document_mut().set_text(first, "").unwrap();
+    session.document_mut().set_text(hidden, "New").unwrap();
+    let report = session.update().unwrap();
+    assert_eq!(report.mode, IncrementalMode::FullRebuild);
+    assert_matches_fresh(&session, "<div><span>B</span></div>");
+}
+
+#[test]
+fn html_directionality_handles_inheritance_auto_and_form_defaults() {
+    let session = RenderSession::new(
+        "<div dir=RTL><p id=inherited dir=bad>Latin</p>
+        <p id=auto dir=auto><span dir=rtl>א</span><bdi>א</bdi><span>123 Latin</span></p>
+        <p id=neutral dir=auto>123</p><bdi id=isolate>123 أ</bdi>
+        <svg id=foreign dir=ltr></svg>
+        <input id=tel type=tel><input id=value dir=auto value='123 א'>
+        <textarea id=textarea dir=auto>Latin א</textarea></div>",
+        options(),
+    )
+    .unwrap();
+    let document = session.document();
+    for (id, expected) in [
+        ("inherited", Directionality::RightToLeft),
+        ("auto", Directionality::LeftToRight),
+        ("neutral", Directionality::LeftToRight),
+        ("isolate", Directionality::RightToLeft),
+        ("foreign", Directionality::RightToLeft),
+        ("tel", Directionality::LeftToRight),
+        ("value", Directionality::RightToLeft),
+        ("textarea", Directionality::LeftToRight),
+    ] {
+        assert_eq!(
+            document.directionality(element_with_id(document, id)),
+            Some(expected),
+            "{id}"
+        );
+    }
 }
 
 #[test]

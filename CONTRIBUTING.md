@@ -1,6 +1,7 @@
 # Contributing to Rarog
 
-Rarog is architecture-first and measurement-driven.
+Rarog develops working Web-platform behavior in measured slices. See the
+[development strategy](docs/DEVELOPMENT_STRATEGY.md) and [roadmap](docs/ROADMAP.md).
 
 The primary product target is **Windows 10/11**. Engine-core changes must still preserve platform boundaries so later Linux/macOS ports do not require rewriting Web semantics.
 
@@ -26,6 +27,8 @@ Before opening a PR, run:
 
 ```text
 cargo fmt --all -- --check
+python3 scripts/repository_audit.py
+python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -36,6 +39,7 @@ cargo test -p rarog-engine --test r1_exit
 cargo test -p rarog-engine --test r2_exit
 cargo test -p rarog-engine --test r3_exit
 cargo test -p rarog-engine --test r4_exit
+cargo test -p rarog-engine --test r5_exit
 cargo check --manifest-path fuzz/Cargo.toml --bins
 cargo run -p rarog-shell -- examples/hello.html rarog.ppm
 ```

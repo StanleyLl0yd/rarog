@@ -26,7 +26,7 @@ fn append_text(document: &mut Document, parent: NodeId, text: &str) -> NodeId {
 
 fn host(document: &mut Document) -> NodeId {
     let root = document.root();
-    append_box(document, root, "")
+    append_box(document, root, "display:block")
 }
 
 fn layout(document: &Document, width: f32) -> rarog_layout::LayoutOutput {
@@ -68,7 +68,7 @@ fn text_uses_remaining_width_then_continues_on_full_lines() {
     let fragments = fragments_for_dom(&output.fragments, text);
 
     assert_eq!(fragments.len(), 2);
-    assert_eq!(fragments[0].text_range, Some(TextRange::new(0, 3)));
+    assert_eq!(fragments[0].text_range, Some(TextRange::new(0, 2)));
     assert_eq!(fragments[0].boxes.content_box.origin.x, 20.0);
     assert_eq!(fragments[0].boxes.content_box.origin.y, 0.0);
     assert_eq!(fragments[1].text_range, Some(TextRange::new(3, 5)));
@@ -79,7 +79,8 @@ fn text_uses_remaining_width_then_continues_on_full_lines() {
 #[test]
 fn mandatory_text_break_flushes_before_following_inline_box() {
     let mut document = Document::new();
-    let host = host(&mut document);
+    let root = document.root();
+    let host = append_box(&mut document, root, "display:block;white-space:pre-wrap");
     let text = append_text(&mut document, host, "a\nb");
     let inline = append_box(&mut document, host, "display:inline;width:20px;height:10px");
 
@@ -100,7 +101,7 @@ fn mixed_line_breaking_preserves_grapheme_safe_source_ranges() {
     let mut document = Document::new();
     let host = host(&mut document);
     append_box(&mut document, host, "display:inline;width:28px;height:10px");
-    let text_value = "a\u{0301} bc";
+    let text_value = " \u{0301} a\u{0301}   bc";
     let text = append_text(&mut document, host, text_value);
 
     let output = layout(&document, 44.0);
@@ -120,7 +121,7 @@ fn block_content_flushes_a_mixed_text_inline_line() {
     let host = host(&mut document);
     append_text(&mut document, host, "a");
     append_box(&mut document, host, "display:inline;width:20px;height:10px");
-    let block = append_box(&mut document, host, "height:10px");
+    let block = append_box(&mut document, host, "display:block;height:10px");
 
     let output = layout(&document, 80.0);
     let block = fragment_for_dom(&output.fragments, block).unwrap();

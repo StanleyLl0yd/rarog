@@ -133,3 +133,15 @@ fn root_pseudo_matches_only_document_element() {
     assert!(selector.matches(&document, html));
     assert!(!selector.matches(&document, body));
 }
+
+#[test]
+fn nested_selector_errors_do_not_accept_a_valid_prefix() {
+    assert!(parse_selector("p:not(.скрыто, [lang='ru'])").is_some());
+    for invalid in [
+        "p:not(.скрыто,)",
+        "p:not(.a, .b > .c)",
+        "p[lang='ru' extra]",
+    ] {
+        assert!(parse_selector(invalid).is_none(), "{invalid}");
+    }
+}
