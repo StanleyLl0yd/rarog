@@ -1,6 +1,6 @@
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
-use html5ever::{Attribute, ExpandedName, QualName, parse_document};
+use html5ever::{Attribute, ExpandedName, QualName, TokenizerResult, parse_document};
 use rarog_dom::{Atom, Document, ElementData, Namespace, NodeKind};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -294,6 +294,18 @@ impl TreeSink for StandardsTreeSink {
 pub(crate) struct StandardsParseOutput {
     pub document: Document,
     pub errors: Vec<(u64, String)>,
+}
+
+pub(crate) fn first_encoding_declaration(input: &str) -> Option<String> {
+    let parser = parse_document(StandardsTreeSink::new(), Default::default());
+    parser.input_buffer.push_back(StrTendril::from_slice(input));
+    loop {
+        match parser.tokenizer.feed(&parser.input_buffer) {
+            TokenizerResult::Done => return None,
+            TokenizerResult::EncodingIndicator(label) => return Some(label.to_string()),
+            TokenizerResult::Script(_) => {}
+        }
+    }
 }
 
 pub(crate) fn parse(input: &str) -> StandardsParseOutput {

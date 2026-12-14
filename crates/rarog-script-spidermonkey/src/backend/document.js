@@ -1,0 +1,234 @@
+((initial, limit, hadAttribute, initialTitle, titleLimit) => {
+    "use strict";
+    const state = { assigned: null, title: null };
+    const element = Object.create(null);
+    const current = () => state.assigned ?? initial;
+    function assign(text) {
+        if (text.length > limit) throw new RangeError("document class limit");
+        state.assigned = text;
+    }
+
+    // Capture intrinsics before the guest can modify their prototypes.
+    const NativeSet = Set;
+    const bind = method => Function.call.bind(method);
+    const add = bind(Set.prototype.add);
+    const remove = bind(Set.prototype.delete);
+    const has = bind(Set.prototype.has);
+    const visit = bind(Set.prototype.forEach);
+    const count = bind(Object.getOwnPropertyDescriptor(Set.prototype, "size").get);
+    const exec = bind(RegExp.prototype.exec);
+    const words = /[^\t\n\f\r ]+/g;
+    const whitespace = /[\t\n\f\r ]/;
+    function tokens() {
+        const result = new NativeSet();
+        const text = current();
+        words.lastIndex = 0;
+        let match;
+        while ((match = exec(words, text)) !== null) add(result, match[0]);
+        return result;
+    }
+    function commit(set) {
+        let text = "";
+        visit(set, token => {
+            if (text) text += " ";
+            if (text.length + token.length > limit) throw new RangeError("document class limit");
+            text += token;
+        });
+        if (text || state.assigned !== null || hadAttribute) assign(text);
+    }
+    function validate(token) {
+        if (!token.length) throw new SyntaxError("empty class token");
+        if (exec(whitespace, token)) {
+            const error = new Error("class token contains ASCII whitespace");
+            error.name = "InvalidCharacterError";
+            throw error;
+        }
+    }
+    function check(receiver, args, required) {
+        if (receiver !== list || args.length < required) throw new TypeError("classList invocation");
+    }
+    function update(args, operation) {
+        for (let i = 0; i < args.length; i++) args[i] = `${args[i]}`;
+        for (let i = 0; i < args.length; i++) validate(args[i]);
+        const set = tokens();
+        let added = 0;
+        for (let i = 0; i < args.length; i++) {
+            const token = args[i];
+            if (operation === add && !has(set, token)) {
+                added += token.length;
+                if (added > limit) throw new RangeError("document class limit");
+            }
+            operation(set, token);
+        }
+        commit(set);
+    }
+
+    const list = {
+        get value() {
+            check(this, arguments, 0);
+            return current();
+        },
+        set value(value) {
+            check(this, arguments, 1);
+            assign(`${value}`);
+        },
+        toString() {
+            check(this, arguments, 0);
+            return current();
+        },
+        get length() {
+            check(this, arguments, 0);
+            return count(tokens());
+        },
+        item(index) {
+            check(this, arguments, 1);
+            let remaining = index >>> 0;
+            let result = null;
+            visit(tokens(), token => { if (remaining-- === 0) result = token; });
+            return result;
+        },
+        contains(value) {
+            check(this, arguments, 1);
+            const token = `${value}`;
+            return has(tokens(), token);
+        },
+        add(...values) {
+            check(this, arguments, 0);
+            update(values, add);
+        },
+        remove(...values) {
+            check(this, arguments, 0);
+            update(values, remove);
+        },
+        replace(oldValue, newValue) {
+            check(this, arguments, 2);
+            const oldToken = `${oldValue}`;
+            const newToken = `${newValue}`;
+            validate(oldToken);
+            validate(newToken);
+            const set = tokens();
+            if (!has(set, oldToken)) return false;
+            const result = new NativeSet();
+            visit(set, token => add(result, token === oldToken ? newToken : token));
+            commit(result);
+            return true;
+        },
+        toggle(value, force) {
+            check(this, arguments, 1);
+            const token = `${value}`;
+            validate(token);
+            const set = tokens();
+            const present = has(set, token);
+            const wanted = force === undefined ? !present : !!force;
+            if (wanted !== present) {
+                if (wanted) add(set, token);
+                else remove(set, token);
+                commit(set);
+            }
+            return wanted;
+        }
+    };
+    function setClass(value) {
+        if (this !== element) throw new TypeError("document element receiver");
+        assign(`${value}`);
+    }
+    Object.defineProperties(element, {
+        className: {
+            get() {
+                if (this !== element) throw new TypeError("document element receiver");
+                return current();
+            },
+            set: setClass
+        },
+        classList: {
+            get() {
+                if (this !== element) throw new TypeError("document element receiver");
+                return list;
+            },
+            set: setClass
+        }
+    });
+    const freeze = Object.freeze;
+    const call = Reflect.apply;
+    const listeners = new NativeSet();
+    const loaded = "DOMContentLoaded";
+    function changeListener(receiver, args, register) {
+        if (receiver !== doc || args.length < 2) throw new TypeError("document listener invocation");
+        const type = `${args[0]}`;
+        const callback = args[1];
+        if (callback == null) return;
+        if (typeof callback !== "function" && typeof callback !== "object") {
+            throw new TypeError("invalid listener");
+        }
+        const options = args.length > 2 ? args[2] : undefined;
+        const dictionary = options != null && (typeof options === "object" || typeof options === "function");
+        const capture = dictionary ? !!options.capture : !!options;
+        const once = register && dictionary && !!options.once;
+        if (register && dictionary && options.signal != null) throw new TypeError("unsupported signal");
+        if (type !== loaded) return;
+        let existing;
+        visit(listeners, entry => {
+            if (entry.callback === callback && entry.capture === capture) existing = entry;
+        });
+        if (!register) {
+            remove(listeners, existing);
+        } else if (!existing) {
+            if (count(listeners) >= 128) throw new RangeError("document listener limit");
+            add(listeners, { callback, capture, once });
+        }
+    }
+    const doc = freeze({
+        documentElement: element,
+        readyState: "interactive",
+        get title() {
+            if (this !== doc) throw new TypeError("document title receiver");
+            if (state.title === null) return initialTitle;
+            let result = "";
+            words.lastIndex = 0;
+            let match;
+            while ((match = exec(words, state.title)) !== null) {
+                if (result) result += " ";
+                result += match[0];
+            }
+            return result;
+        },
+        set title(value) {
+            if (this !== doc) throw new TypeError("document title receiver");
+            const text = `${value}`;
+            if (text.length > titleLimit) throw new RangeError("document title limit");
+            state.title = text;
+        },
+        addEventListener(type, callback) { changeListener(this, arguments, true); },
+        removeEventListener(type, callback) { changeListener(this, arguments, false); }
+    });
+    Object.defineProperty(globalThis, "document", { value: doc });
+
+    state.finish = () => {
+        let stopped = false;
+        let immediate = false;
+        const event = freeze({
+            type: loaded, target: doc, currentTarget: doc, eventPhase: 2,
+            bubbles: true, cancelable: false, defaultPrevented: false,
+            preventDefault() {},
+            stopPropagation() { stopped = true; },
+            stopImmediatePropagation() { stopped = immediate = true; }
+        });
+        function dispatch(capture) {
+            // Snapshot each phase, but honor removals before a listener's turn.
+            const snapshot = new NativeSet();
+            visit(listeners, entry => {
+                if (entry.capture === capture) add(snapshot, entry);
+            });
+            visit(snapshot, entry => {
+                if (immediate || !has(listeners, entry)) return;
+                if (entry.once) remove(listeners, entry);
+                const callback = entry.callback;
+                if (typeof callback === "function") call(callback, doc, [event]);
+                else call(callback.handleEvent, callback, [event]);
+            });
+        }
+        dispatch(true);
+        if (!stopped) dispatch(false);
+    };
+    return state;
+})
