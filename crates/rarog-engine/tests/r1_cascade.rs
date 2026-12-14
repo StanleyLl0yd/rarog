@@ -23,7 +23,7 @@ fn element_with_id(document: &Document, id: &str) -> NodeId {
 
 fn has_text_color(session: &RenderSession, color: Color) -> bool {
     session.display_list().commands().iter().any(|command| {
-        matches!(command, DisplayCommand::TextPlaceholder { color: actual, .. } if *actual == color)
+        matches!(command, DisplayCommand::DrawText { color: actual, .. } if *actual == color)
     })
 }
 

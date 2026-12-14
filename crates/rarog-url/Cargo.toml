@@ -7,8 +7,9 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-psl = "=2.1.226"
-url = "=2.5.7"
+percent-encoding = "=2.3.2"
+psl = "=2.1.278"
+url = "=2.5.9"
 
 [lints]
 workspace = true

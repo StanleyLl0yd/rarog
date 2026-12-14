@@ -11,8 +11,8 @@ rarog-css = { path = "../rarog-css" }
 rarog-types = { path = "../rarog-types" }
 unicode-bidi = "0.3.18"
 unicode-linebreak = "0.1.5"
-unicode-script = "0.5.8"
-unicode-segmentation = "1.13.3"
+unicode-script = "0.5.9"
+unicode-segmentation = "1.14.0"
 
 [lints]
 workspace = true
