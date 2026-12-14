@@ -391,6 +391,19 @@ pub struct ScriptEdits {
     pub elements: Vec<ElementEdit>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextEdit<'a> {
+    Insert(&'a str),
+    DeleteBackward,
+    DeleteForward,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ControlEventResult {
+    pub edits: ScriptEdits,
+    pub default_prevented: bool,
+}
+
 /// Staged writes from a single successful document evaluation.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DocumentUpdates {
@@ -447,6 +460,15 @@ pub trait DocumentScriptRuntime {
             ScriptErrorKind::InvalidRealm,
             "no interactive document",
         ))
+    }
+    /// An eligible text edit before the View applies it.
+    fn dispatch_before_input(
+        &mut self,
+        _realm: RealmId,
+        _index: usize,
+        _edit: TextEdit<'_>,
+    ) -> Result<ControlEventResult, ScriptError> {
+        Ok(ControlEventResult::default())
     }
     fn dispatch_input(
         &mut self,

@@ -1,6 +1,13 @@
 const field = document.getElementById("name");
 const preview = document.getElementById("preview");
 
+field.addEventListener("beforeinput", function (event) {
+    if (event.inputType === "insertText" && /[0-9]/.test(event.data)) {
+        event.preventDefault();
+        document.title = "Live text — digits blocked";
+    }
+});
+
 field.addEventListener("input", function (event) {
     preview.classList.remove("confirmed");
     const name = event.target.value;

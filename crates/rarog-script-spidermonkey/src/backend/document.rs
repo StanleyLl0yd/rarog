@@ -9,7 +9,7 @@ use mozjs::rust::wrappers2::{
     JS_CallFunctionName, JS_ClearPendingException, JS_GetProperty, JS_GetStringCharAt,
 };
 use rarog_script::{
-    DocumentScriptRuntime, DocumentUpdates, MAX_DOCUMENT_CLASS_CODE_UNITS,
+    ControlEventResult, DocumentScriptRuntime, DocumentUpdates, MAX_DOCUMENT_CLASS_CODE_UNITS,
     MAX_DOCUMENT_SCRIPT_BYTES, MAX_DOCUMENT_TITLE_CODE_UNITS, MAX_TEXT_CODE_UNITS,
     MAX_TEXT_TARGETS, RootedValueId, ScriptCompletion, ScriptEdits, ScriptError, ScriptErrorKind,
     ScriptRealmLimits, ScriptRuntime, ScriptSource, TextTarget,
@@ -70,12 +70,12 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
                 ));
             }
             self.release_root(script.completion.rooted_value())?;
-            let (edits, interactive) =
+            let (result, interactive) =
                 self.run_event(binding, started, targets.len(), c"finish", None)?;
             if interactive {
                 self.document = Some((binding, targets.len()));
             }
-            Ok(edits)
+            Ok(result.edits)
         })();
         if self.document.is_none() {
             self.destroy_realm(realm)?;
@@ -99,6 +99,22 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
         index: usize,
     ) -> Result<ScriptEdits, ScriptError> {
         self.dispatch_control(realm, index, "click", None)
+            .map(|result| result.edits)
+    }
+
+    fn dispatch_before_input(
+        &mut self,
+        realm: rarog_script::RealmId,
+        index: usize,
+        edit: rarog_script::TextEdit<'_>,
+    ) -> Result<ControlEventResult, ScriptError> {
+        use rarog_script::TextEdit;
+        let (kind, data) = match edit {
+            TextEdit::Insert(text) => ("insertText", Some(text)),
+            TextEdit::DeleteBackward => ("deleteContentBackward", None),
+            TextEdit::DeleteForward => ("deleteContentForward", None),
+        };
+        self.dispatch_control(realm, index, kind, data)
     }
 
     fn dispatch_input(
@@ -108,6 +124,7 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
         value: &str,
     ) -> Result<ScriptEdits, ScriptError> {
         self.dispatch_control(realm, index, "input", Some(value))
+            .map(|result| result.edits)
     }
 
     fn dispatch_change(
@@ -117,6 +134,7 @@ impl DocumentScriptRuntime for SpiderMonkeyRuntime<'_> {
         value: &str,
     ) -> Result<ScriptEdits, ScriptError> {
         self.dispatch_control(realm, index, "change", Some(value))
+            .map(|result| result.edits)
     }
 }
 
@@ -127,7 +145,7 @@ impl SpiderMonkeyRuntime<'_> {
         index: usize,
         event: &'static str,
         input: Option<&str>,
-    ) -> Result<ScriptEdits, ScriptError> {
+    ) -> Result<ControlEventResult, ScriptError> {
         if input.is_some_and(|value| value.len() > rarog_script::MAX_TEXT_INPUT_BYTES) {
             return Err(binding_limit());
         }
@@ -155,7 +173,7 @@ impl SpiderMonkeyRuntime<'_> {
         count: usize,
         method: &std::ffi::CStr,
         input: Option<&str>,
-    ) -> Result<(ScriptEdits, bool), ScriptError> {
+    ) -> Result<(ControlEventResult, bool), ScriptError> {
         let state = self
             .realms
             .get(&binding.realm())
@@ -213,7 +231,17 @@ impl SpiderMonkeyRuntime<'_> {
                     "document lifecycle dispatch failed",
                 ));
             }
-            let interactive = assigned.get().is_boolean() && assigned.get().to_boolean();
+            let status = assigned.get();
+            if !status.is_int32() {
+                return Err(binding_failed());
+            }
+            // The private dispatchAt result encodes live listeners, cancellation and invocation.
+            let flags = status.to_int32();
+            let interactive = flags & 1 != 0;
+            let default_prevented = flags & 2 != 0;
+            if flags & 4 == 0 && method != c"finish" {
+                return Ok((ControlEventResult::default(), interactive));
+            }
             let mut read = |key: &std::ffi::CStr, limit| {
                 // SAFETY: all keys identify own data properties on the private rooted object.
                 if !unsafe {
@@ -273,11 +301,14 @@ impl SpiderMonkeyRuntime<'_> {
                 }
             }
             Ok((
-                ScriptEdits {
-                    elements,
-                    document: DocumentUpdates {
-                        class_name: read(c"assigned", MAX_DOCUMENT_CLASS_CODE_UNITS)?,
-                        title: read(c"title", MAX_DOCUMENT_TITLE_CODE_UNITS)?,
+                ControlEventResult {
+                    default_prevented,
+                    edits: ScriptEdits {
+                        elements,
+                        document: DocumentUpdates {
+                            class_name: read(c"assigned", MAX_DOCUMENT_CLASS_CODE_UNITS)?,
+                            title: read(c"title", MAX_DOCUMENT_TITLE_CODE_UNITS)?,
+                        },
                     },
                 },
                 interactive,

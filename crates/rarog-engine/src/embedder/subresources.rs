@@ -20,6 +20,7 @@ use std::{collections::BTreeMap, fmt};
 
 pub(super) enum ControlEvent<'a> {
     Click,
+    BeforeInput(rarog_script::TextEdit<'a>),
     Input(&'a str),
     Change(&'a str),
 }
@@ -478,31 +479,43 @@ impl View {
         node: NodeId,
         runtime: &mut dyn DocumentScriptRuntime,
         event: ControlEvent<'_>,
-    ) -> Result<(), super::NavigationError> {
+    ) -> Result<bool, super::NavigationError> {
         let Some((binding, nodes)) = self.document_subresources.interactive.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
         if runtime.active_document() != Some(*binding) || self.pending_navigation.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let Some(index) = nodes.iter().position(|id| *id == node) else {
-            return Ok(());
+            return Ok(false);
         };
         let nodes = nodes.clone();
+        let ordinary = |edits| rarog_script::ControlEventResult {
+            edits,
+            default_prevented: false,
+        };
         let result = match event {
-            ControlEvent::Input(value) => runtime.dispatch_input(*binding, index, value),
-            ControlEvent::Change(value) => runtime.dispatch_change(*binding, index, value),
-            ControlEvent::Click => runtime.dispatch_click(*binding, index),
+            ControlEvent::BeforeInput(data) => runtime.dispatch_before_input(*binding, index, data),
+            ControlEvent::Input(value) => {
+                runtime.dispatch_input(*binding, index, value).map(ordinary)
+            }
+            ControlEvent::Change(value) => runtime
+                .dispatch_change(*binding, index, value)
+                .map(ordinary),
+            ControlEvent::Click => runtime.dispatch_click(*binding, index).map(ordinary),
         }
         .map_err(|error| DocumentSubresourceError::ScriptEvaluationFailed(error.kind))
-        .and_then(|edits| self.apply_script_edits(&nodes, edits));
+        .and_then(|result| {
+            self.apply_script_edits(&nodes, result.edits)?;
+            Ok(result.default_prevented)
+        });
         if result.is_err() {
             runtime.clear_document();
         }
         if runtime.active_document().is_none() {
             self.document_subresources.interactive = None;
         }
-        result.map(|_| ()).map_err(|error| {
+        result.map_err(|error| {
             super::NavigationError::new(
                 super::NavigationErrorKind::DocumentScriptFailed,
                 error.to_string(),

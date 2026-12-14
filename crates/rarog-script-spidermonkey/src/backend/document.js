@@ -169,8 +169,9 @@
         const dictionary = options != null && (typeof options === "object" || typeof options === "function");
         const capture = dictionary ? !!options.capture : !!options;
         const once = register && dictionary && !!options.once;
+        const passive = register && dictionary && !!options.passive;
         if (register && dictionary && options.signal != null) throw new TypeError("unsupported signal");
-        if (type !== supported && !(supported === "input" && type === "change")) return;
+        if (type !== supported && !(supported === "input" && (type === "change" || type === "beforeinput"))) return;
         let existing;
         visit(listeners, entry => {
             if (entry.target === target && entry.type === type && entry.callback === callback && entry.capture === capture) existing = entry;
@@ -179,7 +180,7 @@
             remove(listeners, existing);
         } else if (!existing) {
             if (count(listeners) >= 128) throw new RangeError("document listener limit");
-            add(listeners, { target, type, callback, capture, once });
+            add(listeners, { target, type, callback, capture, once, passive });
         }
     }
     const byId = Object.create(null);
@@ -209,12 +210,25 @@
                     if (this !== target) throw new TypeError("input receiver");
                     return value;
                 } });
-                for (const type of ["input", "change"]) {
-                    state[type + i] = next => {
-                        value = next;
-                        return dispatchAt(target, type);
+                let pending;
+                for (const inputType of ["insertText", "deleteContentBackward", "deleteContentForward"]) {
+                    state[inputType + i] = data => {
+                        const edit = { inputType, data: data ?? null, isComposing: false };
+                        const status = dispatchAt(target, "beforeinput", edit);
+                        pending = status & 2 ? undefined : edit;
+                        return status;
                     };
                 }
+                state["input" + i] = next => {
+                    value = next;
+                    const edit = pending;
+                    pending = undefined;
+                    return dispatchAt(target, "input", edit);
+                };
+                state["change" + i] = next => {
+                    value = next;
+                    return dispatchAt(target, "change");
+                };
             } else {
                 state["click" + i] = () => dispatchAt(target, "click");
             }
@@ -253,15 +267,19 @@
     Object.defineProperty(globalThis, "document", { value: doc });
 
     state.finish = () => dispatchAt(doc, loaded);
-    function dispatchAt(target, type) {
+    function dispatchAt(target, type, edit) {
+        const cancelable = type === "click" || type === "beforeinput";
+        let invoked = false;
+        let passive = false;
         let stopped = false;
         let immediate = false;
         let prevented = false;
         const event = freeze({
             type, target, currentTarget: target, eventPhase: 2,
-            bubbles: true, cancelable: type === "click",
+            bubbles: true, cancelable,
+            ...edit,
             get defaultPrevented() { return prevented; },
-            preventDefault() { if (type === "click") prevented = true; },
+            preventDefault() { if (cancelable && !passive) prevented = true; },
             stopPropagation() { stopped = true; },
             stopImmediatePropagation() { stopped = immediate = true; }
         });
@@ -273,10 +291,13 @@
             });
             visit(snapshot, entry => {
                 if (immediate || !has(listeners, entry)) return;
+                invoked = true;
                 if (entry.once) remove(listeners, entry);
+                passive = entry.passive;
                 const callback = entry.callback;
                 if (typeof callback === "function") call(callback, target, [event]);
                 else call(callback.handleEvent, callback, [event]);
+                passive = false;
             });
         }
         dispatch(true);
@@ -285,7 +306,7 @@
         visit(listeners, entry => {
             if (entry.target !== doc) interactive = true;
         });
-        return interactive;
+        return (interactive ? 1 : 0) | (prevented ? 2 : 0) | (invoked ? 4 : 0);
     }
     return state;
 })

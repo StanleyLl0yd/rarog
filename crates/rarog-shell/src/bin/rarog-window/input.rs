@@ -125,6 +125,7 @@ impl WindowInput {
             Key::Named(NamedKey::ArrowLeft) => Some("ArrowLeft"),
             Key::Named(NamedKey::ArrowRight) => Some("ArrowRight"),
             Key::Named(NamedKey::Backspace) => Some("Backspace"),
+            Key::Named(NamedKey::Delete) => Some("Delete"),
             Key::Named(NamedKey::Enter) => Some("Enter"),
             Key::Named(NamedKey::Tab) => Some("Tab"),
             Key::Named(NamedKey::Escape) => Some("Escape"),
@@ -223,6 +224,10 @@ mod tests {
             .unwrap();
         assert!(matches!(event, PlatformInputEvent::Keyboard(key)
             if key.key == KeyValue::Named("Backspace".into()) && key.repeat));
+        assert!(matches!(
+            input.key_events(&Key::Named(NamedKey::Delete), ElementState::Pressed, false, Some("\u{7f}")),
+            [Some(PlatformInputEvent::Keyboard(key)), None] if key.key == KeyValue::Named("Delete".into())
+        ));
         assert!(matches!(
             input.key(&Key::Character("é".into()), ElementState::Pressed, false, Some("é")),
             Some(PlatformInputEvent::Text(TextInputEvent::Commit { text })) if text == "é"

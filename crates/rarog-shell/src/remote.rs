@@ -1542,6 +1542,11 @@ mod tests {
                 Some("Content-Type: text/javascript"),
                 "initial",
             ),
+            (
+                "/before.html",
+                Some("Content-Type: text/javascript"),
+                "initial",
+            ),
             ("/invalid.html", Some("Content-Type: text/plain"), "initial"),
             (
                 "/throw.html",
@@ -1575,8 +1580,8 @@ mod tests {
                    include_bytes!("../../../examples/live-text/index.html")
                 } else if path == "/change.html" {
                     br#"<!doctype html><html class=initial><meta charset=utf-8><title>Catalog &amp; Books</title><link rel=stylesheet href=style.css><script defer src=main.js></script><body style="margin:0"><form><input id=name name=q style="display:block;width:120px;height:24px;background:silver"></form>"#
-                } else if path == "/input-fail.html" {
-                    br#"<!doctype html><html class=initial><meta charset=utf-8><title>Catalog &amp; Books</title><link rel=stylesheet href=style.css><script defer src=main.js></script><form><input type=password name=p id=secret><input id=fixed readonly name=x><input type=hidden id=token name=t><input id=name name=q value=A style="display:block;width:100px;height:24px;background:silver"></form>"#
+                } else if matches!(path, "/input-fail.html" | "/before.html") {
+                    br#"<!doctype html><html class=initial><meta charset=utf-8><title>Catalog &amp; Books</title><link rel=stylesheet href=style.css><script defer src=main.js></script><form><input type=password name=p id=secret><input id=fixed readonly name=x><input type=hidden id=token name=t><input id=name name=q value=A style="display:block;width:100px;height:24px;background:silver"></form><a href=/next style="display:block;background:red">Next</a>"#
                 } else if path == "/live.html" {
                     include_bytes!("../../../examples/counter/index.html")
                 } else if path == "/click.html" {
@@ -1618,6 +1623,27 @@ mod tests {
                         field.addEventListener("input", onEdit);
                         field.addEventListener("change", onEdit);
                         field.removeEventListener("input", onEdit);"#
+                } else if path == "/before.html" {
+                    br#"const field = document.getElementById("name");
+                        let attempts = 0, accepted = 0;
+                        field.addEventListener("beforeinput", e => e.preventDefault(), {passive: true});
+                        field.addEventListener("beforeinput", function(e) {
+                            if (this !== field || e.target !== field || !e.cancelable ||
+                                e.defaultPrevented || e.isComposing || e.type !== "beforeinput") throw Error("event");
+                            const deletion = e.inputType === "deleteContentBackward" || e.inputType === "deleteContentForward";
+                            if (deletion !== (e.data === null) || (!deletion && e.inputType !== "insertText")) throw Error("data");
+                            document.title = ++attempts + " before " + field.value;
+                            if (e.data === "! " || (deletion && field.value === "A")) {
+                                e.preventDefault();
+                                if (!e.defaultPrevented) throw Error("prevent");
+                            }
+                            if (e.data === "fail") throw Error("discard");
+                        });
+                        field.addEventListener("input", e => {
+                            if (e.cancelable || e.defaultPrevented || document.title.indexOf("before") < 0) throw Error("order");
+                            document.title = ++accepted + " " + e.inputType + " " + e.data + " " + field.value;
+                        });
+                        field.addEventListener("change", () => { document.title = "changed" });"#
                 } else if path == "/input-fail.html" {
                     br#"const field = document.getElementById("name");
                         if (field.value !== "A" || field.textContent !== "" || document.getElementById("secret") ||
@@ -1811,7 +1837,7 @@ mod tests {
                 assert_eq!(view.focused_form_text_value(), Some("ЯЯ"));
                 continue;
             }
-            if matches!(path, "/input.html" | "/input-fail.html") {
+            if matches!(path, "/input.html" | "/input-fail.html" | "/before.html") {
                 use rarog_platform::{PlatformInputEvent::Text, TextInputEvent};
                 let commit = |text: &str| Text(TextInputEvent::Commit { text: text.into() });
                 let back = super::keyboard_press("Backspace", false).unwrap();
@@ -1819,7 +1845,72 @@ mod tests {
                     .unwrap();
                 view.render(viewport).unwrap();
                 assert!(load.script_runtime.as_ref().unwrap().has_live_document());
-                if path == "/input-fail.html" {
+                if path == "/before.html" {
+                    let tab = super::keyboard_press("Tab", false).unwrap();
+                    let select = super::keyboard_press("ArrowLeft", true).unwrap();
+                    let send =
+                        |view: &mut rarog_engine::View,
+                         load: &mut DocumentLoad<'_>,
+                         event: &rarog_platform::PlatformInputEvent| {
+                            load.handle_input(view, event).unwrap();
+                            view.render(viewport).unwrap().framebuffer.to_rgba8()
+                        };
+                    let delete = super::keyboard_press("Delete", false).unwrap();
+                    send(&mut view, load, &delete);
+                    let selected = send(&mut view, load, &select);
+                    for (event, title) in [
+                        (&commit(&"x".repeat(1025)), "Catalog & Books"),
+                        (&commit("\r\n"), "Catalog & Books"),
+                        (&commit("! "), "1 before A"),
+                        (&back, "2 before A"),
+                        (&delete, "3 before A"),
+                    ] {
+                        assert!(send(&mut view, load, event) == selected);
+                        assert_eq!(view.document_title().as_deref(), Some(title));
+                        assert_eq!(view.focused_form_text_value(), Some("A"));
+                    }
+                    send(&mut view, load, &tab);
+                    assert_eq!(view.focused_form_text_value(), None);
+                    assert_eq!(view.document_title().as_deref(), Some("3 before A"));
+                    send(&mut view, load, &tab);
+                    send(&mut view, load, &select);
+                    send(&mut view, load, &commit("! "));
+                    send(&mut view, load, &commit("Я\r\n😀"));
+                    assert_eq!(view.focused_form_text_value(), Some("Я😀"));
+                    assert_eq!(
+                        view.document_title().as_deref(),
+                        Some("1 insertText Я😀 Я😀")
+                    );
+                    send(&mut view, load, &back);
+                    assert_eq!(view.focused_form_text_value(), Some("Я"));
+                    assert_eq!(
+                        view.document_title().as_deref(),
+                        Some("2 deleteContentBackward null Я")
+                    );
+                    send(&mut view, load, &commit("e\u{301}"));
+                    send(
+                        &mut view,
+                        load,
+                        &super::keyboard_press("ArrowLeft", false).unwrap(),
+                    );
+                    send(&mut view, load, &delete);
+                    assert_eq!(view.focused_form_text_value(), Some("Я"));
+                    assert_eq!(
+                        view.document_title().as_deref(),
+                        Some("4 deleteContentForward null Я")
+                    );
+                    let error = load.handle_input(&mut view, &commit("fail")).unwrap_err();
+                    assert_eq!(
+                        error.kind(),
+                        rarog_engine::NavigationErrorKind::DocumentScriptFailed
+                    );
+                    assert_eq!(view.focused_form_text_value(), Some("Я"));
+                    assert_eq!(
+                        view.document_title().as_deref(),
+                        Some("4 deleteContentForward null Я")
+                    );
+                    assert!(!load.script_runtime.as_ref().unwrap().has_live_document());
+                } else if path == "/input-fail.html" {
                     for event in [
                         Text(TextInputEvent::CompositionStart),
                         Text(TextInputEvent::CompositionEnd {
@@ -1872,8 +1963,9 @@ mod tests {
                     let tab = super::keyboard_press("Tab", false).unwrap();
                     let previous = super::keyboard_press("Tab", true).unwrap();
                     for (event, title) in [
-                        (&tab, "Live text"),
-                        (&previous, "Live text"),
+                        (&commit("A1"), "Live text — digits blocked"),
+                        (&tab, "Live text — digits blocked"),
+                        (&previous, "Live text — digits blocked"),
                         (&commit("Мир"), "Live text — Мир"),
                         (&tab, "Change 1 — Мир"),
                         (&previous, "Change 1 — Мир"),
@@ -2012,7 +2104,7 @@ mod tests {
             assert_eq!(has_color(&frame, [255, 0, 0, 255]), !ran && !blue, "{path}");
         }
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 37);
+        assert_eq!(requests.len(), 40);
         for request in requests.iter().skip(4).step_by(3) {
             let request = request.to_ascii_lowercase();
             assert!(!request.contains("\r\ncookie:"));

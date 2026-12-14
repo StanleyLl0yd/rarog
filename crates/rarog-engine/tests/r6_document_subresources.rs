@@ -1110,6 +1110,41 @@ fn arrow_keys_and_backspace_edit_graphemes_in_the_frame_and_get_query() {
 }
 
 #[test]
+fn forward_delete_respects_graphemes_selection_and_composition() {
+    use FormInputOutcome::{CaretMoved, Ignored, SelectionChanged, ValueChanged};
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(
+        &mut view,
+        &format!("{EDITABLE_FORM_STYLE}<form><input name=q value='Я👩🏽‍💻e\u{301}'></form>"),
+    );
+    assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
+    let press = |view: &mut View, key, shift| {
+        let mut event = named_key(key);
+        event.modifiers.shift = shift;
+        view.handle_form_input(&PlatformInputEvent::Keyboard(event))
+            .unwrap()
+    };
+    assert_eq!(press(&mut view, "Delete", false), Ignored);
+    assert_eq!(press(&mut view, "ArrowLeft", false), CaretMoved);
+    assert_eq!(press(&mut view, "ArrowLeft", false), CaretMoved);
+    view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::CompositionStart))
+        .unwrap();
+    assert_eq!(press(&mut view, "Delete", false), Ignored);
+    view.handle_form_input(&PlatformInputEvent::Text(TextInputEvent::CompositionEnd {
+        text: String::new(),
+    }))
+    .unwrap();
+    assert_eq!(press(&mut view, "Delete", true), Ignored);
+    assert_eq!(press(&mut view, "Delete", false), ValueChanged);
+    assert_eq!(view.focused_form_text_value(), Some("Яe\u{301}"));
+    assert_eq!(press(&mut view, "ArrowLeft", true), SelectionChanged);
+    assert_eq!(press(&mut view, "Delete", false), ValueChanged);
+    assert_eq!(view.focused_form_text_value(), Some("e\u{301}"));
+    assert_eq!(press(&mut view, "Delete", false), ValueChanged);
+    assert_eq!(view.focused_form_text_value(), Some(""));
+}
+
+#[test]
 fn highlighted_graphemes_are_replaced_or_deleted_before_submission() {
     use FormInputOutcome::{CaretMoved, SelectionChanged, ValueChanged};
 

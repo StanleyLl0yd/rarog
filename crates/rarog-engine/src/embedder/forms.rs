@@ -12,6 +12,7 @@ use rarog_platform::{
     KeyState, KeyValue, PlatformInputEvent, PointerAction, PointerButton, PointerButtons,
     PointerInputEvent, PointerKind, TextInputEvent,
 };
+use rarog_script::TextEdit;
 use rarog_types::Point;
 use rarog_url::WebUrl;
 use std::ops::Range;
@@ -188,8 +189,8 @@ impl View {
         let was_dragging = form_dragging(self);
         let pointer_down = matches!(event, PlatformInputEvent::Pointer(pointer) if pointer.action == PointerAction::Down);
         let had_text_focus = pointer_down && self.focused_form_input().is_some();
-        let outcome = self.handle_form_input(event)?;
         if let PlatformInputEvent::Pointer(pointer) = event {
+            self.handle_form_input(event)?;
             if had_text_focus && self.focused_form_input().is_none() {
                 self.cancel_pointer_activation();
                 self.dispatch_blur_change(runtime)?;
@@ -201,13 +202,7 @@ impl View {
             }
             return self.handle_activation_pointer(pointer, runtime);
         }
-        if outcome == FormInputOutcome::ValueChanged {
-            if let (Some(runtime), Some(input)) = (runtime, self.focused_form_input()) {
-                let value = input.value.clone();
-                self.dispatch_control_event(input.node, runtime, ControlEvent::Input(&value))?;
-            }
-        }
-        Ok(match outcome {
+        Ok(match self.edit_form_input(event, runtime)? {
             FormInputOutcome::Submission(navigation) => Some(navigation),
             _ => None,
         })
@@ -226,6 +221,15 @@ impl View {
             }
             return Ok(outcome);
         }
+        self.edit_form_input(event, None)
+    }
+
+    fn edit_form_input(
+        &mut self,
+        event: &PlatformInputEvent,
+        runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
+    ) -> Result<FormInputOutcome, NavigationError> {
+        use FormInputOutcome as Outcome;
         let Some(input) = self.focused_form_input() else {
             return Ok(Outcome::Ignored);
         };
@@ -240,6 +244,24 @@ impl View {
                 let KeyValue::Named(name) = &key.key else {
                     return Ok(Outcome::Ignored);
                 };
+                if matches!(name.as_str(), "Backspace" | "Delete") && !key.modifiers.shift {
+                    let mut range = input.selection();
+                    let edit = if name == "Backspace" {
+                        if range.is_empty() {
+                            range.start = input.previous_grapheme().unwrap_or(input.caret);
+                        }
+                        TextEdit::DeleteBackward
+                    } else {
+                        if range.is_empty() {
+                            range.end = input.next_grapheme().unwrap_or(input.caret);
+                        }
+                        TextEdit::DeleteForward
+                    };
+                    if range.is_empty() {
+                        return Ok(Outcome::Ignored);
+                    }
+                    return self.replace_form_text(input.node, range, edit, runtime);
+                }
                 if name == "Enter" && !key.repeat && !key.modifiers.shift {
                     let url = self.implicit_form_target(input.node, &input.value);
                     return Ok(self
@@ -252,16 +274,26 @@ impl View {
                         input.apply_edit_key(name, key.modifiers.shift)
                     })
             }
+            PlatformInputEvent::Text(TextInputEvent::Commit { text }) => {
+                let Some(text) = sanitize_text_input(text) else {
+                    return Ok(Outcome::TextLimitExceeded);
+                };
+                if text.is_empty() {
+                    return Ok(Outcome::Ignored);
+                }
+                let range = input.selection();
+                if input.value.len() - range.len() + text.len() > MAX_FORM_TEXT_BYTES {
+                    return Ok(Outcome::TextLimitExceeded);
+                }
+                return self.replace_form_text(input.node, range, TextEdit::Insert(&text), runtime);
+            }
             PlatformInputEvent::Text(event) => self
                 .form_text_input
                 .as_mut()
                 .map_or(Outcome::Ignored, |input| input.apply_text_event(event)),
             _ => Outcome::Ignored,
         };
-        if matches!(
-            outcome,
-            Outcome::ValueChanged | Outcome::CaretMoved | Outcome::SelectionChanged
-        ) {
+        if matches!(outcome, Outcome::CaretMoved | Outcome::SelectionChanged) {
             if let Some(input) = &mut self.form_text_input {
                 input.drag = None;
                 input.pointer_view_offset = None;
@@ -269,6 +301,53 @@ impl View {
             self.request_frame(FrameCause::SceneChange);
         }
         Ok(outcome)
+    }
+
+    fn replace_form_text(
+        &mut self,
+        node: NodeId,
+        range: Range<usize>,
+        edit: TextEdit<'_>,
+        mut runtime: Option<&mut dyn rarog_script::DocumentScriptRuntime>,
+    ) -> Result<FormInputOutcome, NavigationError> {
+        if let Some(script) = runtime.as_mut() {
+            if self.dispatch_control_event(node, *script, ControlEvent::BeforeInput(edit))? {
+                return Ok(FormInputOutcome::Ignored);
+            }
+        }
+        // Handlers can invalidate layout but cannot mutate the live value or selection.
+        let Some(input) = self
+            .form_text_input
+            .as_mut()
+            .filter(|input| input.node == node && input.focused)
+        else {
+            return Ok(FormInputOutcome::Ignored);
+        };
+        let start = range.start;
+        let data = match edit {
+            TextEdit::Insert(text) => text,
+            TextEdit::DeleteBackward | TextEdit::DeleteForward => "",
+        };
+        input.value.replace_range(range, data);
+        // A replacement may join clusters on either side of the edit.
+        input.caret = match edit {
+            TextEdit::Insert(text) => grapheme_offsets(&input.value)
+                .find(|&offset| offset >= start + text.len())
+                .unwrap_or(input.value.len()),
+            TextEdit::DeleteBackward | TextEdit::DeleteForward => grapheme_offsets(&input.value)
+                .take_while(|&offset| offset <= start)
+                .last()
+                .unwrap_or(0),
+        };
+        input.anchor = input.caret;
+        input.drag = None;
+        input.pointer_view_offset = None;
+        let value = runtime.as_ref().map(|_| input.value.clone());
+        self.request_frame(FrameCause::SceneChange);
+        if let (Some(script), Some(value)) = (runtime, value) {
+            self.dispatch_control_event(node, script, ControlEvent::Input(&value))?;
+        }
+        Ok(FormInputOutcome::ValueChanged)
     }
 
     fn handle_form_pointer(&mut self, event: &PointerInputEvent) -> FormInputOutcome {
@@ -675,6 +754,10 @@ impl FormTextInput {
         self.anchor.min(self.caret)..self.anchor.max(self.caret)
     }
 
+    fn next_grapheme(&self) -> Option<usize> {
+        grapheme_offsets(&self.value).find(|&offset| offset > self.caret)
+    }
+
     fn previous_grapheme(&self) -> Option<usize> {
         grapheme_offsets(&self.value)
             .take_while(|&offset| offset < self.caret)
@@ -698,7 +781,7 @@ impl FormTextInput {
                 let next = if name == "ArrowLeft" {
                     self.previous_grapheme()
                 } else {
-                    grapheme_offsets(&self.value).find(|&offset| offset > self.caret)
+                    self.next_grapheme()
                 };
                 let Some(next) = next else {
                     return Outcome::Ignored;
@@ -710,25 +793,6 @@ impl FormTextInput {
                     self.anchor = next;
                     Outcome::CaretMoved
                 }
-            }
-            "Backspace" if !extend_selection => {
-                let removed = if selection.is_empty() {
-                    let Some(start) = self.previous_grapheme() else {
-                        return Outcome::Ignored;
-                    };
-                    start..self.caret
-                } else {
-                    selection
-                };
-                let start = removed.start;
-                self.value.replace_range(removed, "");
-                // Deletion can join the clusters on either side of the removed text.
-                self.caret = grapheme_offsets(&self.value)
-                    .take_while(|&offset| offset <= start)
-                    .last()
-                    .unwrap_or(0);
-                self.anchor = self.caret;
-                Outcome::ValueChanged
             }
             _ => Outcome::Ignored,
         }
@@ -742,26 +806,7 @@ impl FormTextInput {
                 self.drag = None;
             }
             TextInputEvent::CompositionEnd { .. } => self.composing = false,
-            TextInputEvent::Commit { text } => {
-                let Some(text) = sanitize_text_input(text) else {
-                    return Outcome::TextLimitExceeded;
-                };
-                let selection = self.selection();
-                if self.value.len() - selection.len() + text.len() > MAX_FORM_TEXT_BYTES {
-                    return Outcome::TextLimitExceeded;
-                }
-                if !text.is_empty() {
-                    let inserted_end = selection.start + text.len();
-                    self.value.replace_range(selection, &text);
-                    // Inserted text can join the following cluster.
-                    self.caret = grapheme_offsets(&self.value)
-                        .find(|&offset| offset >= inserted_end)
-                        .unwrap_or(self.value.len());
-                    self.anchor = self.caret;
-                    return Outcome::ValueChanged;
-                }
-            }
-            TextInputEvent::CompositionUpdate { .. } => {}
+            TextInputEvent::Commit { .. } | TextInputEvent::CompositionUpdate { .. } => {}
         }
         Outcome::Ignored
     }

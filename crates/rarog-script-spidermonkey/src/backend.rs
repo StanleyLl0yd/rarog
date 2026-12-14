@@ -694,6 +694,36 @@ mod tests {
         );
         assert!(runtime.realms.is_empty());
 
+        let block_once = ScriptSource::new(
+            r#"
+            const field = document.getElementById("q");
+            field.addEventListener("beforeinput", e => {
+                document.title = e.target.value + ":" + e.data;
+                e.preventDefault();
+            }, {once: true});
+        "#,
+        );
+        runtime
+            .evaluate_with_text_targets(block_once, None, "", &fields)
+            .unwrap();
+        let guard = runtime.active_document().unwrap();
+        assert!(
+            runtime
+                .dispatch_before_input(editing, 0, rarog_script::TextEdit::DeleteForward)
+                .is_err()
+        );
+        assert!(
+            runtime
+                .dispatch_before_input(guard, 0, rarog_script::TextEdit::Insert(&"Я".repeat(513)))
+                .is_err()
+        );
+        let blocked = runtime
+            .dispatch_before_input(guard, 0, rarog_script::TextEdit::Insert(literal))
+            .unwrap();
+        assert!(blocked.default_prevented);
+        assert_eq!(blocked.edits.document.title, Some(format!("A:{literal}")));
+        assert!(runtime.realms.is_empty());
+
         let spin_click = ScriptSource::new(
             "document.getElementById('go').addEventListener('click', () => { while(true) {} })",
         );
