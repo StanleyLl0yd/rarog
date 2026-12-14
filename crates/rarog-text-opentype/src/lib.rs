@@ -1,6 +1,7 @@
 use harfrust::{
-    BufferClusterLevel, Direction, Feature, FontRef, Language, ShapeOptions, ShaperData,
-    ShaperInstance, Tag, UnicodeBuffer, Variation, script,
+    Buffer, ClusterLevel, Direction, Feature, Font, Language, Script, ShapeOptions, ShaperFont,
+    Tag,
+    font::{Blob, Variation},
 };
 use rarog_layout::{
     FixedTextShaper, FontFace, FontFaceId, GlyphId, GlyphOffset, OpenTypeTag, PositionedGlyph,
@@ -57,6 +58,7 @@ pub enum OpenTypeShapingError {
     InvalidVariationValue(OpenTypeTag),
     InvalidClusterBoundary(u32),
     InvalidScale(f32),
+    ShapingFailed,
 }
 
 impl fmt::Display for OpenTypeShapingError {
@@ -101,6 +103,7 @@ impl fmt::Display for OpenTypeShapingError {
                 formatter,
                 "shaper returned non-character cluster boundary {cluster}"
             ),
+            Self::ShapingFailed => formatter.write_str("OpenType shaping failed"),
             Self::InvalidScale(size) => {
                 write!(
                     formatter,
@@ -114,10 +117,9 @@ impl fmt::Display for OpenTypeShapingError {
 impl std::error::Error for OpenTypeShapingError {}
 
 struct RegisteredFont {
-    data: Arc<[u8]>,
-    face_index: u32,
-    size_px: f32,
-    shaper_data: ShaperData,
+    font: Font,
+    bytes: u64,
+    scale: i32,
 }
 
 #[derive(Default)]
@@ -165,7 +167,7 @@ impl OpenTypeShapingBackend {
         if !size_px.is_finite() || size_px <= 0.0 {
             return Err(OpenTypeShapingError::InvalidFontSize(size_px));
         }
-        scale_for_size(size_px)?;
+        let scale = scale_for_size(size_px)?;
         if data.is_empty() {
             return Err(OpenTypeShapingError::EmptyFontData);
         }
@@ -202,18 +204,9 @@ impl OpenTypeShapingBackend {
             });
         }
 
-        let font = FontRef::from_index(data.as_ref(), face_index)
-            .map_err(|_| OpenTypeShapingError::InvalidFont { face_index })?;
-        let shaper_data = ShaperData::new(&font);
-        self.faces.insert(
-            id,
-            RegisteredFont {
-                data,
-                face_index,
-                size_px,
-                shaper_data,
-            },
-        );
+        let font = Font::new(Blob::Shared(Arc::new(data)), face_index)
+            .ok_or(OpenTypeShapingError::InvalidFont { face_index })?;
+        self.faces.insert(id, RegisteredFont { font, bytes, scale });
         self.total_bytes = total_bytes;
         Ok(())
     }
@@ -222,8 +215,7 @@ impl OpenTypeShapingBackend {
         let Some(removed) = self.faces.remove(&id) else {
             return false;
         };
-        let bytes = u64::try_from(removed.data.len()).unwrap_or(self.total_bytes);
-        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        self.total_bytes -= removed.bytes;
         true
     }
 
@@ -253,24 +245,15 @@ impl OpenTypeShapingBackend {
         }
 
         let run_text = &text[start_byte..end_byte];
-        let font =
-            FontRef::from_index(registered.data.as_ref(), registered.face_index).map_err(|_| {
-                OpenTypeShapingError::InvalidFont {
-                    face_index: registered.face_index,
-                }
-            })?;
-
-        let mut buffer = UnicodeBuffer::new();
+        let mut buffer = Buffer::new();
         buffer.push_str(run_text);
-        buffer.set_cluster_level(BufferClusterLevel::MonotoneGraphemes);
+        buffer.set_cluster_level(ClusterLevel::MonotoneGraphemes);
         buffer.set_direction(match request.run.direction() {
             TextDirection::Ltr => Direction::LeftToRight,
             TextDirection::Rtl => Direction::RightToLeft,
         });
-        buffer.set_script(script_for_request(request.script));
-        if let Some(language) = Language::new(request.language.as_str()) {
-            buffer.set_language(language);
-        }
+        buffer.set_script(Some(script_for_request(request.script)));
+        buffer.set_language(Language::new(request.language.as_str()));
 
         let features = request
             .features
@@ -287,20 +270,26 @@ impl OpenTypeShapingBackend {
                 value: variation.value,
             });
         }
-        let instance = ShaperInstance::from_variations(&font, variations);
-        let shaper = registered
-            .shaper_data
-            .shaper(&font)
-            .instance(Some(&instance))
-            .build();
-        let scale = scale_for_size(registered.size_px)?;
-        let glyph_buffer = shaper.shape(
-            buffer,
-            ShapeOptions::new().scale(Some(scale)).features(&features),
-        );
-
-        let infos = glyph_buffer.glyph_infos();
-        let positions = glyph_buffer.glyph_positions();
+        let instance = (!variations.is_empty()).then(|| {
+            registered
+                .font
+                .instance_builder()
+                .variations(variations)
+                .build()
+        });
+        let shaper = ShaperFont::new(instance.as_ref().unwrap_or(&registered.font))
+            .with_scale(registered.scale);
+        harfrust::shape(
+            &shaper,
+            &mut buffer,
+            ShapeOptions::new().features(&features),
+        )
+        .map_err(|_| OpenTypeShapingError::ShapingFailed)?;
+        if !buffer.allocation_successful() {
+            return Err(OpenTypeShapingError::ShapingFailed);
+        }
+        let infos = buffer.glyph_infos();
+        let positions = buffer.glyph_positions();
         let cluster_starts = cluster_starts(infos, run_text.len())?;
         let local_scalar_boundaries = scalar_byte_boundaries(run_text);
         let mut glyphs = Vec::with_capacity(infos.len());
@@ -354,15 +343,15 @@ fn tag(value: OpenTypeTag) -> Tag {
 
 fn script_for_request(value: ShapingScript) -> harfrust::Script {
     match value {
-        ShapingScript::Common => script::COMMON,
-        ShapingScript::Latin => script::LATIN,
-        ShapingScript::Cyrillic => script::CYRILLIC,
-        ShapingScript::Hebrew => script::HEBREW,
-        ShapingScript::Arabic => script::ARABIC,
-        ShapingScript::Han => script::HAN,
+        ShapingScript::Common => Script::COMMON,
+        ShapingScript::Latin => Script::LATIN,
+        ShapingScript::Cyrillic => Script::CYRILLIC,
+        ShapingScript::Hebrew => Script::HEBREW,
+        ShapingScript::Arabic => Script::ARABIC,
+        ShapingScript::Han => Script::HAN,
         ShapingScript::Emoji => harfrust::Script::from_iso15924_tag(Tag::from_be_bytes(*b"Zsye"))
-            .unwrap_or(script::COMMON),
-        ShapingScript::Unknown => script::UNKNOWN,
+            .unwrap_or(Script::COMMON),
+        ShapingScript::Unknown => Script::UNKNOWN,
     }
 }
 

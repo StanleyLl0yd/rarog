@@ -57,13 +57,13 @@ R2 pins package `weedle2` 5.0.0 (imported as `weedle`) behind `rarog-webidl::Sta
 
 The CLI network renderer confines `ureq` with Rustls and platform certificate verification to its Host transport adapter. The Rustls feature in 3.6 uses AWS-LC by default. Building the native provider from source may require CMake and a C compiler. It uses `png` for bounded static PNG decoding. The engine receives existing Fetch and image resource types.
 
-### `harfrust` 0.13.3
+### `harfrust` 0.16.2
 
 R1 uses `harfrust` in `rarog-text-opentype` behind the Rarog-owned shaping interfaces. Font fallback, source ranges, bidi state, shaping requests and fragment identity remain engine-owned; the adapter consumes registered OpenType bytes and returns Rarog-owned shaped glyph data.
 
-### `skrifa` 0.46.2 and `zeno` 0.3.3
+### `skrifa` 0.50.0 and `zeno` 0.3.3
 
-`rarog-paint` uses `skrifa` to read bundled OpenType character maps, metrics and outlines and `zeno` to generate grayscale coverage masks for document text and edited form values. The adapters keep font and rasterizer types private. The bundled regular and bold DejaVu Sans Mono and DejaVu Sans faces come from Debian packages `fonts-dejavu-mono` and `fonts-dejavu-core` at `2.37-8`. See the [DejaVu font license](../crates/rarog-paint/assets/LICENSE-DejaVu.txt).
+`rarog-paint` uses `skrifa` to read bundled OpenType character maps, metrics and outlines and `zeno` to generate grayscale coverage masks for document text and edited form values. Single-line controls use the regular Sans fallback when the monospace face lacks a glyph. Painting, selection and hit testing share the selected glyph’s advance. The adapters keep font and rasterizer types private. The bundled regular and bold DejaVu Sans Mono and DejaVu Sans faces come from Debian packages `fonts-dejavu-mono` and `fonts-dejavu-core` at `2.37-8`. See the [DejaVu font license](../crates/rarog-paint/assets/LICENSE-DejaVu.txt).
 
 ### `mozjs` 0.21.6
 

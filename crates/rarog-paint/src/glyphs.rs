@@ -23,6 +23,17 @@ const FONT_DATA: [&[u8]; 4] = [
     include_bytes!("../assets/DejaVuSans-Bold.ttf"),
 ];
 
+pub(super) fn is_shaping_control(character: char) -> bool {
+    matches!(character, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+pub(super) fn bundled_fonts(first_face: usize) -> Option<[FontRef<'static>; 2]> {
+    Some([
+        FontRef::new(FONT_DATA[first_face]).ok()?,
+        FontRef::new(FONT_DATA[first_face + 1]).ok()?,
+    ])
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Glyph {
     face: FontFaceId,
@@ -91,12 +102,7 @@ impl DocumentShaper {
             let cluster = characters[range.start..range.end]
                 .iter()
                 .copied()
-                .filter(|&character| {
-                    !matches!(
-                        character,
-                        '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
-                    )
-                });
+                .filter(|&character| !is_shaping_control(character));
             let face = charmaps
                 .iter()
                 .position(|charmap| {
@@ -164,10 +170,7 @@ impl GlyphRun {
         } else {
             0
         };
-        let fonts = [
-            FontRef::new(FONT_DATA[first_face]).ok()?,
-            FontRef::new(FONT_DATA[first_face + 1]).ok()?,
-        ];
+        let fonts = bundled_fonts(first_face)?;
         // The shared data contains immutable bundled fonts and no document state.
         static SHAPER: OnceLock<Option<DocumentShaper>> = OnceLock::new();
         let shaped = SHAPER
@@ -269,10 +272,7 @@ impl GlyphRun {
         mut visit: impl FnMut(u32, u32, usize, &[u8]) -> bool,
     ) -> bool {
         let first_face = self.first_face;
-        let (Ok(primary), Ok(fallback)) = (
-            FontRef::new(FONT_DATA[first_face]),
-            FontRef::new(FONT_DATA[first_face + 1]),
-        ) else {
+        let Some(fonts) = bundled_fonts(first_face) else {
             return false;
         };
         let scale_x = destination.size.width / self.layout_width;
@@ -280,7 +280,6 @@ impl GlyphRun {
         let outline_x = scale_x * self.horizontal_scale / scale_y;
         let size = Size::new(self.font_size * scale_y);
         let location = LocationRef::default();
-        let fonts = [primary, fallback];
         let outlines = fonts.each_ref().map(|font| font.outline_glyphs());
         let metrics = fonts
             .each_ref()
