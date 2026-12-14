@@ -11,7 +11,6 @@ const LINE_HEIGHT: i32 = 17;
 const MAX_BITMAP_WIDTH: i32 = 2048;
 const MAX_TEXT_SCALARS: usize = 1024;
 const SELECTION_BACKGROUND: Color = Color::rgb(35, 89, 158);
-const FONT: &[u8] = include_bytes!("../assets/DejaVuSansMono.ttf");
 
 /// UTF-8 byte offsets with the caret marking the active end of the range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,9 +19,15 @@ pub struct ControlTextSelection {
     pub caret: usize,
 }
 
-/// Rasterizes the single-line control value with a bundled fallback font.
+/// Rasterizes the single-line control value with the regular document fonts.
 pub struct ControlTextRasterizer {
-    font: FontRef<'static>,
+    fonts: [FontRef<'static>; 2],
+}
+
+struct ControlGlyph {
+    byte_end: usize,
+    outline: Option<(usize, GlyphId)>,
+    advance: f32,
 }
 
 struct ControlTextLine {
@@ -34,8 +39,8 @@ struct ControlTextLine {
 
 impl ControlTextRasterizer {
     pub fn new() -> Result<Self, &'static str> {
-        let font = FontRef::new(FONT).map_err(|_| "invalid OpenType data")?;
-        Ok(Self { font })
+        let fonts = super::glyphs::bundled_fonts(0).ok_or("invalid OpenType data")?;
+        Ok(Self { fonts })
     }
 
     pub fn rasterize(
@@ -116,27 +121,33 @@ impl ControlTextRasterizer {
         };
         let size = Size::new(FONT_SIZE);
         let location = LocationRef::default();
-        let metrics = self.font.glyph_metrics(size, location);
-        let baseline =
-            self.font.metrics(size, location).ascent.round() - ((LINE_HEIGHT - height) / 2) as f32;
+        let metrics = self
+            .fonts
+            .each_ref()
+            .map(|font| font.glyph_metrics(size, location));
+        let baseline = self.fonts[0].metrics(size, location).ascent.round()
+            - ((LINE_HEIGHT - height) / 2) as f32;
 
-        let outlines = self.font.outline_glyphs();
+        let outlines = self.fonts.each_ref().map(|font| font.outline_glyphs());
         let mut path = ControlTextPath {
             commands: Vec::new(),
             x: 0.0,
             baseline,
         };
         let mut pen = 0.0_f32;
-        for (_, id, advance) in self.glyphs(value) {
+        for glyph in self.glyphs(value) {
+            let Some((face, id)) = glyph.outline else {
+                continue;
+            };
             path.x = pen.round() - offset as f32;
-            pen += advance;
-            let Some(bounds) = metrics.bounds(id) else {
+            pen += glyph.advance;
+            let Some(bounds) = metrics[face].bounds(id) else {
                 continue;
             };
             if path.x + bounds.x_min >= width as f32 || path.x + bounds.x_max <= 0.0 {
                 continue;
             }
-            if let Some(outline) = outlines.get(id) {
+            if let Some(outline) = outlines[face].get(id) {
                 let start = path.commands.len();
                 if outline
                     .draw(DrawSettings::unhinted(size, location), &mut path)
@@ -206,9 +217,9 @@ impl ControlTextRasterizer {
         let x = x.clamp(0.0, line.width as f32) + line.offset as f32;
         let mut advance = 0.0_f32;
         std::iter::once((0, 0.0))
-            .chain(self.glyphs(value).map(|(byte_end, _, step)| {
-                advance += step;
-                (byte_end, advance.ceil())
+            .chain(self.glyphs(value).map(|glyph| {
+                advance += glyph.advance;
+                (glyph.byte_end, advance.ceil())
             }))
             .filter(|(byte, _)| boundaries.binary_search(byte).is_ok())
             .min_by(|(_, a), (_, b)| (x - a).abs().total_cmp(&(x - b).abs()))
@@ -230,12 +241,12 @@ impl ControlTextRasterizer {
         let mut caret_advance = 0.0_f32;
         let mut anchor_advance = 0.0_f32;
         let (anchor, caret) = selection.map_or((0, 0), |range| (range.anchor, range.caret));
-        for (byte_end, _, advance) in self.glyphs(value) {
-            line_advance += advance;
-            if byte_end <= caret {
+        for glyph in self.glyphs(value) {
+            line_advance += glyph.advance;
+            if glyph.byte_end <= caret {
                 caret_advance = line_advance;
             }
-            if byte_end <= anchor {
+            if glyph.byte_end <= anchor {
                 anchor_advance = line_advance;
             }
         }
@@ -255,18 +266,36 @@ impl ControlTextRasterizer {
         })
     }
 
-    fn glyphs<'a>(&'a self, value: &'a str) -> impl Iterator<Item = (usize, GlyphId, f32)> + 'a {
+    fn glyphs<'a>(&'a self, value: &'a str) -> impl Iterator<Item = ControlGlyph> + 'a {
         let metrics = self
-            .font
-            .glyph_metrics(Size::new(FONT_SIZE), LocationRef::default());
-        let charmap = self.font.charmap();
+            .fonts
+            .each_ref()
+            .map(|font| font.glyph_metrics(Size::new(FONT_SIZE), LocationRef::default()));
+        let charmaps = self.fonts.each_ref().map(|font| font.charmap());
         value
             .char_indices()
             .take(MAX_TEXT_SCALARS)
             .map(move |(index, character)| {
-                let id = charmap.map(character).unwrap_or(GlyphId::NOTDEF);
-                let advance = metrics.advance_width(id).unwrap_or_default();
-                (index + character.len_utf8(), id, advance)
+                let byte_end = index + character.len_utf8();
+                // Preserve UTF-8 caret boundaries without adding a missing-glyph cell.
+                if super::glyphs::is_shaping_control(character) {
+                    return ControlGlyph {
+                        byte_end,
+                        outline: None,
+                        advance: 0.0,
+                    };
+                }
+                let (face, id) = charmaps
+                    .iter()
+                    .enumerate()
+                    .find_map(|(face, map)| map.map(character).map(|id| (face, id)))
+                    .unwrap_or((0, GlyphId::NOTDEF));
+                let advance = metrics[face].advance_width(id).unwrap_or_default();
+                ControlGlyph {
+                    byte_end,
+                    outline: Some((face, id)),
+                    advance,
+                }
             })
     }
 }
@@ -313,6 +342,45 @@ impl OutlinePen for ControlTextPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_ink_and_caret_share_the_same_metrics() {
+        let rasterizer = ControlTextRasterizer::new().unwrap();
+        let content = Rect::new(0.0, 0.0, 96.0, 17.0);
+        let draw = |text: &str| {
+            rasterizer
+                .rasterize(content, Color::BLACK, text, false)
+                .unwrap()
+                .unwrap()
+                .0
+        };
+        // The bundled monospace face lacks Cyrillic Omega and the smiling face.
+        let missing = draw("\u{10ffff}");
+        assert_eq!(draw("A😀\u{fe0f}Я"), draw("A😀Я"));
+        for symbol in ["Ѡ", "😀", "😀\u{fe0f}"] {
+            let glyph = draw(symbol);
+            assert!(glyph.pixels().iter().any(|pixel| pixel.a != 0));
+            assert_ne!(glyph, missing);
+            let prefix = format!("A{symbol}");
+            let value = format!("{prefix}Я");
+            let boundaries = [0, 1, prefix.len(), value.len()];
+            let caret = draw(&prefix).width();
+            assert_eq!(
+                rasterizer.caret_at_x(96.0, &value, None, None, &boundaries, caret as f32),
+                Some((prefix.len(), 0))
+            );
+            let selection = ControlTextSelection {
+                anchor: 1,
+                caret: prefix.len(),
+            };
+            let (image, _) = rasterizer
+                .rasterize_with_selection(content, Color::BLACK, &value, Some(selection))
+                .unwrap()
+                .unwrap();
+            assert_eq!(image.pixel(caret - 1, 0), Some(SELECTION_BACKGROUND));
+            assert_eq!(image.pixel(caret, 0).unwrap().a, 0);
+        }
+    }
 
     #[test]
     fn glyphs_differ_and_overflow_keeps_the_caret_inside_the_control() {

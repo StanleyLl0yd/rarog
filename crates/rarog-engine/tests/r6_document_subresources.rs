@@ -983,6 +983,30 @@ fn named_key(name: &str) -> KeyboardInputEvent {
 }
 
 #[test]
+fn fallback_text_keeps_its_grapheme_and_repaints_after_deletion() {
+    let field = |value: &str| {
+        let mut view = new_view(ResourceBudget::default());
+        commit_fixture(
+            &mut view,
+            &format!("{EDITABLE_FORM_STYLE}<form><input name=q value='{value}'></form>"),
+        );
+        assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
+        view
+    };
+    let frame = |view: &mut View| view.render(VIEWPORT).unwrap().framebuffer.stable_hash64();
+    let mut view = field("AѠЯ😀\u{fe0f}");
+    assert_eq!(frame(&mut view), frame(&mut field("AѠЯ😀")));
+    assert_ne!(frame(&mut view), frame(&mut field("AѠЯ\u{10ffff}")));
+    assert_eq!(
+        view.handle_form_input(&PlatformInputEvent::Keyboard(named_key("Backspace")))
+            .unwrap(),
+        FormInputOutcome::ValueChanged
+    );
+    assert_eq!(view.focused_form_text_value(), Some("AѠЯ"));
+    assert_eq!(frame(&mut view), frame(&mut field("AѠЯ")));
+}
+
+#[test]
 fn arrow_keys_and_backspace_edit_graphemes_in_the_frame_and_get_query() {
     use FormInputOutcome::{CaretMoved, Ignored, ValueChanged};
 

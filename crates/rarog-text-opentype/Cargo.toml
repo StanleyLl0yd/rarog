@@ -6,11 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-harfrust = "0.13.3"
+harfrust = "0.16.2"
 rarog-layout = { path = "../rarog-layout" }
 
 [dev-dependencies]
-font-test-data = "0.9.1"
+font-test-data = "0.10.2"
 
 [lints]
 workspace = true
