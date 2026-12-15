@@ -8,11 +8,11 @@ rust-version.workspace = true
 
 [features]
 default = []
-spidermonkey = ["dep:mozjs"]
+spidermonkey = ["dep:mozjs", "dep:rarog-script"]
 
 [dependencies]
-rarog-script = { path = "../rarog-script" }
-mozjs = { version = "=0.21.6", optional = true }
+rarog-script = { path = "../rarog-script", optional = true }
+mozjs = { version = "=0.29.1", optional = true }
 
 [lints.rust]
 unsafe_code = "allow"

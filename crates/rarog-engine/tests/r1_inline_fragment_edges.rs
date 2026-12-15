@@ -52,7 +52,7 @@ fn fragmented_inline_paints_horizontal_borders_only_at_outer_edges() {
         .command_ids()
         .iter()
         .copied()
-        .zip(output.display_list.commands().iter().copied())
+        .zip(output.display_list.commands().iter().cloned())
         .filter(|(id, command)| {
             id.source == source && matches!(command, DisplayCommand::FillRect { .. })
         })

@@ -5,5 +5,8 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+unicode-bidi = "0.3.18"
+
 [lints]
 workspace = true

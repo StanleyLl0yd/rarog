@@ -1,6 +1,7 @@
 mod identity;
 pub use identity::*;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
@@ -149,14 +150,35 @@ impl WebUrl {
         self.inner.fragment()
     }
 
+    /// Decode the fragment as UTF-8 while retaining literal plus signs.
+    pub fn decoded_fragment(&self) -> Option<Cow<'_, str>> {
+        self.fragment()
+            .map(|fragment| percent_encoding::percent_decode_str(fragment).decode_utf8_lossy())
+    }
+
     pub fn cannot_be_a_base(&self) -> bool {
         self.inner.cannot_be_a_base()
     }
 
     pub fn without_fragment(&self) -> Self {
-        let mut inner = self.inner.clone();
-        inner.set_fragment(None);
-        Self { inner }
+        self.clone().with_fragment(None)
+    }
+
+    pub fn with_fragment(mut self, fragment: Option<&str>) -> Self {
+        self.inner.set_fragment(fragment);
+        self
+    }
+
+    /// Replace the query with UTF-8 application/x-www-form-urlencoded form data.
+    pub fn with_form_query(
+        mut self,
+        entries: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
+    ) -> Self {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(entries)
+            .finish();
+        self.inner.set_query(Some(&query));
+        self
     }
 }
 
@@ -238,6 +260,13 @@ mod tests {
         let error = WebUrl::parse("../relative").unwrap_err();
         assert_eq!(error.kind, UrlErrorKind::RelativeWithoutBase);
         assert!(!error.message.is_empty());
+    }
+
+    #[test]
+    fn fragment_decoding_preserves_plus_and_the_canonical_url() {
+        let url = WebUrl::parse("https://example.test/guide#x+%2B%20%D1%8F%FF%q").unwrap();
+        assert_eq!(url.decoded_fragment().as_deref(), Some("x++ я�%q"));
+        assert_eq!(url.fragment(), Some("x+%2B%20%D1%8F%FF%q"));
     }
 
     #[test]

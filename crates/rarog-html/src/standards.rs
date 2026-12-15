@@ -1,6 +1,6 @@
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
-use html5ever::{Attribute, ExpandedName, QualName, parse_document};
+use html5ever::{Attribute, ExpandedName, QualName, TokenizerResult, parse_document};
 use rarog_dom::{Atom, Document, ElementData, Namespace, NodeKind};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -182,14 +182,13 @@ impl TreeSink for StandardsTreeSink {
         &self,
         name: QualName,
         attributes: Vec<Attribute>,
-        _flags: ElementFlags,
+        flags: ElementFlags,
     ) -> Self::Handle {
-        let is_template = name.ns.as_ref() == HTML_NAMESPACE && name.local.as_ref() == "template";
         let node = AdapterNode::new(AdapterNodeData::Element {
             name,
             attributes: RefCell::new(attributes),
         });
-        if is_template {
+        if flags.template {
             *node.template_contents.borrow_mut() =
                 Some(AdapterNode::new(AdapterNodeData::DocumentFragment));
         }
@@ -296,6 +295,18 @@ pub(crate) struct StandardsParseOutput {
     pub errors: Vec<(u64, String)>,
 }
 
+pub(crate) fn first_encoding_declaration(input: &str) -> Option<String> {
+    let parser = parse_document(StandardsTreeSink::new(), Default::default());
+    parser.input_buffer.push_back(StrTendril::from_slice(input));
+    loop {
+        match parser.tokenizer.feed(&parser.input_buffer) {
+            TokenizerResult::Done => return None,
+            TokenizerResult::EncodingIndicator(label) => return Some(label.to_string()),
+            TokenizerResult::Script(_) => {}
+        }
+    }
+}
+
 pub(crate) fn parse(input: &str) -> StandardsParseOutput {
     let parsed = parse_document(StandardsTreeSink::new(), Default::default())
         .one(StrTendril::from_slice(input));
@@ -325,7 +336,7 @@ fn convert_document(root: &Handle) -> Document {
                     .iter()
                     .map(|attribute| (attribute_name(attribute), attribute.value.to_string()))
                     .collect::<BTreeMap<_, _>>();
-                let element = ElementData::new(namespace(name.ns.as_ref()), name.local.to_string())
+                let element = ElementData::new(namespace(name.ns.as_str()), name.local.to_string())
                     .with_attributes(attributes);
                 let id = document
                     .append_new(parent, NodeKind::Element(element))

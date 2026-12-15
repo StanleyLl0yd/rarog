@@ -39,7 +39,7 @@ ALLOWED_PRODUCTION_PANICS = {
 }
 
 STALE_DOC_PATTERNS = {
-    "r4_in_progress": re.compile(r"R4[^\n]{0,80}(?:in progress|underway)", re.I),
+    "r4_in_progress": re.compile(r"\bR4\b(?:(?!\bR[0-9]).){0,80}\b(?:in progress|underway)\b", re.I),
     "single_process_current": re.compile(r"current single-process", re.I),
     "planned_r4_security": re.compile(r"planned multi-process isolation|sandbox milestones are implemented", re.I),
     "dependency_review_disabled": re.compile(r"Dependency Review remains intentionally disabled", re.I),
@@ -142,7 +142,7 @@ for name, pattern in STALE_DOC_PATTERNS.items():
 
 stale_navigation_adr_references = []
 for path in TRACKED:
-    if path == Path("scripts/post_r4_audit.py"):
+    if path == Path("scripts/repository_audit.py"):
         continue
     if path.suffix.lower() not in {".md", ".rs", ".py", ".toml", ".yml", ".yaml"}:
         continue
@@ -178,7 +178,7 @@ summary = {
     "stale_navigation_adr_references": stale_navigation_adr_references,
 }
 
-print("=== POST-R4 REPOSITORY AUDIT SUMMARY ===")
+print("=== REPOSITORY AUDIT SUMMARY ===")
 print(json.dumps(summary, indent=2, sort_keys=True))
 
 for category in ("unwrap", "expect", "panic", "todo", "unimplemented", "unsafe_block", "unsafe_fn", "allow_attr"):
