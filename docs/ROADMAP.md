@@ -40,7 +40,7 @@ R0 exits with:
 - render observability plus a benchmark harness with no performance claims;
 - `Engine`/`View`, request forwarding, host policy, callbacks and enforced resource budgets;
 - platform-neutral `rarog-platform` plus the Windows-specific `rarog-platform-windows` host seam;
-- Windows-primary CI, Linux portability CI and Rust 1.85 MSRV checks;
+- Windows-primary CI, Linux portability CI and Rust 1.87 MSRV checks;
 - a dedicated automated R0 exit gate.
 
 See `R0-BACKLOG.md` and `R0-EXIT.md` for the completed scope and explicit deferrals.

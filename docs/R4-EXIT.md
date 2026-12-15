@@ -55,7 +55,7 @@ R4 must preserve:
 - Windows-specific launch/sandbox APIs remain behind platform boundaries;
 - all Web-controlled protocol payloads and queues are explicitly bounded;
 - process loss fails closed before recovery;
-- Rust 1.85 MSRV and existing deterministic rendering/security gates remain intact.
+- Rust 1.87 MSRV and existing deterministic rendering/security gates remain intact.
 
 ## Explicit deferrals
 

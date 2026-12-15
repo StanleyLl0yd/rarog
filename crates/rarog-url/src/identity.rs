@@ -9,7 +9,7 @@ static NEXT_OPAQUE_ORIGIN: AtomicU64 = AtomicU64::new(1);
 pub struct OpaqueOriginId(NonZeroU64);
 
 impl OpaqueOriginId {
-    // `AtomicU64::try_update` requires Rust 1.95; the workspace MSRV is 1.85.
+    // `AtomicU64::try_update` requires Rust 1.95, above the workspace MSRV.
     #[allow(deprecated)]
     fn allocate() -> Result<Self, UrlError> {
         let raw = NEXT_OPAQUE_ORIGIN

@@ -104,7 +104,7 @@ The implemented R0–R5 foundation includes:
 - bounded asynchronous image-decode ownership, stable scroll-tree identities and engine-owned frame scheduling;
 - `rarog-platform` plus the Windows-specific `rarog-platform-windows` ownership seam;
 - deterministic DOM/style/layout/fragment/display-list snapshots and framebuffer/signature hashes;
-- Windows-primary CI, Linux portability CI, an explicit Rust 1.85 MSRV check, dedicated SpiderMonkey jobs and immutable action pins;
+- Windows-primary CI, Linux portability CI, an explicit Rust 1.87 MSRV check, dedicated SpiderMonkey jobs and immutable action pins;
 - dedicated automated R0, R1, R2, R3, R4 and R5 exit gates, with the R5 cross-workstream gate running in Windows-primary and Linux-portability CI.
 
 Rarog deliberately does **not** claim general Web compatibility, standards completeness, production security, performance leadership or browser readiness. Those are later milestones with their own measurable exit criteria.

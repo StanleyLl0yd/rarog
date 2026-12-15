@@ -39,7 +39,7 @@ R3 exits with these boundaries intact:
 - the graphics backend remains replaceable behind compositor/platform seams;
 - Web-controlled resource work is bounded;
 - unsupported Grid semantics remain explicit rather than silently approximated;
-- Rust 1.85 MSRV, Windows-primary, Linux portability and SpiderMonkey checks remain required.
+- Rust 1.87 MSRV, Windows-primary, Linux portability and SpiderMonkey checks remain required.
 
 ## Explicit deferrals
 

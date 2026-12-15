@@ -15,7 +15,7 @@ pub enum WindowsGpuError {
     #[cfg(target_os = "windows")]
     CreateSurface(wgpu::CreateSurfaceError),
     #[cfg(target_os = "windows")]
-    Surface(wgpu::SurfaceError),
+    Surface(WindowsSurfaceRecovery),
     #[cfg(target_os = "windows")]
     Compositor(rarog_compositor_wgpu::WgpuCompositorError),
     UnsupportedSurface,
@@ -39,7 +39,7 @@ impl fmt::Display for WindowsGpuError {
                 write!(formatter, "DX12 surface creation failed: {error}")
             }
             #[cfg(target_os = "windows")]
-            Self::Surface(error) => write!(formatter, "DX12 surface acquisition failed: {error}"),
+            Self::Surface(error) => write!(formatter, "DX12 surface acquisition failed: {error:?}"),
             #[cfg(target_os = "windows")]
             Self::Compositor(error) => write!(formatter, "DX12 presentation failed: {error}"),
             Self::UnsupportedSurface => {
@@ -65,14 +65,7 @@ impl WindowsGpuError {
         #[cfg(target_os = "windows")]
         {
             match self {
-                Self::Surface(wgpu::SurfaceError::Timeout) => Some(WindowsSurfaceRecovery::Retry),
-                Self::Surface(wgpu::SurfaceError::Outdated) => {
-                    Some(WindowsSurfaceRecovery::Reconfigure)
-                }
-                Self::Surface(wgpu::SurfaceError::Lost) => Some(WindowsSurfaceRecovery::Recreate),
-                Self::Surface(wgpu::SurfaceError::OutOfMemory | wgpu::SurfaceError::Other) => {
-                    Some(WindowsSurfaceRecovery::Fatal)
-                }
+                Self::Surface(recovery) => Some(*recovery),
                 _ => None,
             }
         }
@@ -97,6 +90,7 @@ pub struct WindowsGpuDevice;
 
 #[cfg(target_os = "windows")]
 pub struct WindowsGpuSurface {
+    queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
     config: Option<wgpu::SurfaceConfiguration>,
     width: u32,
@@ -122,15 +116,14 @@ impl WindowsGpuDevice {
 
     #[cfg(target_os = "windows")]
     pub async fn request() -> Result<Self, WindowsGpuError> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12,
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
+                ..Default::default()
             })
             .await
             .map_err(WindowsGpuError::RequestAdapter)?;
@@ -205,6 +198,7 @@ impl WindowsGpuDevice {
             .create_surface(target)
             .map_err(WindowsGpuError::CreateSurface)?;
         let mut surface = WindowsGpuSurface {
+            queue: self.queue.clone(),
             surface,
             config: None,
             width,
@@ -337,9 +331,21 @@ impl WindowsGpuSurface {
         if self.config.is_none() {
             return Err(WindowsGpuError::SuspendedSurface);
         }
-        self.surface
-            .get_current_texture()
-            .map_err(WindowsGpuError::Surface)
+        Self::acquired_frame(self.surface.get_current_texture())
+    }
+
+    fn acquired_frame(
+        result: wgpu::CurrentSurfaceTexture,
+    ) -> Result<wgpu::SurfaceTexture, WindowsGpuError> {
+        use wgpu::CurrentSurfaceTexture as Frame;
+        let recovery = match result {
+            Frame::Success(frame) | Frame::Suboptimal(frame) => return Ok(frame),
+            Frame::Timeout | Frame::Occluded => WindowsSurfaceRecovery::Retry,
+            Frame::Outdated => WindowsSurfaceRecovery::Reconfigure,
+            Frame::Lost => WindowsSurfaceRecovery::Recreate,
+            Frame::Validation => WindowsSurfaceRecovery::Fatal,
+        };
+        Err(WindowsGpuError::Surface(recovery))
     }
 
     pub fn present(
@@ -351,7 +357,7 @@ impl WindowsGpuSurface {
         backend
             .present_to_texture(&frame.texture, format)
             .map_err(WindowsGpuError::Compositor)?;
-        frame.present();
+        self.queue.present(frame);
         Ok(())
     }
 
@@ -401,26 +407,17 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn surface_errors_map_to_explicit_recovery_actions() {
-        assert_eq!(
-            WindowsGpuError::Surface(wgpu::SurfaceError::Timeout).surface_recovery(),
-            Some(WindowsSurfaceRecovery::Retry)
-        );
-        assert_eq!(
-            WindowsGpuError::Surface(wgpu::SurfaceError::Outdated).surface_recovery(),
-            Some(WindowsSurfaceRecovery::Reconfigure)
-        );
-        assert_eq!(
-            WindowsGpuError::Surface(wgpu::SurfaceError::Lost).surface_recovery(),
-            Some(WindowsSurfaceRecovery::Recreate)
-        );
-        assert_eq!(
-            WindowsGpuError::Surface(wgpu::SurfaceError::OutOfMemory).surface_recovery(),
-            Some(WindowsSurfaceRecovery::Fatal)
-        );
-        assert_eq!(
-            WindowsGpuError::Surface(wgpu::SurfaceError::Other).surface_recovery(),
-            Some(WindowsSurfaceRecovery::Fatal)
-        );
+        use wgpu::CurrentSurfaceTexture as Frame;
+        for (result, recovery) in [
+            (Frame::Timeout, WindowsSurfaceRecovery::Retry),
+            (Frame::Occluded, WindowsSurfaceRecovery::Retry),
+            (Frame::Outdated, WindowsSurfaceRecovery::Reconfigure),
+            (Frame::Lost, WindowsSurfaceRecovery::Recreate),
+            (Frame::Validation, WindowsSurfaceRecovery::Fatal),
+        ] {
+            let error = WindowsGpuSurface::acquired_frame(result).unwrap_err();
+            assert_eq!(error.surface_recovery(), Some(recovery));
+        }
     }
 
     #[test]

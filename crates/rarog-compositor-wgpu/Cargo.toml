@@ -12,6 +12,7 @@ rarog-types = { path = "../rarog-types" }
 wgpu = { version = "=31.0.1", default-features = false, features = ["std", "wgsl"] }
 
 [dev-dependencies]
+wgpu = { version = "=31.0.1", default-features = false, features = ["noop"] }
 rarog-resources = { path = "../rarog-resources" }
 
 [lints]

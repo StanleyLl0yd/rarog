@@ -46,6 +46,6 @@ cargo run -p rarog-shell -- examples/hello.html rarog.ppm
 
 If a change intentionally alters the deterministic R0 render signature, explain which DOM/style/layout/fragment/display-list behavior changed and why. Do not update a golden hash only to silence CI without understanding the pipeline difference.
 
-GitHub Actions runs the full quality path on Windows, a portability and fuzz-build path on Linux, an explicit Rust 1.85 MSRV check, dedicated SpiderMonkey feature lanes on both platforms, and a separate RustSec advisory workflow. Push CI runs only for `main`; pull requests run the same gates before merge.
+GitHub Actions runs the full quality path on Windows, a portability and fuzz-build path on Linux, an explicit Rust 1.87 MSRV check, dedicated SpiderMonkey feature lanes on both platforms, and a separate RustSec advisory workflow. Push CI runs only for `main`; pull requests run the same gates before merge.
 
 Historical milestone backlogs and transition gates remain records of completed scope. Do not reopen an earlier backlog or transition gate for later milestone work unless an invariant owned by that milestone is actually incorrect. The active milestone state is defined by `docs/ROADMAP.md`.
