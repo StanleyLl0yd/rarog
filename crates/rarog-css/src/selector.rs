@@ -1,6 +1,6 @@
 use crate::{SelectorDependency, SelectorDependencyScope, SelectorInvalidationKey, Specificity};
 use cssparser::{BasicParseErrorKind, ParseError, Parser, Token};
-use rarog_dom::{Directionality, Document, NodeId, NodeKind};
+use rarog_dom::{Directionality, Document, DocumentMode, NodeId, NodeKind};
 
 const MAX_SELECTOR_COMPOUNDS: usize = 64;
 const MAX_SIMPLE_SELECTORS: usize = 64;
@@ -84,8 +84,20 @@ impl CompoundSelector {
                 return false;
             }
         }
+        // Only ID and class selectors fold ASCII case in full quirks mode.
+        let matches_name = |actual: &str, expected: &str| {
+            if document.mode() == DocumentMode::Quirks {
+                actual.eq_ignore_ascii_case(expected)
+            } else {
+                actual == expected
+            }
+        };
         if let Some(id) = &self.id {
-            if element.attributes.get("id") != Some(id) {
+            if !element
+                .attributes
+                .get("id")
+                .is_some_and(|actual| matches_name(actual, id))
+            {
                 return false;
             }
         }
@@ -96,7 +108,7 @@ impl CompoundSelector {
             if self.classes.iter().any(|class| {
                 !element_classes
                     .split_ascii_whitespace()
-                    .any(|candidate| candidate == class)
+                    .any(|candidate| matches_name(candidate, class))
             }) {
                 return false;
             }

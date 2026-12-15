@@ -268,6 +268,38 @@ mod tests {
     const VALID_SOURCE: &str = "<!doctype html><html><body><div id=\"x\">hello</div></body></html>";
 
     #[test]
+    fn tree_builder_selects_document_mode_across_input_chunks() {
+        use rarog_dom::DocumentMode::{LimitedQuirks, Quirks, Standards};
+        for (prefix, expected) in [
+            ("", Quirks),
+            ("<!DOCTYPE>", Quirks),
+            ("<!DOCTYPE html>", Standards),
+            ("<!DOCTYPE html SYSTEM 'about:legacy-compat'>", Standards),
+            (
+                "<!DOCTYPE html PUBLIC '-//W3C//DTD HTML 4.01 Transitional//EN'>",
+                Quirks,
+            ),
+            (
+                "<!DOCTYPE html PUBLIC '-//W3C//DTD HTML 4.01 Transitional//EN' 'x'>",
+                LimitedQuirks,
+            ),
+        ] {
+            let source = format!("<!--header-->{prefix}<p>Text");
+            assert_eq!(parse(&source).mode(), expected, "{prefix}");
+            let mut input = StreamingInput::new();
+            for chunk in source.as_bytes().chunks(4) {
+                input.feed(std::str::from_utf8(chunk).unwrap()).unwrap();
+            }
+            input.close();
+            assert_eq!(
+                parse_stream(input).unwrap().document.mode(),
+                expected,
+                "{prefix}"
+            );
+        }
+    }
+
+    #[test]
     fn parsed_document_preserves_dom_invariants() {
         let output = parse_with_diagnostics(VALID_SOURCE);
         assert_eq!(output.document.validate_invariants(), Ok(()));

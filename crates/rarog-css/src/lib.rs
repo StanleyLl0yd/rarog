@@ -5,7 +5,7 @@ pub use selector::{
     AttributeSelector, Combinator, CompoundSelector, PseudoClass, Selector, parse_selector,
 };
 
-use rarog_dom::{Document, MutationKind, NodeId, NodeKind};
+use rarog_dom::{Document, DocumentMode, MutationKind, NodeId, NodeKind};
 use rarog_types::Color;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -441,6 +441,7 @@ impl SelectorInvalidationDependencies {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StyleSharingKey {
+    pub mode: DocumentMode,
     pub namespace: String,
     pub tag_name: String,
     pub id: Option<String>,
@@ -454,6 +455,7 @@ pub fn style_sharing_key(document: &Document, node: NodeId) -> Option<StyleShari
         return None;
     };
     Some(StyleSharingKey {
+        mode: document.mode(),
         namespace: element.namespace.as_str().to_owned(),
         tag_name: element.tag_name.as_str().to_owned(),
         id: element.attributes.get("id").cloned(),
@@ -2374,6 +2376,31 @@ mod tests {
             )
             .unwrap();
         (document, node)
+    }
+
+    #[test]
+    fn quirks_folds_only_ascii_in_class_and_id_selectors() {
+        let mut keys = BTreeSet::new();
+        for mode in [
+            DocumentMode::Standards,
+            DocumentMode::LimitedQuirks,
+            DocumentMode::Quirks,
+        ] {
+            let mut document = Document::with_mode(mode);
+            let node = document
+                .append_new(document.root(), NodeKind::Element(ElementData::html("div")))
+                .unwrap();
+            document.set_attribute(node, "id", "Card").unwrap();
+            document.set_attribute(node, "class", "wide Яркий").unwrap();
+            let matches = |s| parse_selector(s).unwrap().matches(&document, node);
+            assert!(matches("#Card.wide"));
+            assert_eq!(matches("#card"), mode == DocumentMode::Quirks);
+            assert_eq!(matches(":not(.WIDE)"), mode != DocumentMode::Quirks);
+            assert!(!matches(".яркий"));
+            assert!(!matches("[id='card']"));
+            assert!(!matches("[class='WIDE Яркий']"));
+            assert!(keys.insert(style_sharing_key(&document, node).unwrap()));
+        }
     }
 
     #[test]

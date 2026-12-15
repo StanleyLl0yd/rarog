@@ -288,16 +288,7 @@ fn relative_and_point_font_sizes_match_their_pixel_equivalents() {
 fn inherited_size_mutation_reflows_and_matches_a_fresh_render() {
     let source = "<div id='parent'><span style='font-size:125%'>Rarog Рарог</span></div>";
     let mut session = RenderSession::new(source, OPTIONS).unwrap();
-    let mut nodes = vec![session.document().root()];
-    let parent = loop {
-        let current = nodes.pop().expect("fixture has the parent element");
-        let node = session.document().node(current).unwrap();
-        if matches!(&node.kind, NodeKind::Element(element) if element.attributes.contains_key("id"))
-        {
-            break current;
-        }
-        nodes.extend(session.document().children(current).unwrap());
-    };
+    let parent = element_with_id(&session);
     let initial_height = fragments_for_dom(&session.layout().fragments, parent)[0]
         .boxes
         .content_box
@@ -549,4 +540,67 @@ fn aligned_inline_runs_keep_their_spacing_after_text_and_style_edits() {
         session.framebuffer().to_rgba8(),
         fresh.framebuffer.to_rgba8()
     );
+}
+
+#[test]
+fn navigation_recomputes_legacy_selector_matching_for_mixed_script_text() {
+    let engine = Engine::builder().build().unwrap();
+    let mut view = engine.create_view(ViewOptions::default()).unwrap();
+    let mut pixels = |doctype: &str, selector: &str| {
+        let html = format!(
+            "{doctype}<style>{selector} > span:not(.hidden) {{ font-size: 32px }}</style>\
+             <div id='card' class='ready'><span>AЯ</span></div>"
+        );
+        view.load_html(&html, BaseUrl::about_blank()).unwrap();
+        ink(view.render(OPTIONS.viewport).unwrap().framebuffer)
+    };
+    let small = pixels("<!doctype html>", "#missing");
+    let large = pixels("<!doctype html>", "#card.ready");
+    assert!(!small.is_empty() && large.len() > small.len());
+    let selector = "#CARD.Ready";
+    assert_eq!(pixels("", selector), large);
+    assert_eq!(pixels("<!doctype html>", selector), small);
+    assert_eq!(pixels("<!doctype>", selector), large);
+    assert_eq!(
+        pixels(
+            "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'x'>",
+            selector
+        ),
+        small
+    );
+}
+
+fn element_with_id(session: &RenderSession) -> rarog_dom::NodeId {
+    let mut nodes = vec![session.document().root()];
+    loop {
+        let current = nodes.pop().expect("fixture has the parent element");
+        let node = session.document().node(current).unwrap();
+        if matches!(&node.kind, NodeKind::Element(element) if element.attributes.contains_key("id"))
+        {
+            return current;
+        }
+        nodes.extend(session.document().children(current).unwrap());
+    }
+}
+
+#[test]
+fn legacy_ancestor_class_changes_restyle_existing_glyphs() {
+    let source = "<style>#CARD.Ready > span {font-size:32px}</style>\
+                  <div id='card' class='waiting'><span>AЯ</span></div>";
+    let mut session = RenderSession::new(source, OPTIONS).unwrap();
+    let parent = element_with_id(&session);
+    let initial = ink(session.framebuffer());
+    for class in ["rEADY", "waiting"] {
+        session
+            .document_mut()
+            .set_attribute(parent, "class", class)
+            .unwrap();
+        session.update().unwrap();
+        let fresh = render_html(&source.replace("waiting", class), OPTIONS).unwrap();
+        assert_eq!(
+            session.framebuffer().to_rgba8(),
+            fresh.framebuffer.to_rgba8()
+        );
+        assert_eq!(ink(session.framebuffer()) == initial, class == "waiting");
+    }
 }
