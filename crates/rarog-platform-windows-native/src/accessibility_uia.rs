@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use windows::{
     Win32::{
         Foundation::{HWND as TypedHwnd, LPARAM as TypedLparam, WPARAM as TypedWparam},
-        System::Com::SAFEARRAY,
+        System::{Com::SAFEARRAY, Variant::VARIANT},
         UI::Accessibility::{
             ExpandCollapseState, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
             IExpandCollapseProvider, IExpandCollapseProvider_Impl, IInvokeProvider,
@@ -32,7 +32,7 @@ use windows::{
             UiaReturnRawElementProvider, UiaRootObjectId,
         },
     },
-    core::{BSTR, Error, HRESULT, IUnknown, Interface, Result as WinResult, VARIANT, implement},
+    core::{BSTR, Error, HRESULT, IUnknown, Interface, Result as WinResult, implement},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
