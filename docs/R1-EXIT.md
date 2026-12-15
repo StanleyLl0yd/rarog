@@ -48,7 +48,7 @@ R1 therefore must not be described as standards-complete, generally Web-compatib
 
 `crates/rarog-engine/tests/r1_exit.rs` is the Flame milestone gate. It verifies that `R1-BACKLOG.md` is marked complete with no unchecked milestone items and exercises a representative retained mixed text/geometry update against a fresh render. The update must use `FlowRelayout`, retain the display list and produce the same framebuffer as a full fresh render.
 
-Windows-primary and Linux-portability CI run this gate explicitly in addition to the complete workspace tests, R0/P1/R0.1 gates, fuzz-target compilation, bootstrap render and Rust 1.85 MSRV check.
+Windows-primary and Linux-portability CI run this gate explicitly in addition to the complete workspace tests, R0/P1/R0.1 gates, fuzz-target compilation, bootstrap render and Rust 1.87 MSRV check.
 
 The R1 backlog becomes historical scope documentation after exit. New functionality belongs to the next appropriate roadmap milestone unless an actual Flame invariant is found to be incorrect.
 

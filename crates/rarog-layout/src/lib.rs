@@ -684,7 +684,7 @@ impl BidiLevel {
     }
 
     pub const fn direction(self) -> TextDirection {
-        if self.0 % 2 == 0 {
+        if self.0.is_multiple_of(2) {
             TextDirection::Ltr
         } else {
             TextDirection::Rtl

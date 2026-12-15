@@ -46,7 +46,7 @@ R2 therefore must not be described as standards-complete, generally Web-compatib
 
 `crates/rarog-engine/tests/r2_exit.rs` is the Flight milestone gate. It verifies that `R2-BACKLOG.md` is marked complete with no unchecked milestone items, exercises the central task/microtask-to-render-checkpoint bridge with real DOM mutations and retained rendering, and verifies that generic input, IME and clipboard capabilities remain independently representable in the platform contract.
 
-Windows-primary and Linux-portability CI run this gate explicitly in addition to the complete workspace tests, R0/P1/R0.1/R1 gates, fuzz-target compilation, bootstrap render and Rust 1.85 MSRV check. Dedicated SpiderMonkey Linux and Windows jobs continue to validate the concrete JavaScript backend separately.
+Windows-primary and Linux-portability CI run this gate explicitly in addition to the complete workspace tests, R0/P1/R0.1/R1 gates, fuzz-target compilation, bootstrap render and Rust 1.87 MSRV check. Dedicated SpiderMonkey Linux and Windows jobs continue to validate the concrete JavaScript backend separately.
 
 The R2 backlog becomes historical scope documentation after exit. New functionality belongs to the next appropriate roadmap milestone unless an actual Flight invariant is found to be incorrect.
 

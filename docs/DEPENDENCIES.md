@@ -39,7 +39,7 @@ R1 uses the published `cssparser` 0.38 release as the CSS Syntax tokenizer/parse
 
 The dependency is limited to the private `rarog-css` syntax adapter. Rarog continues to own selector representation and matching, specificity, cascade, invalidation dependencies, typed property/value conversion and computed style. No `cssparser` type is part of a public Rarog API.
 
-The dependency is MPL-2.0 licensed and satisfies the workspace Rust 1.85 build gate. The adapter is covered by malformed-input regression tests and a dedicated CSS stylesheet fuzz target. Upgrading the backend must preserve these boundaries and pass the same compatibility and deterministic-render gates.
+The dependency is MPL-2.0 licensed and satisfies the workspace Rust 1.87 build gate. The adapter is covered by malformed-input regression tests and a dedicated CSS stylesheet fuzz target. Upgrading the backend must preserve these boundaries and pass the same compatibility and deterministic-render gates.
 
 ### `html5ever` 0.40.1
 
@@ -51,7 +51,7 @@ R2 pins package `weedle2` 5.0.0 (imported as `weedle`) behind `rarog-webidl::Sta
 
 ### `url` 2.5.9 and `psl` 2.1.278
 
-`rarog-url` pins the patched `url` 2.5.9 and `psl` 2.1.278. Callers consume Rarog-owned URL, origin and site identity types. URL parsing and resolution have a dedicated fuzz target. The workspace and fuzz locks use the same Rust 1.85-compatible IDNA adapter and ICU releases. Document fragment lookup uses `url`'s existing `percent-encoding` 2.3.2 dependency for UTF-8 decoding.
+`rarog-url` pins the patched `url` 2.5.9 and `psl` 2.1.278. Callers consume Rarog-owned URL, origin and site identity types. URL parsing and resolution have a dedicated fuzz target. The workspace and fuzz locks use the same Rust 1.87-compatible IDNA adapter and ICU releases. Document fragment lookup uses `url`'s existing `percent-encoding` 2.3.2 dependency for UTF-8 decoding.
 
 ### `ureq` 3.6.0 and `png` 0.18.1
 
@@ -67,19 +67,19 @@ R1 uses `harfrust` in `rarog-text-opentype` behind the Rarog-owned shaping inter
 
 ### `mozjs` 0.29.1
 
-The isolated `rarog-script-spidermonkey` crate pins optional `mozjs` 0.29.1 (`mozjs_sys` 153.9.0-0). Use current stable Rust for this feature. Its locked encoding and ICU glue dependencies require at least Rust 1.88. The default workspace still supports Rust 1.85. Ordinary engine crates depend only on `rarog-script`. SpiderMonkey builds are exercised through dedicated Linux and Windows feature lanes; the adapter is the intentional narrow exception to the workspace-wide no-`unsafe` policy.
+The isolated `rarog-script-spidermonkey` crate pins optional `mozjs` 0.29.1 (`mozjs_sys` 153.9.0-0). Use current stable Rust for this feature. Its locked encoding and ICU glue dependencies require at least Rust 1.88. The default workspace still supports Rust 1.87. Ordinary engine crates depend only on `rarog-script`. SpiderMonkey builds are exercised through dedicated Linux and Windows feature lanes; the adapter is the intentional narrow exception to the workspace-wide no-`unsafe` policy.
 
 ### Windows platform adapters
 
-The Windows platform crate currently uses `font-kit` 0.14.3 for system-font selection, `clipboard-win` 5.5.0 for clipboard integration and pinned `interprocess` 2.4.11 for bounded local Host↔Site IPC transport. These remain target-specific implementation details behind Rarog-owned platform, IPC and Host contracts. Windows GPU selection and presentation enable the DX12 backend of the same pinned `wgpu` 26.0.1 release used by the compositor adapter.
+The Windows platform crate currently uses `font-kit` 0.14.3 for system-font selection, `clipboard-win` 5.5.0 for clipboard integration and pinned `interprocess` 2.4.11 for bounded local Host↔Site IPC transport. These remain target-specific implementation details behind Rarog-owned platform, IPC and Host contracts. Windows GPU selection and presentation enable the DX12 backend of the same pinned `wgpu` 31.0.1 release used by the compositor adapter.
 
-The isolated `rarog-platform-windows-native` crate pins `windows-sys` 0.61.2 for Win32 process, mitigation-policy, Job Object and low-level window/subclass operations, plus `windows` 0.58.0 and `windows-core` 0.58.0 for the HWND-bound UI Automation COM provider bridge. Raw HANDLE/PID/Job Object/HWND/COM/UIA types remain confined to this reviewed native boundary; its safe public API exposes only Rarog-owned values, and ordinary workspace crates continue to inherit `unsafe_code = "forbid"`.
+The isolated `rarog-platform-windows-native` crate pins `windows-sys` 0.61.2 for Win32 process, mitigation-policy, Job Object and low-level window/subclass operations, plus `windows` 0.62.2 and `windows-core` 0.62.2 for the HWND-bound UI Automation COM provider bridge. This keeps DX12 heap types identical between gpu-allocator and wgpu-hal. Raw HANDLE/PID/Job Object/HWND/COM/UIA types remain confined to this reviewed native boundary; its safe public API exposes only Rarog-owned values, and ordinary workspace crates continue to inherit `unsafe_code = "forbid"`.
 
 The Windows shell pins `winit` 0.30.13 for the application window/event-loop boundary and `pollster` 0.4.0 only to synchronously enter the asynchronous GPU setup path. These shell/toolkit helpers do not enter DOM, CSS, layout, paint, Fetch, Host/IPC or other engine-core public contracts.
 
-### `wgpu` 26.0.1
+### `wgpu` 31.0.1
 
-R3 pins `wgpu` 26.0.1 in the private `rarog-compositor-wgpu` adapter. The selected release is the currently verified adapter/API baseline and remains compatible with Rarog's Rust 1.85 MSRV. Newer major releases change the `wgpu` adapter API and therefore require an explicit migration plus the full GPU/compositor and MSRV verification matrix rather than an unreviewed version-only bump.
+Rarog pins `wgpu` 31.0.1 in the private `rarog-compositor-wgpu` adapter. The matching naga and wgpu crates require Rust 1.87. The Windows shell uses pollster 1.0.3. Presentation uses the queue that submitted the frame. Timeout and occlusion defer presentation, outdated surfaces reconfigure, lost surfaces are recreated and validation errors are fatal.
 
 The adapter depends only on Rarog-owned compositor, paint and geometry contracts. It receives an already-created `wgpu::Device` and `wgpu::Queue`, applies full or partial frame plans to the retained deterministic software staging framebuffer, and uploads tightly packed RGBA8 pixels into an adapter-owned GPU texture. Window handles, surface creation, adapter/device selection and presentation are intentionally outside this crate and remain platform integration responsibilities.
 

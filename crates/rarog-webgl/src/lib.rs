@@ -735,7 +735,7 @@ impl WebGlRegistry {
     }
 }
 
-// `AtomicU64::try_update` requires Rust 1.95; the workspace MSRV is 1.85.
+// `AtomicU64::try_update` requires Rust 1.95, above the workspace MSRV.
 #[allow(deprecated)]
 fn allocate_scope() -> Result<NonZeroU64, WebGlError> {
     let scope = NEXT_WEBGL_REGISTRY_SCOPE

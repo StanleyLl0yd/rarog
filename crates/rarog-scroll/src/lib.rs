@@ -296,7 +296,7 @@ impl ScrollTree {
     }
 }
 
-// `AtomicU64::try_update` requires Rust 1.95; the workspace MSRV is 1.85.
+// `AtomicU64::try_update` requires Rust 1.95, above the workspace MSRV.
 #[allow(deprecated)]
 fn allocate_scroll_node_id() -> Result<ScrollNodeId, ScrollTreeError> {
     let raw = NEXT_SCROLL_NODE_ID

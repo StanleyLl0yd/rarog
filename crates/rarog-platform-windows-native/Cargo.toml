@@ -6,14 +6,15 @@ license.workspace = true
 rust-version.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "=0.58.0", features = [
-  "implement",
+windows = { version = "=0.62.2", features = [
   "Win32_Foundation",
   "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
   "Win32_UI_Accessibility",
   "Win32_UI_WindowsAndMessaging",
 ] }
-windows-core = "=0.58.0"
+windows-core = "=0.62.2"
 windows-sys = { version = "=0.61.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",

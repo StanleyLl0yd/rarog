@@ -137,7 +137,7 @@ pub struct EventLoopScheduler<T, M> {
 }
 
 impl<T, M> EventLoopScheduler<T, M> {
-    // `AtomicU64::try_update` requires Rust 1.95; the workspace MSRV is 1.85.
+    // `AtomicU64::try_update` requires Rust 1.95, above the workspace MSRV.
     #[allow(deprecated)]
     pub fn new(limits: SchedulerLimits) -> Result<Self, SchedulerError> {
         let scope = NEXT_SCHEDULER_SCOPE

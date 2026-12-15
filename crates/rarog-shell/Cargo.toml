@@ -24,7 +24,7 @@ ureq = { version = "=3.6.0", default-features = false, features = ["rustls", "pl
 rarog-url = { path = "../rarog-url" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-pollster = { version = "=0.4.0", default-features = false }
+pollster = { version = "=1.0.3", default-features = false }
 rarog-compositor = { path = "../rarog-compositor" }
 rarog-platform-windows = { path = "../rarog-platform-windows" }
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }

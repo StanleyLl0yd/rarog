@@ -156,6 +156,7 @@ impl WgpuCompositorBackend {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&presenter.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
@@ -181,6 +182,7 @@ impl WgpuCompositorBackend {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         }));
         self.texture_size = Some(size);
     }
@@ -227,8 +229,8 @@ impl WgpuCompositorBackend {
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("rarog-compositor-present-pipeline-layout"),
-                bind_group_layouts: &[&bind_group_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&bind_group_layout)],
+                immediate_size: 0,
             });
         let targets = [Some(wgpu::ColorTargetState {
             format: target_format,
@@ -255,14 +257,14 @@ impl WgpuCompositorBackend {
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &targets,
                 }),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             });
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("rarog-compositor-present-sampler"),
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         self.presenter = Some(Presenter {
@@ -434,6 +436,55 @@ mod tests {
     use rarog_paint::{DisplayCommand, DisplayItemId, DisplayList};
     use rarog_resources::{DecodedImage, ImageResourceStore};
     use rarog_types::{Color, Point, Rect};
+
+    #[test]
+    fn validates_upload_and_presentation_across_resize_and_format_change() {
+        // The noop backend validates WGSL, resource usage and submitted commands.
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let mut backend = WgpuCompositorBackend::new(device.clone(), queue);
+        let mut planner = FramePlanner::new(SurfaceId::new(1).unwrap());
+        for (width, format) in [
+            (3, wgpu::TextureFormat::Bgra8UnormSrgb),
+            (7, wgpu::TextureFormat::Rgba8UnormSrgb),
+        ] {
+            let size = SurfaceSize::new(width, 2);
+            let FrameDecision::Submit(plan) = planner
+                .plan(
+                    size,
+                    DisplayListRevision::new(1),
+                    &DamageRegion::default(),
+                    FrameCause::SceneChange,
+                )
+                .unwrap()
+            else {
+                panic!("a new surface size must submit");
+            };
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: texture_extent(size),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            backend
+                .submit(FrameSubmission {
+                    plan: &plan,
+                    display_list: &DisplayList::default(),
+                    image_resources: None,
+                    viewport_translation: Point::default(),
+                    clear_color: Color::BLACK,
+                })
+                .unwrap();
+            backend.present_to_texture(&target, format).unwrap();
+            assert_eq!(backend.texture_size(), Some(size));
+            assert_eq!(backend.last_frame(), Some(plan.id()));
+            planner.complete(plan.id()).unwrap();
+        }
+    }
 
     #[test]
     fn cpu_stage_applies_partial_damage_without_repainting_unchanged_pixels() {
