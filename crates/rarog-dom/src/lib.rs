@@ -258,8 +258,17 @@ pub enum InvariantError {
     Cycle(NodeId),
 }
 
+/// Compatibility mode selected during HTML tree construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DocumentMode {
+    Standards,
+    LimitedQuirks,
+    Quirks,
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
+    mode: DocumentMode,
     nodes: Vec<Node>,
     root: NodeId,
     generation: u64,
@@ -270,12 +279,21 @@ pub struct Document {
 
 impl Document {
     pub fn new() -> Self {
+        Self::with_mode(DocumentMode::Standards)
+    }
+
+    pub const fn mode(&self) -> DocumentMode {
+        self.mode
+    }
+
+    pub fn with_mode(mode: DocumentMode) -> Self {
         let root = Node {
             kind: NodeKind::Document,
             parent: None,
             children: Vec::new(),
         };
         Self {
+            mode,
             nodes: vec![root],
             root: NodeId::from_index(0),
             generation: 0,

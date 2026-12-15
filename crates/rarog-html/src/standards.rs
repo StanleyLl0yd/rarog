@@ -1,7 +1,7 @@
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::{Attribute, ExpandedName, QualName, TokenizerResult, parse_document};
-use rarog_dom::{Atom, Document, ElementData, Namespace, NodeKind};
+use rarog_dom::{Atom, Document, DocumentMode, ElementData, Namespace, NodeKind};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -43,11 +43,13 @@ impl AdapterNode {
 }
 
 struct AdapterOutput {
+    mode: DocumentMode,
     document: Handle,
     errors: Vec<(u64, String)>,
 }
 
 struct StandardsTreeSink {
+    mode: Cell<DocumentMode>,
     document: Handle,
     errors: RefCell<Vec<(u64, String)>>,
     current_line: Cell<u64>,
@@ -58,6 +60,7 @@ impl StandardsTreeSink {
         Self {
             document: AdapterNode::new(AdapterNodeData::Document),
             errors: RefCell::new(Vec::new()),
+            mode: Cell::new(DocumentMode::Standards),
             current_line: Cell::new(1),
         }
     }
@@ -156,6 +159,7 @@ impl TreeSink for StandardsTreeSink {
 
     fn finish(self) -> Self::Output {
         AdapterOutput {
+            mode: self.mode.get(),
             document: self.document,
             errors: self.errors.into_inner(),
         }
@@ -245,7 +249,13 @@ impl TreeSink for StandardsTreeSink {
         Rc::ptr_eq(left, right)
     }
 
-    fn set_quirks_mode(&self, _mode: QuirksMode) {}
+    fn set_quirks_mode(&self, mode: QuirksMode) {
+        self.mode.set(match mode {
+            QuirksMode::NoQuirks => DocumentMode::Standards,
+            QuirksMode::LimitedQuirks => DocumentMode::LimitedQuirks,
+            QuirksMode::Quirks => DocumentMode::Quirks,
+        });
+    }
 
     fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
         Self::insert_before(sibling, new_node);
@@ -311,13 +321,13 @@ pub(crate) fn parse(input: &str) -> StandardsParseOutput {
     let parsed = parse_document(StandardsTreeSink::new(), Default::default())
         .one(StrTendril::from_slice(input));
     StandardsParseOutput {
-        document: convert_document(&parsed.document),
+        document: convert_document(&parsed.document, parsed.mode),
         errors: parsed.errors,
     }
 }
 
-fn convert_document(root: &Handle) -> Document {
-    let mut document = Document::new();
+fn convert_document(root: &Handle, mode: DocumentMode) -> Document {
+    let mut document = Document::with_mode(mode);
     let root_id = document.root();
     let mut stack = root
         .children

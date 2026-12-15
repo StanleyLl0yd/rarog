@@ -381,6 +381,8 @@ Recoverable syntax problems produce deterministic `ParseDiagnostic` records with
 
 R1 routes parsing through the standards-oriented adapter backed by `html5ever`, then normalizes its result into Rarog-owned DOM identities and invariants. Streaming input is still buffered until close rather than incrementally tokenized across calls, but backend token/node types do not leak into DOM, layout or engine callers. The adapter boundary therefore preserves replaceability while the parser behavior follows the standards-oriented path. See ADR-0101 and ADR-0025.
 
+The HTML adapter maps the tree builder’s compatibility decision to an immutable Rarog `DocumentMode`. CSS uses ASCII case-insensitive ID and class selectors only in full quirks mode. DOM attribute values retain their original case.
+
 ## Style source, selector and cascade boundary
 
 R0 has explicit bootstrap representations for:
