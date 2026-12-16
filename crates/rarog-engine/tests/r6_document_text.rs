@@ -604,3 +604,31 @@ fn legacy_ancestor_class_changes_restyle_existing_glyphs() {
         assert_eq!(ink(session.framebuffer()) == initial, class == "waiting");
     }
 }
+
+#[test]
+fn compound_attribute_selectors_restyle_mixed_script_text_after_mutation() {
+    let source = "<!doctype html><style>
+          [lang|=ru] > [rel~=tag i][href^='/docs/'][href*='guide'][href$='.html']
+          { font-size: 32px }
+          </style>
+          <div lang='ru-RU' id='section'><a rel='TAG alternate' href='/docs/guide.html'>Guide Гид</a></div>";
+    let mut session = RenderSession::new(source, OPTIONS).unwrap();
+    let large = ink(session.framebuffer());
+    let small_page = source.replace("ru-RU", "rum");
+    let small = render_html(&small_page, OPTIONS).unwrap().framebuffer;
+    assert!(!ink(&small).is_empty() && large.len() > ink(&small).len());
+
+    let section = element_with_id(&session);
+    session
+        .document_mut()
+        .set_attribute(section, "lang", "rum")
+        .unwrap();
+    session.update().unwrap();
+    assert_eq!(session.framebuffer().to_rgba8(), small.to_rgba8());
+    session
+        .document_mut()
+        .set_attribute(section, "lang", "RU")
+        .unwrap();
+    session.update().unwrap();
+    assert_eq!(ink(session.framebuffer()), large);
+}

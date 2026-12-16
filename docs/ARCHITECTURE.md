@@ -405,6 +405,8 @@ The original R0 style-source/cascade boundary remains the ownership model, while
 
 R6 resolves HTML directionality in the DOM and uses it to match `:dir(ltr)` and `:dir(rtl)`. Initial form values and first-strong Unicode text participate. The document caches at most one auto-direction result per applicable node and clears the cache on relevant mutation. CSS supports bounded `:not()` lists of compound selectors. A relevant connected mutation conservatively invalidates styles throughout the document when these selectors have nonlocal dependencies. CSS writing-mode direction, live form value state, shadow-tree directionality and complex selector arguments to `:not()` remain outside this slice.
 
+Attribute selectors support presence, equality, whitespace-separated tokens, hyphen-separated prefixes and substring matching. For unprefixed selectors, HTML attribute names are ASCII case-insensitive and foreign element attribute names preserve case. Value matching follows HTML's case rules unless CSS supplies an explicit `i` or `s` flag. DOM values remain unchanged and invalidation still tracks the attribute name.
+
 The UA stylesheet keeps document metadata such as `head`, `title` and `script` out of layout and paint. The DOM and stylesheet collection still see their underlying content.
 
 ### Invalidation primitives
