@@ -632,3 +632,70 @@ fn compound_attribute_selectors_restyle_mixed_script_text_after_mutation() {
     session.update().unwrap();
     assert_eq!(ink(session.framebuffer()), large);
 }
+
+#[test]
+fn hidden_subtree_leaves_layout_paint_and_accessibility_until_revealed() {
+    let source =
+        "<!doctype html><div>Visible Видно</div><button id='detail'>Details Подробности</button>";
+    let mut session = RenderSession::new(source, OPTIONS).unwrap();
+    let button = element_with_id(&session);
+    let shown = session.framebuffer().to_rgba8();
+    let without_button = render_html("<!doctype html><div>Visible Видно</div>", OPTIONS)
+        .unwrap()
+        .framebuffer
+        .to_rgba8();
+    assert_ne!(shown, without_button);
+
+    // Empty and invalid keywords both select the ordinary hidden state.
+    for value in ["", "false"] {
+        session
+            .document_mut()
+            .set_attribute(button, "hidden", value)
+            .unwrap();
+        session.update().unwrap();
+        assert!(
+            session.framebuffer().to_rgba8() == without_button,
+            "hidden button affected the framebuffer"
+        );
+        assert!(fragments_for_dom(&session.layout().fragments, button).is_empty());
+        assert!(
+            session
+                .accessibility_snapshot()
+                .unwrap()
+                .tree()
+                .id_for_source(button)
+                .is_none()
+        );
+    }
+
+    session
+        .document_mut()
+        .set_attribute(button, "style", "display:block")
+        .unwrap();
+    session.update().unwrap();
+    assert!(
+        session.framebuffer().to_rgba8() == shown,
+        "revealed button differed from initial paint"
+    );
+    session
+        .document_mut()
+        .remove_attribute(button, "style")
+        .unwrap();
+    session
+        .document_mut()
+        .remove_attribute(button, "hidden")
+        .unwrap();
+    session.update().unwrap();
+    assert!(
+        session.framebuffer().to_rgba8() == shown,
+        "revealed button differed from initial paint"
+    );
+    assert!(
+        session
+            .accessibility_snapshot()
+            .unwrap()
+            .tree()
+            .id_for_source(button)
+            .is_some()
+    );
+}

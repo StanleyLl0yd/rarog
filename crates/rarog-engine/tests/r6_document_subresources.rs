@@ -1961,3 +1961,47 @@ fn document_title_writes_are_atomic_bounded_and_scoped_to_navigation() {
     commit_fixture(&mut view, "<p>Other page</p>");
     assert_eq!(view.document_title(), None);
 }
+
+#[test]
+fn hidden_items_do_not_capture_input_or_change_get_form_values() {
+    const STYLE: &str = "<!doctype html><style>
+          body {margin:0}
+          input, button {display:block;width:90px;height:20px;background:silver}
+          a {height:20px;width:90px;background:red}
+          </style>";
+    let visible_start = "<form action='/results'><input name=q value='Guide Гид'>";
+    let visible_end = "<button>Find</button></form>";
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(&mut view, &format!("{STYLE}{visible_start}{visible_end}"));
+    let expected = view.render(VIEWPORT).unwrap().framebuffer.to_rgba8();
+
+    let hidden_link = "<div hidden><a href='/ignored'>Link Ссылка</a></div>";
+    let hidden_inputs = "<input type='HiDdEn' name=lang value='ru-RU' style='display:block!important;background:red'>
+         <input type=hidden name=_charset_ value=ignored>
+         <input type=hidden disabled name=ignore value=unused>";
+    commit_fixture(
+        &mut view,
+        &format!("{STYLE}{hidden_link}{visible_start}{hidden_inputs}{visible_end}"),
+    );
+    assert!(
+        view.render(VIEWPORT).unwrap().framebuffer.to_rgba8() == expected,
+        "hidden controls or the hidden link changed the visible frame"
+    );
+    assert_eq!(
+        view.begin_painted_link_navigation(Point { x: 10.0, y: 10.0 })
+            .unwrap(),
+        None
+    );
+    assert!(view.focus_form_text_input_at(TEXT_INPUT_POINT));
+    assert_eq!(view.focused_form_text_value(), Some("Guide Гид"));
+    let FormInputOutcome::Submission(NavigationStartOutcome::Started(start)) = view
+        .handle_form_input(&PlatformInputEvent::Keyboard(enter_key()))
+        .unwrap()
+    else {
+        panic!("expected GET submission with hidden fields");
+    };
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/results?q=Guide+%D0%93%D0%B8%D0%B4&lang=ru-RU&_charset_=UTF-8"
+    );
+}
