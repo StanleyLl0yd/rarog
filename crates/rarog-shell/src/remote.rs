@@ -1049,13 +1049,13 @@ mod tests {
     }
 
     #[test]
-    fn loopback_enter_submits_the_focused_text_value() {
+    fn loopback_enter_submits_focused_text_and_hidden_fields_in_order() {
         let (url, server) = serve(vec![
             Reply {
                 path: "/index.html",
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8",
-                body: b"<!doctype html><link rel=stylesheet href=form.css><form action=results><input name=q value='find ' required><button type=reset>Reset</button><button name=go value=search>Find</button></form>",
+                body: b"<!doctype html><link rel=stylesheet href=form.css><form action=results><input type=HiDdEn name=lang value=ru><input name=q value='find ' required><button type=reset>Reset</button><button name=go value=search>Find</button></form>",
             },
             Reply {
                 path: "/form.css",
@@ -1064,7 +1064,7 @@ mod tests {
                 body: b"body{margin:0} input{display:block;width:80px;height:20px;background:silver} button{display:block;width:80px;height:24px;background:red}",
             },
             Reply {
-                path: "/results?q=find+snow+%26+%E9%9B%AA%21&go=search",
+                path: "/results?lang=ru&q=find+snow+%26+%E9%9B%AA%21&go=search",
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8",
                 body: b"<!doctype html><link rel=stylesheet href=results.css><p>Results</p>",

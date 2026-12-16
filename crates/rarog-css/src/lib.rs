@@ -6,7 +6,7 @@ pub use selector::{
     CompoundSelector, PseudoClass, Selector, parse_selector,
 };
 
-use rarog_dom::{Document, DocumentMode, MutationKind, NodeId, NodeKind};
+use rarog_dom::{Document, DocumentMode, MutationKind, Namespace, NodeId, NodeKind};
 use rarog_types::Color;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -597,18 +597,31 @@ pub struct Stylesheet {
 
 impl Stylesheet {
     pub fn parse(source: StyleSource, input: &str) -> Self {
-        let mut rules = Vec::new();
-        let mut source_order = 0u32;
+        let mut sheet = Self {
+            source,
+            rules: Vec::new(),
+        };
+        sheet.append_rules(input, None);
+        sheet
+    }
 
+    fn append_rules(&mut self, input: &str, subject_namespace: Option<Namespace>) {
+        let mut source_order = self
+            .rules
+            .last()
+            .map_or(0, |rule| rule.source_order.saturating_add(1));
         for parsed_rule in syntax::parse_stylesheet(input) {
             let declarations = declarations_from_syntax(&parsed_rule.declarations);
             if declarations.is_empty() {
                 continue;
             }
             for selector_text in parsed_rule.selectors {
-                if let Some(selector) = parse_selector(&selector_text) {
+                if let Some(mut selector) = parse_selector(&selector_text) {
+                    if let Some(namespace) = &subject_namespace {
+                        selector.restrict_subject_namespace(namespace.clone());
+                    }
                     let dependencies = selector.dependencies();
-                    rules.push(StyleRule {
+                    self.rules.push(StyleRule {
                         specificity: selector.specificity(),
                         selector,
                         declarations: declarations.clone(),
@@ -619,8 +632,6 @@ impl Stylesheet {
                 }
             }
         }
-
-        Self { source, rules }
     }
 }
 
@@ -640,7 +651,7 @@ impl StyleSet {
         linked: &BTreeMap<NodeId, String>,
     ) -> Self {
         let mut set = Self::default();
-        set.stylesheets.push(Stylesheet::parse(
+        let mut user_agent = Stylesheet::parse(
             StyleSource::user_agent(),
             "b, strong { font-weight: bolder; }
              h1, h2, h3, h4, h5, h6 { font-weight: bold; }
@@ -650,7 +661,14 @@ impl StyleSet {
              a, abbr, b, cite, code, em, i, kbd, samp, small, span, strong, var { display: inline; }
              pre { white-space: pre; }
              textarea { white-space: pre-wrap; }",
-        ));
+        );
+        // Treat until-found as ordinary hidden until reveal and content-visibility are supported.
+        user_agent.append_rules(
+            "[hidden] { display: none; }
+             input[type=hidden i] { display: none !important; }",
+            Some(Namespace::Html),
+        );
+        set.stylesheets.push(user_agent);
 
         let mut author_sources = Vec::new();
         collect_style_elements(document, linked, &mut author_sources);
@@ -2362,7 +2380,7 @@ fn selector_snapshot(selector: &Selector) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rarog_dom::{ElementData, Namespace, NodeKind};
+    use rarog_dom::{ElementData, NodeKind};
 
     fn document_with_element(tag: &str, attributes: &[(&str, &str)]) -> (Document, NodeId) {
         let mut document = Document::new();
@@ -2377,6 +2395,21 @@ mod tests {
             )
             .unwrap();
         (document, node)
+    }
+
+    #[test]
+    fn hidden_user_agent_rules_only_apply_to_html_elements() {
+        let (mut document, html) = document_with_element("div", &[("hidden", "until-found")]);
+        let svg = document
+            .append_new(
+                document.root(),
+                NodeKind::Element(ElementData::new(Namespace::Svg, "svg")),
+            )
+            .unwrap();
+        document.set_attribute(svg, "hidden", "").unwrap();
+        let style = StyleSet::for_document(&document);
+        assert!(computed_style(&document, html, &style).display_none);
+        assert!(!computed_style(&document, svg, &style).display_none);
     }
 
     #[test]

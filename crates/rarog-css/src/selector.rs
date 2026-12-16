@@ -194,6 +194,7 @@ pub struct CompoundSelector {
     pub attributes: Vec<AttributeSelector>,
     pub pseudo_classes: Vec<PseudoClass>,
     universal: bool,
+    namespace: Option<Namespace>,
 }
 
 impl CompoundSelector {
@@ -235,6 +236,13 @@ impl CompoundSelector {
             return false;
         };
 
+        if self
+            .namespace
+            .as_ref()
+            .is_some_and(|namespace| element.namespace != *namespace)
+        {
+            return false;
+        }
         if let Some(tag) = &self.tag {
             if element.tag_name.as_str() != tag {
                 return false;
@@ -285,7 +293,12 @@ impl CompoundSelector {
     }
 
     fn snapshot(&self) -> String {
-        let mut output = self.tag.clone().unwrap_or_else(|| "*".into());
+        let mut output = String::new();
+        if let Some(namespace) = &self.namespace {
+            output.push_str(namespace.as_str());
+            output.push('|');
+        }
+        output.push_str(self.tag.as_deref().unwrap_or("*"));
         if let Some(id) = &self.id {
             output.push('#');
             output.push_str(id);
@@ -367,6 +380,12 @@ pub struct Selector {
 }
 
 impl Selector {
+    pub(crate) fn restrict_subject_namespace(&mut self, namespace: Namespace) {
+        if let Some(subject) = self.compounds.last_mut() {
+            subject.namespace = Some(namespace);
+        }
+    }
+
     pub fn specificity(&self) -> Specificity {
         let mut specificity = Specificity::default();
         for compound in &self.compounds {

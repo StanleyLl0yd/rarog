@@ -407,7 +407,7 @@ R6 resolves HTML directionality in the DOM and uses it to match `:dir(ltr)` and 
 
 Attribute selectors support presence, equality, whitespace-separated tokens, hyphen-separated prefixes and substring matching. For unprefixed selectors, HTML attribute names are ASCII case-insensitive and foreign element attribute names preserve case. Value matching follows HTML's case rules unless CSS supplies an explicit `i` or `s` flag. DOM values remain unchanged and invalidation still tracks the attribute name.
 
-The UA stylesheet keeps document metadata such as `head`, `title` and `script` out of layout and paint. The DOM and stylesheet collection still see their underlying content.
+The UA stylesheet keeps document metadata such as `head`, `title` and `script` out of layout and paint. The DOM and stylesheet collection still see their underlying content. HTML elements with `hidden` default to `display: none`, which author CSS can override. Hidden form inputs use a UA-important display rule so they cannot take focus or participate in hit testing, while eligible values still participate in submission. The preview treats `hidden="until-found"` as ordinary hidden until it supports revealing that content.
 
 ### Invalidation primitives
 

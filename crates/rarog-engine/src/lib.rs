@@ -3864,7 +3864,7 @@ mod tests {
         // The stylesheet snapshot includes the combined user-agent defaults.
         assert_eq!(
             first.deterministic_signature_hash(),
-            303_680_016_691_593_916
+            14_503_901_261_560_600_743
         );
     }
 }
