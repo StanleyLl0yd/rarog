@@ -4,7 +4,7 @@ use super::{
 };
 use crate::FormTextPaint;
 use rarog_compositor::FrameCause;
-use rarog_dom::{Document, ElementData, NodeId};
+use rarog_dom::{DisabledFormControls, Document, ElementData, NodeId};
 use rarog_layout::fragment_for_dom;
 use rarog_paint::{ControlTextRasterizer, ControlTextSelection};
 use rarog_platform::{
@@ -357,12 +357,18 @@ impl View {
     fn form_text_focus_target(&self, point: Point) -> Option<(NodeId, String)> {
         self.document_url()?;
         let (node, element) = self.painted_activation_path(point)?.next()?;
-        self.form_text_target(node, element)
+        let document = self.session.as_ref()?.document();
+        self.form_text_target(node, element, &mut DisabledFormControls::new(document))
     }
 
-    fn form_text_target(&self, node: NodeId, element: &ElementData) -> Option<(NodeId, String)> {
+    fn form_text_target(
+        &self,
+        node: NodeId,
+        element: &ElementData,
+        disabled: &mut DisabledFormControls<'_>,
+    ) -> Option<(NodeId, String)> {
         let document = self.session.as_ref()?.document();
-        if !is_editable_text_input(document, node, element)
+        if !is_editable_text_input(document, node, element, disabled)
             || !html_ancestor_path(document, node)
                 .any(|(_, ancestor)| ancestor.tag_name.as_str() == "form")
         {
@@ -377,6 +383,7 @@ impl View {
         &self,
         node: NodeId,
         element: &ElementData,
+        disabled: &mut DisabledFormControls<'_>,
     ) -> Option<(NodeId, String)> {
         if self
             .form_text_input
@@ -385,7 +392,7 @@ impl View {
         {
             return None;
         }
-        self.form_text_target(node, element)
+        self.form_text_target(node, element, disabled)
     }
 
     pub(super) fn keyboard_text_position(&self) -> Option<NodeId> {
@@ -433,7 +440,14 @@ impl View {
         let input = self.form_text_input.as_ref()?;
         let document = self.session.as_ref()?.document();
         let (node, element) = html_ancestor_path(document, input.node).next()?;
-        (node == input.node && is_editable_text_input(document, node, element)).then_some(input)
+        (node == input.node
+            && is_editable_text_input(
+                document,
+                node,
+                element,
+                &mut DisabledFormControls::new(document),
+            ))
+        .then_some(input)
     }
 
     fn implicit_form_target(&self, field: NodeId, text: &str) -> Option<WebUrl> {
@@ -463,9 +477,13 @@ impl View {
         button: (NodeId, &ElementData),
     ) -> Option<WebUrl> {
         let document = self.session.as_ref()?.document();
-        let (field, element) = form_elements(document, form.0)
-            .skip(1)
-            .find(|(node, element)| is_editable_text_input(document, *node, element))?;
+        let mut disabled = DisabledFormControls::new(document);
+        let (field, element) =
+            form_elements(document, form.0)
+                .skip(1)
+                .find(|(node, element)| {
+                    is_editable_text_input(document, *node, element, &mut disabled)
+                })?;
         let input = self
             .current_form_text_input()
             .filter(|input| input.node == field);
@@ -501,12 +519,10 @@ impl View {
         }
 
         let mut path = self.painted_activation_path(submit_point)?;
-        if path.clone().any(|(_, element)| {
-            matches!(
-                element.tag_name.as_str(),
-                "fieldset" | "datalist" | "select"
-            )
-        }) {
+        if path
+            .clone()
+            .any(|(_, element)| matches!(element.tag_name.as_str(), "datalist" | "select"))
+        {
             return None;
         }
         let button = path.find(|(_, element)| {
@@ -519,10 +535,11 @@ impl View {
             return None;
         }
         let form = path.find(|(_, element)| element.tag_name.as_str() == "form")?;
+        let mut disabled = DisabledFormControls::new(document);
         let field = form_elements(document, form.0)
             .find(|(node, element)| {
                 element.attributes.get("id").map(String::as_str) == Some(field_id)
-                    && is_editable_text_input(document, *node, element)
+                    && is_editable_text_input(document, *node, element, &mut disabled)
             })?
             .0;
         self.get_form_target(form, button, field, text)
@@ -546,12 +563,12 @@ impl View {
             return None;
         }
         if button.tag_name.as_str() != "button"
+            || DisabledFormControls::new(document).contains(button_id)
             || button
                 .attributes
                 .get("type")
                 .is_some_and(|value| !value.eq_ignore_ascii_case("submit"))
             || [
-                "disabled",
                 "form",
                 "formaction",
                 "formmethod",
@@ -573,10 +590,8 @@ impl View {
                 .is_some_and(|value| !value.eq_ignore_ascii_case("utf-8"))
             || !targets_current_context(document, form)
             || html_ancestor_path(document, button_id).any(|(_, element)| {
-                matches!(
-                    element.tag_name.as_str(),
-                    "fieldset" | "datalist" | "select"
-                ) || element.attributes.contains_key("inert")
+                matches!(element.tag_name.as_str(), "datalist" | "select")
+                    || element.attributes.contains_key("inert")
             })
         {
             return None;
@@ -721,7 +736,12 @@ fn sanitize_text_input(text: &str) -> Option<String> {
     (text.len() <= MAX_FORM_TEXT_BYTES).then(|| text.replace(['\r', '\n'], ""))
 }
 
-fn is_editable_text_input(document: &Document, node: NodeId, element: &ElementData) -> bool {
+fn is_editable_text_input(
+    document: &Document,
+    node: NodeId,
+    element: &ElementData,
+    disabled: &mut DisabledFormControls<'_>,
+) -> bool {
     let attrs = &element.attributes;
     element.tag_name.as_str() == "input"
         && attrs
@@ -729,7 +749,6 @@ fn is_editable_text_input(document: &Document, node: NodeId, element: &ElementDa
             .is_none_or(|kind| kind.is_empty() || kind.eq_ignore_ascii_case("text"))
         && attrs.get("name").is_some_and(|name| !name.is_empty())
         && [
-            "disabled",
             "form",
             "readonly",
             "pattern",
@@ -739,11 +758,10 @@ fn is_editable_text_input(document: &Document, node: NodeId, element: &ElementDa
         ]
         .iter()
         .all(|attribute| !attrs.contains_key(*attribute))
+        && !disabled.contains(node)
         && !html_ancestor_path(document, node).any(|(_, element)| {
-            matches!(
-                element.tag_name.as_str(),
-                "fieldset" | "datalist" | "select"
-            ) || element.attributes.contains_key("inert")
+            matches!(element.tag_name.as_str(), "datalist" | "select")
+                || element.attributes.contains_key("inert")
         })
 }
 
@@ -766,17 +784,18 @@ fn get_form_entries(
     let mut remaining = MAX_FORM_DATA_BYTES;
     let mut edited = false;
     let text = sanitize_text_input(text)?;
+    let mut disabled = DisabledFormControls::new(document);
     for (id, element) in form_elements(document, form).skip(1) {
         let attrs = &element.attributes;
         let tag = element.tag_name.as_str();
         if matches!(
             tag,
-            "form" | "fieldset" | "datalist" | "select" | "textarea" | "object" | "noscript"
+            "form" | "datalist" | "select" | "textarea" | "object" | "noscript"
         ) || (matches!(tag, "input" | "button") && attrs.contains_key("form"))
         {
             return None;
         }
-        if attrs.contains_key("disabled") {
+        if matches!(tag, "input" | "button") && disabled.contains(id) {
             continue;
         }
         let name = attrs.get("name").filter(|value| !value.is_empty());
@@ -792,7 +811,7 @@ fn get_form_entries(
                         default_value()
                     }
                 } else if id == field
-                    && is_editable_text_input(document, id, element)
+                    && is_editable_text_input(document, id, element, &mut disabled)
                     && !(validate && text.is_empty() && attrs.contains_key("required"))
                 {
                     edited = true;

@@ -2005,3 +2005,81 @@ fn hidden_items_do_not_capture_input_or_change_get_form_values() {
         "https://app.example.test/results?q=Guide+%D0%93%D0%B8%D0%B4&lang=ru-RU&_charset_=UTF-8"
     );
 }
+
+#[test]
+fn fieldset_first_legend_exempts_controls_but_other_disabled_entries_are_omitted() {
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(
+        &mut view,
+        &format!(
+            "{EDITABLE_FORM_STYLE}<form action=/results><fieldset disabled>
+             <input name=before value=ignored>
+             <legend><input name=q value='Guide Гид'>
+               <input type=hidden name=lang value=ru>
+               <fieldset disabled><input type=hidden name=nested value=ignored></fieldset>
+               <button name=go value=search>Find</button></legend>
+             <legend><input type=hidden name=later value=ignored></legend>
+             <input type=hidden name=after value=ignored>
+             </fieldset></form>"
+        ),
+    );
+
+    assert!(!view.focus_form_text_input_at(TEXT_INPUT_POINT));
+    let tab = PlatformInputEvent::Keyboard(KeyboardInputEvent {
+        physical_key: PhysicalKey::code("Tab").unwrap(),
+        key: KeyValue::named("Tab").unwrap(),
+        ..enter_key()
+    });
+    assert_eq!(view.handle_document_input(&tab).unwrap(), None);
+    assert_eq!(view.focused_form_text_value(), Some("Guide Гид"));
+    view.render(VIEWPORT).unwrap();
+    assert_eq!(view.handle_document_input(&tab).unwrap(), None);
+    assert_eq!(view.focused_form_text_value(), None);
+    view.render(VIEWPORT).unwrap();
+    let Some(NavigationStartOutcome::Started(start)) = view
+        .handle_document_input(&PlatformInputEvent::Keyboard(enter_key()))
+        .unwrap()
+    else {
+        panic!("the submit button in the first legend should be reachable by Tab");
+    };
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/results?q=Guide+%D0%93%D0%B8%D0%B4&lang=ru&go=search"
+    );
+}
+
+#[test]
+fn fieldset_disabled_default_button_blocks_enter_but_allows_enabled_submitter() {
+    let mut view = new_view(ResourceBudget::default());
+    commit_fixture(
+        &mut view,
+        &format!(
+            "{EDITABLE_FORM_STYLE}<form action=/results>
+             <fieldset disabled><button name=go value=disabled>Disabled</button></fieldset>
+             <fieldset><input id=term name=q value=ready><button name=go value=enabled>Find</button></fieldset>
+             </form>"
+        ),
+    );
+
+    assert!(view.focus_form_text_input_at(Point { x: 10.0, y: 28.0 }));
+    assert_eq!(
+        view.handle_form_input(&PlatformInputEvent::Keyboard(enter_key()))
+            .unwrap(),
+        FormInputOutcome::Ignored,
+    );
+    assert_eq!(
+        view.begin_painted_get_form_navigation(Point { x: 10.0, y: 8.0 }, "term", "ready")
+            .unwrap(),
+        None
+    );
+    let Some(NavigationStartOutcome::Started(start)) = view
+        .begin_painted_get_form_navigation(Point { x: 10.0, y: 48.0 }, "term", "ready")
+        .unwrap()
+    else {
+        panic!("an enabled submitter should work after a disabled default button");
+    };
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/results?q=ready&go=enabled"
+    );
+}

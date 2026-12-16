@@ -2,7 +2,7 @@ use super::{
     AccessibilityNodeId, AccessibilityRole, AccessibilityState, AccessibilityTree,
     AccessibilityTreeState, role_for_node, state_for_node,
 };
-use rarog_dom::{Document, NodeId};
+use rarog_dom::{DisabledFormControls, Document, NodeId};
 use std::collections::VecDeque;
 use std::fmt;
 
@@ -347,7 +347,11 @@ impl AccessibilityTreeState {
             .node(source)
             .ok_or(AccessibilityActionError::SourceNotLive(source))?;
         let live_role = role_for_node(&live_node.kind);
-        let live_state = state_for_node(&live_node.kind, live_role);
+        let live_state = state_for_node(
+            &live_node.kind,
+            live_role,
+            DisabledFormControls::new(document).contains(source),
+        );
         if live_role != role || live_state != state {
             return Err(AccessibilityActionError::InconsistentAuthority);
         }

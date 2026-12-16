@@ -1049,13 +1049,13 @@ mod tests {
     }
 
     #[test]
-    fn loopback_enter_submits_focused_text_and_hidden_fields_in_order() {
+    fn loopback_enter_submits_enabled_fieldset_controls_in_order() {
         let (url, server) = serve(vec![
             Reply {
                 path: "/index.html",
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8",
-                body: b"<!doctype html><link rel=stylesheet href=form.css><form action=results><input type=HiDdEn name=lang value=ru><input name=q value='find ' required><button type=reset>Reset</button><button name=go value=search>Find</button></form>",
+                body: b"<!doctype html><link rel=stylesheet href=form.css><form action=results><fieldset><input type=HiDdEn name=lang value=ru><input name=q value='find ' required><fieldset disabled><input type=hidden name=omit value=disabled></fieldset><button type=reset>Reset</button><button name=go value=search>Find</button></fieldset></form>",
             },
             Reply {
                 path: "/form.css",
