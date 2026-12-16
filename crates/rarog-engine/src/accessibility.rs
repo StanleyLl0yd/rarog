@@ -332,6 +332,54 @@ mod tests {
     }
 
     #[test]
+    fn fieldset_mutation_updates_inherited_disabled_state_and_blocks_accessibility_actions() {
+        use rarog_accessibility::DomAccessibilityActionExecutor;
+
+        let mut session = RenderSession::new(
+            "<fieldset><button>Send</button></fieldset>",
+            RenderOptions::default(),
+        )
+        .unwrap();
+        let fieldset = find_tag(session.document(), "fieldset");
+        let button = find_tag(session.document(), "button");
+        let state = |session: &RenderSession| {
+            let node = session
+                .accessibility_snapshot()
+                .unwrap()
+                .tree()
+                .node_for_source(button)
+                .unwrap();
+            (node.id(), node.state())
+        };
+        let (identity, enabled) = state(&session);
+        assert!(enabled.focusable());
+        session
+            .document_mut()
+            .set_attribute(fieldset, "disabled", "")
+            .unwrap();
+        session.update().unwrap();
+        let (disabled_id, disabled) = state(&session);
+        assert_eq!(disabled_id, identity);
+        assert!(disabled.disabled());
+        assert!(!disabled.focusable());
+        assert!(matches!(
+            session.perform_accessibility_action(
+                &mut DomAccessibilityActionExecutor,
+                identity,
+                AccessibilityAction::Invoke,
+            ),
+            Err(AccessibilityActionError::UnsupportedAction { .. })
+        ));
+
+        session
+            .document_mut()
+            .remove_attribute(fieldset, "disabled")
+            .unwrap();
+        session.update().unwrap();
+        assert_eq!(state(&session), (identity, enabled));
+    }
+
+    #[test]
     fn detach_and_reattach_restore_accessibility_identity() {
         let mut session =
             RenderSession::new("<div><button>Save</button></div>", RenderOptions::default())

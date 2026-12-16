@@ -3,7 +3,7 @@ use super::{
 };
 use crate::{focus_box, focused_fragment};
 use rarog_compositor::FrameCause;
-use rarog_dom::{Document, NodeId};
+use rarog_dom::{DisabledFormControls, Document, NodeId};
 use rarog_types::{Point, Size};
 use std::collections::BTreeSet;
 
@@ -32,6 +32,7 @@ impl View {
         }
 
         let mut targets = Vec::new();
+        let mut disabled = DisabledFormControls::new(document);
         for (index, (node, element)) in html_elements(document).enumerate() {
             if !laid_out.contains(&node) {
                 continue;
@@ -48,16 +49,13 @@ impl View {
                 "a" => attrs.contains_key("href") && !attrs.contains_key("download"),
                 "button" => {
                     let mut path = html_ancestor_path(document, node);
-                    !attrs.contains_key("disabled")
+                    !disabled.contains(node)
                         && !attrs.contains_key("form")
                         && attrs
                             .get("type")
                             .is_none_or(|value| value.eq_ignore_ascii_case("submit"))
                         && !path.clone().any(|(_, ancestor)| {
-                            matches!(
-                                ancestor.tag_name.as_str(),
-                                "fieldset" | "datalist" | "select"
-                            )
+                            matches!(ancestor.tag_name.as_str(), "datalist" | "select")
                         })
                         && path
                             .find(|(_, ancestor)| ancestor.tag_name.as_str() == "form")
@@ -67,7 +65,9 @@ impl View {
                                     .is_none_or(|value| value.eq_ignore_ascii_case("get"))
                             })
                 }
-                "input" => self.keyboard_text_target(node, element).is_some(),
+                "input" => self
+                    .keyboard_text_target(node, element, &mut disabled)
+                    .is_some(),
                 _ => false,
             };
             if eligible && focus_ancestry_is_visible(document, node) {
@@ -88,7 +88,7 @@ impl View {
         let Some((_, node, element)) = targets.get(next) else {
             return;
         };
-        let text = self.keyboard_text_target(*node, element);
+        let text = self.keyboard_text_target(*node, element, &mut disabled);
         self.keyboard_focus = Some(KeyboardFocus {
             node: *node,
             reveal: true,

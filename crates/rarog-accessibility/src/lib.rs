@@ -3,7 +3,7 @@ mod invalidation;
 pub use actions::*;
 pub use invalidation::*;
 
-use rarog_dom::{Document, ElementData, Namespace, NodeId, NodeKind};
+use rarog_dom::{DisabledFormControls, Document, ElementData, Namespace, NodeId, NodeKind};
 use rarog_layout::{Fragment, FragmentTree};
 use rarog_types::Rect;
 use std::collections::{BTreeMap, BTreeSet};
@@ -296,6 +296,7 @@ impl AccessibilityTreeState {
         let mut total_name_bytes = 0usize;
         let mut stack = vec![document.root()];
         let mut dom_nodes_queued = 1usize;
+        let mut disabled = DisabledFormControls::new(document);
 
         while let Some(source) = stack.pop() {
             let node = document
@@ -363,7 +364,7 @@ impl AccessibilityTreeState {
                 source,
                 role,
                 name,
-                state: state_for_node(&node.kind, role),
+                state: state_for_node(&node.kind, role, disabled.contains(source)),
                 bounds: node_bounds,
             });
         }
@@ -649,7 +650,11 @@ fn role_for_element(element: &ElementData) -> AccessibilityRole {
     AccessibilityRole::GenericContainer
 }
 
-fn state_for_node(kind: &NodeKind, role: AccessibilityRole) -> AccessibilityState {
+fn state_for_node(
+    kind: &NodeKind,
+    role: AccessibilityRole,
+    control_disabled: bool,
+) -> AccessibilityState {
     let NodeKind::Element(element) = kind else {
         return AccessibilityState::default();
     };
@@ -660,7 +665,7 @@ fn state_for_node(kind: &NodeKind, role: AccessibilityRole) -> AccessibilityStat
             | AccessibilityRole::TextField
             | AccessibilityRole::CheckBox
             | AccessibilityRole::RadioButton
-    ) && element.attributes.contains_key("disabled");
+    ) && (control_disabled || element.attributes.contains_key("disabled"));
     let disabled = native_disabled || aria_disabled == Some(true);
     let expanded = boolean_attribute_value(element, "aria-expanded");
     let checked = boolean_attribute_value(element, "aria-checked").or_else(|| {
