@@ -1,6 +1,8 @@
 use crate::{SelectorDependency, SelectorDependencyScope, SelectorInvalidationKey, Specificity};
 use cssparser::{BasicParseErrorKind, ParseError, Parser, Token};
-use rarog_dom::{Directionality, Document, DocumentMode, NodeId, NodeKind};
+use rarog_dom::{Directionality, Document, DocumentMode, ElementData, Namespace, NodeId, NodeKind};
+
+use std::{borrow::Cow, fmt::Write};
 
 const MAX_SELECTOR_COMPOUNDS: usize = 64;
 const MAX_SIMPLE_SELECTORS: usize = 64;
@@ -18,7 +20,161 @@ pub enum Combinator {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttributeSelector {
     pub name: String,
-    pub value: Option<String>,
+    pub comparison: Option<AttributeComparison>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttributeComparison {
+    pub operator: AttributeOperator,
+    pub value: String,
+    pub case: AttributeCase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttributeOperator {
+    Equals,
+    Includes,
+    DashMatch,
+    Prefix,
+    Suffix,
+    Substring,
+}
+
+impl AttributeOperator {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Equals => "=",
+            Self::Includes => "~=",
+            Self::DashMatch => "|=",
+            Self::Prefix => "^=",
+            Self::Suffix => "$=",
+            Self::Substring => "*=",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttributeCase {
+    DocumentDefault,
+    AsciiInsensitive,
+    Sensitive,
+}
+
+impl AttributeSelector {
+    fn matches(&self, element: &ElementData) -> bool {
+        let html = element.namespace == Namespace::Html;
+        let name = if html && self.name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(self.name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(self.name.as_str())
+        };
+        let Some(actual) = element.attributes.get(name.as_ref()) else {
+            return false;
+        };
+        let Some(comparison) = &self.comparison else {
+            return true;
+        };
+        let ascii_insensitive = match comparison.case {
+            AttributeCase::DocumentDefault => html && html_attribute_value_ignores_case(&name),
+            AttributeCase::AsciiInsensitive => true,
+            AttributeCase::Sensitive => false,
+        };
+        comparison.matches(actual, ascii_insensitive)
+    }
+}
+
+impl AttributeComparison {
+    fn matches(&self, actual: &str, ascii_insensitive: bool) -> bool {
+        let value = self.value.as_str();
+        let equals = |candidate: &str| {
+            if ascii_insensitive {
+                candidate.eq_ignore_ascii_case(value)
+            } else {
+                candidate == value
+            }
+        };
+        let prefix_matches = || actual.get(..value.len()).is_some_and(equals);
+        match self.operator {
+            AttributeOperator::Equals => equals(actual),
+            AttributeOperator::Includes => actual.split_ascii_whitespace().any(equals),
+            AttributeOperator::DashMatch => {
+                equals(actual)
+                    || (actual.as_bytes().get(value.len()) == Some(&b'-') && prefix_matches())
+            }
+            AttributeOperator::Prefix => !value.is_empty() && prefix_matches(),
+            AttributeOperator::Suffix => {
+                !value.is_empty()
+                    && actual
+                        .len()
+                        .checked_sub(value.len())
+                        .and_then(|start| actual.get(start..))
+                        .is_some_and(equals)
+            }
+            AttributeOperator::Substring => {
+                !value.is_empty()
+                    && if ascii_insensitive {
+                        actual
+                            .to_ascii_lowercase()
+                            .contains(&value.to_ascii_lowercase())
+                    } else {
+                        actual.contains(value)
+                    }
+            }
+        }
+    }
+}
+
+fn html_attribute_value_ignores_case(name: &str) -> bool {
+    // HTML Standard, Case-sensitivity of selectors.
+    matches!(
+        name,
+        "accept"
+            | "accept-charset"
+            | "align"
+            | "alink"
+            | "axis"
+            | "bgcolor"
+            | "charset"
+            | "checked"
+            | "clear"
+            | "codetype"
+            | "color"
+            | "compact"
+            | "declare"
+            | "defer"
+            | "dir"
+            | "direction"
+            | "disabled"
+            | "enctype"
+            | "face"
+            | "frame"
+            | "hreflang"
+            | "http-equiv"
+            | "lang"
+            | "language"
+            | "link"
+            | "media"
+            | "method"
+            | "multiple"
+            | "nohref"
+            | "noresize"
+            | "noshade"
+            | "nowrap"
+            | "readonly"
+            | "rel"
+            | "rev"
+            | "rules"
+            | "scope"
+            | "scrolling"
+            | "selected"
+            | "shape"
+            | "target"
+            | "text"
+            | "type"
+            | "valign"
+            | "valuetype"
+            | "vlink"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,7 +222,7 @@ impl CompoundSelector {
             attributes: self
                 .attributes
                 .iter()
-                .map(|attribute| attribute.name.clone())
+                .flat_map(|attribute| [attribute.name.clone(), attribute.name.to_ascii_lowercase()])
                 .collect(),
         }
     }
@@ -113,17 +269,12 @@ impl CompoundSelector {
                 return false;
             }
         }
-        for attribute in &self.attributes {
-            let Some(value) = element.attributes.get(&attribute.name) else {
-                return false;
-            };
-            if attribute
-                .value
-                .as_ref()
-                .is_some_and(|expected| value != expected)
-            {
-                return false;
-            }
+        if self
+            .attributes
+            .iter()
+            .any(|attribute| !attribute.matches(element))
+        {
+            return false;
         }
         for pseudo_class in &self.pseudo_classes {
             if !matches_pseudo_class(document, node, pseudo_class) {
@@ -145,11 +296,17 @@ impl CompoundSelector {
         }
         for attribute in &self.attributes {
             output.push('[');
-            output.push_str(&attribute.name);
-            if let Some(value) = &attribute.value {
-                output.push_str("=\"");
-                output.push_str(&value.replace('"', "\\\""));
+            let _ = cssparser::serialize_identifier(&attribute.name, &mut output);
+            if let Some(comparison) = &attribute.comparison {
+                output.push_str(comparison.operator.as_str());
                 output.push('"');
+                let _ = cssparser::CssStringWriter::new(&mut output).write_str(&comparison.value);
+                output.push('"');
+                match comparison.case {
+                    AttributeCase::DocumentDefault => {}
+                    AttributeCase::AsciiInsensitive => output.push_str(" i"),
+                    AttributeCase::Sensitive => output.push_str(" s"),
+                }
             }
             output.push(']');
         }
@@ -534,30 +691,41 @@ fn next_compact_token<'i>(input: &mut Parser<'i>) -> Result<Token<'i>, ParseErro
 fn parse_attribute_selector<'i>(
     input: &mut Parser<'i>,
 ) -> Result<AttributeSelector, ParseError<()>> {
-    let name = match input.next() {
-        Ok(Token::Ident(name)) => name.to_ascii_lowercase(),
-        Ok(_) => return Err(ParseError::custom(())),
-        Err(error) => return Err(error.into()),
-    };
-
+    let name = input.expect_ident()?.to_string();
     if input.is_exhausted() {
-        return Ok(AttributeSelector { name, value: None });
+        return Ok(AttributeSelector {
+            name,
+            comparison: None,
+        });
     }
 
-    match input.next() {
-        Ok(Token::Delim('=')) => {}
-        Ok(_) => return Err(ParseError::custom(())),
-        Err(error) => return Err(error.into()),
-    }
-    let value = match input.next() {
-        Ok(Token::Ident(value) | Token::QuotedString(value)) => value.to_string(),
-        Ok(_) => return Err(ParseError::custom(())),
-        Err(error) => return Err(error.into()),
+    let operator = match input.next()? {
+        Token::Delim('=') => AttributeOperator::Equals,
+        Token::IncludeMatch => AttributeOperator::Includes,
+        Token::DashMatch => AttributeOperator::DashMatch,
+        Token::PrefixMatch => AttributeOperator::Prefix,
+        Token::SuffixMatch => AttributeOperator::Suffix,
+        Token::SubstringMatch => AttributeOperator::Substring,
+        _ => return Err(ParseError::custom(())),
     };
-    input.expect_exhausted().map_err(ParseError::from)?;
+    let value = input.expect_ident_or_string()?.to_string();
+    let case = if input.is_exhausted() {
+        AttributeCase::DocumentDefault
+    } else {
+        match input.expect_ident()? {
+            flag if flag.eq_ignore_ascii_case("i") => AttributeCase::AsciiInsensitive,
+            flag if flag.eq_ignore_ascii_case("s") => AttributeCase::Sensitive,
+            _ => return Err(ParseError::custom(())),
+        }
+    };
+    input.expect_exhausted()?;
     Ok(AttributeSelector {
         name,
-        value: Some(value),
+        comparison: Some(AttributeComparison {
+            operator,
+            value,
+            case,
+        }),
     })
 }
 

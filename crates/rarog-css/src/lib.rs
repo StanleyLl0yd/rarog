@@ -2,7 +2,8 @@ mod selector;
 mod syntax;
 
 pub use selector::{
-    AttributeSelector, Combinator, CompoundSelector, PseudoClass, Selector, parse_selector,
+    AttributeCase, AttributeComparison, AttributeOperator, AttributeSelector, Combinator,
+    CompoundSelector, PseudoClass, Selector, parse_selector,
 };
 
 use rarog_dom::{Document, DocumentMode, MutationKind, NodeId, NodeKind};
@@ -2361,7 +2362,7 @@ fn selector_snapshot(selector: &Selector) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rarog_dom::{ElementData, NodeKind};
+    use rarog_dom::{ElementData, Namespace, NodeKind};
 
     fn document_with_element(tag: &str, attributes: &[(&str, &str)]) -> (Document, NodeId) {
         let mut document = Document::new();
@@ -2376,6 +2377,73 @@ mod tests {
             )
             .unwrap();
         (document, node)
+    }
+
+    #[test]
+    fn attribute_selectors_match_values_and_case_without_changing_dom_values() {
+        let (mut document, node) = document_with_element(
+            "a",
+            &[
+                ("lang", "RU-ru"),
+                ("href", "/Docs/Гид.html"),
+                ("rel", "TAG\talternate\u{c}next"),
+                ("data-name", "TAG Я"),
+                ("data-empty", ""),
+            ],
+        );
+        let svg = document
+            .append_new(
+                document.root(),
+                NodeKind::Element(ElementData::new(Namespace::Svg, "svg")),
+            )
+            .unwrap();
+        document.set_attribute(svg, "viewBox", "0 0 42 21").unwrap();
+        document.set_attribute(svg, "lang", "RU-ru").unwrap();
+        for (selector, expected) in [
+            ("[data-empty='']", true),
+            ("[data-empty^='']", false),
+            ("[data-empty$='']", false),
+            ("[data-empty*='']", false),
+            ("[data-empty~='']", false),
+            ("[rel~='alternate next']", false),
+            ("[rel~=next]", true),
+            ("[REL~=tag]", true),
+            ("[rel~=tag s]", false),
+            ("[lang|=ru]", true),
+            ("[lang|=r]", false),
+            ("[data-name*=tag I]", true),
+            ("[data-name*=tag]", false),
+            ("[data-name$='я' i]", false),
+            ("[href^='/docs/' i]", true),
+            ("[href$='гид.html' i]", false),
+            ("[href$='Гид.html']", true),
+            ("[href*='Docs/Гид']", true),
+            ("[href*=guide]", false),
+        ] {
+            let parsed = parse_selector(selector).expect(selector);
+            assert_eq!(parsed.matches(&document, node), expected, "{selector}");
+            let snapshot = parsed.snapshot();
+            let roundtripped = parse_selector(&snapshot).unwrap();
+            assert_eq!(
+                roundtripped.matches(&document, node),
+                expected,
+                "{selector}"
+            );
+            assert_eq!(roundtripped.snapshot(), snapshot);
+        }
+        for (selector, expected) in [
+            ("[viewBox]", true),
+            ("[viewbox]", false),
+            ("[lang|=ru]", false),
+        ] {
+            assert_eq!(
+                parse_selector(selector).unwrap().matches(&document, svg),
+                expected
+            );
+        }
+        for invalid in ["[href i]", "[href^=]", "[href='a' x]", "[href='a' i s]"] {
+            assert!(parse_selector(invalid).is_none(), "{invalid}");
+        }
     }
 
     #[test]
