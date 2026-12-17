@@ -2083,3 +2083,113 @@ fn fieldset_disabled_default_button_blocks_enter_but_allows_enabled_submitter() 
         "https://app.example.test/results?q=ready&go=enabled"
     );
 }
+
+#[test]
+fn choice_form_submits_initial_checked_values_in_document_order() {
+    let mut view = new_view(ResourceBudget::default());
+    let choices = "<input type=CheckBox name=subscribe checked>
+         <input type=checkbox name=unchecked value=ignored>
+         <input type=checkbox name=empty value='' checked>
+         <input type=checkbox name=subscribe value='Да' checked>
+         <input type=radio name=plan value=old checked>
+         <input type=radio name=Plan value=separate checked>
+         <input type=radio name=plan value=new checked>
+         <input type=radio name=plan value=unselected>
+         <input type=radio name=blocked value=old checked>
+         <fieldset disabled><input type=radio name=blocked value=last checked></fieldset>
+         <input type=checkbox checked value=nameless>";
+    commit_fixture(
+        &mut view,
+        &format!(
+            "{FORM_STYLE}<form action=/results>{FORM_FIELD}{choices}<button name=go value=find>Find</button></form>"
+        ),
+    );
+    let Some(NavigationStartOutcome::Started(start)) = view
+        .begin_painted_get_form_navigation(SUBMIT_POINT, "term", "Guide Гид")
+        .unwrap()
+    else {
+        panic!("expected GET submission with checked choice fields");
+    };
+    assert_eq!(
+        start.transport().request().url().as_str(),
+        "https://app.example.test/results?q=Guide+%D0%93%D0%B8%D0%B4&subscribe=on&empty=&subscribe=%D0%94%D0%B0&Plan=separate&plan=new&go=find"
+    );
+}
+
+#[test]
+fn choice_form_checks_required_states_and_preserves_pending_navigation() {
+    let mut view = new_view(ResourceBudget::default());
+    let checkbox = "<input type=checkbox name=consent required>";
+    let radio = "<input type=radio name=plan required disabled><input type=radio name=plan value=available>";
+    let selected_radio =
+        "<input type=radio name=plan required disabled><input type=radio name=plan checked>";
+    for (form, choices, button, expected_query) in [
+        ("", checkbox, "", None),
+        ("", radio, "", None),
+        ("", selected_radio, "", Some("q=ready&plan=on")),
+        ("novalidate", checkbox, "", Some("q=ready")),
+        ("", radio, "formnovalidate", Some("q=ready")),
+    ] {
+        commit_fixture(
+            &mut view,
+            &format!(
+                "{FORM_STYLE}<form {form} action=/results>{FORM_FIELD}{choices}<button {button}>Find</button></form>"
+            ),
+        );
+        let (previous, _) = navigate(&mut view, URL);
+        let outcome = view
+            .begin_painted_get_form_navigation(SUBMIT_POINT, "term", "ready")
+            .unwrap();
+        if let Some(query) = expected_query {
+            let Some(NavigationStartOutcome::Started(start)) = outcome else {
+                panic!("expected GET with {query}");
+            };
+            assert_eq!(start.superseded(), Some(previous));
+            assert_eq!(
+                start.transport().request().url().as_str(),
+                format!("https://app.example.test/results?{query}")
+            );
+        } else {
+            assert_eq!(outcome, None);
+            assert_eq!(view.pending_navigation(), Some(previous));
+        }
+    }
+}
+
+#[test]
+fn choice_form_counts_only_submitted_controls_toward_the_entry_limit() {
+    let mut view = new_view(ResourceBudget::default());
+    let unchecked = "<input type=checkbox name=inactive>".repeat(32);
+    let active = "<input type=checkbox name=active checked>";
+    let mut fields = active.repeat(15);
+    for overflow in [false, true] {
+        commit_fixture(
+            &mut view,
+            &format!(
+                "{FORM_STYLE}<form action=/results>{FORM_FIELD}{fields}{unchecked}<button>Find</button></form>"
+            ),
+        );
+        let outcome = view
+            .begin_painted_get_form_navigation(SUBMIT_POINT, "term", "ready")
+            .unwrap();
+        if overflow {
+            assert_eq!(outcome, None);
+            assert!(view.pending_navigation().is_none());
+        } else {
+            let Some(NavigationStartOutcome::Started(start)) = outcome else {
+                panic!("unchecked fields must not consume the GET entry budget");
+            };
+            assert_eq!(
+                start
+                    .transport()
+                    .request()
+                    .url()
+                    .as_str()
+                    .matches("&active=on")
+                    .count(),
+                15
+            );
+        }
+        fields.push_str(active);
+    }
+}

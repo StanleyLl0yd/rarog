@@ -13,6 +13,7 @@ use rarog_platform::{
 };
 use rarog_types::Point;
 use rarog_url::WebUrl;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -772,6 +773,44 @@ fn form_elements(
     html_elements_from(document, root, |tag| tag == "template")
 }
 
+#[derive(Default)]
+struct RadioGroup {
+    checked: Option<NodeId>,
+    required: bool,
+}
+
+fn initial_radio_groups(
+    document: &Document,
+    form: NodeId,
+    validate: bool,
+) -> BTreeMap<&str, RadioGroup> {
+    let mut groups = BTreeMap::<_, RadioGroup>::new();
+    for (node, element) in form_elements(document, form).skip(1) {
+        let attrs = &element.attributes;
+        if element.tag_name.as_str() != "input"
+            || !attrs
+                .get("type")
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("radio"))
+        {
+            continue;
+        }
+        let Some(name) = attrs.get("name").filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        let checked = attrs.contains_key("checked");
+        let required = validate && attrs.contains_key("required");
+        if checked || required {
+            let group = groups.entry(name.as_str()).or_default();
+            if checked {
+                // Initial checkedness is last-wins even if this member is disabled.
+                group.checked = Some(node);
+            }
+            group.required |= required;
+        }
+    }
+    groups
+}
+
 fn get_form_entries(
     document: &Document,
     form: NodeId,
@@ -784,6 +823,7 @@ fn get_form_entries(
     let mut remaining = MAX_FORM_DATA_BYTES;
     let mut edited = false;
     let text = sanitize_text_input(text)?;
+    let radio_groups = initial_radio_groups(document, form, validate);
     let mut disabled = DisabledFormControls::new(document);
     for (id, element) in form_elements(document, form).skip(1) {
         let attrs = &element.attributes;
@@ -798,18 +838,45 @@ fn get_form_entries(
         if matches!(tag, "input" | "button") && disabled.contains(id) {
             continue;
         }
-        let name = attrs.get("name").filter(|value| !value.is_empty());
+        let name = attrs
+            .get("name")
+            .map(String::as_str)
+            .filter(|value| !value.is_empty());
         let default_value = || attrs.get("value").map_or("", String::as_str);
         let value = match tag {
             "button" if id == submitter => default_value(),
             "input" => {
                 let kind = attrs.get("type").map_or("text", String::as_str);
+                let is_radio = kind.eq_ignore_ascii_case("radio");
                 if kind.eq_ignore_ascii_case("hidden") {
                     if name.is_some_and(|name| name.eq_ignore_ascii_case("_charset_")) {
                         "UTF-8"
                     } else {
                         default_value()
                     }
+                } else if is_radio || kind.eq_ignore_ascii_case("checkbox") {
+                    let group = name
+                        .filter(|_| is_radio)
+                        .and_then(|name| radio_groups.get(name));
+                    let (checked, missing) = group.map_or_else(
+                        || {
+                            let checked = attrs.contains_key("checked");
+                            (checked, attrs.contains_key("required") && !checked)
+                        },
+                        |group| {
+                            (
+                                group.checked == Some(id),
+                                group.required && group.checked.is_none(),
+                            )
+                        },
+                    );
+                    if validate && missing {
+                        return None;
+                    }
+                    if !checked {
+                        continue;
+                    }
+                    attrs.get("value").map_or("on", String::as_str)
                 } else if id == field
                     && is_editable_text_input(document, id, element, &mut disabled)
                     && !(validate && text.is_empty() && attrs.contains_key("required"))

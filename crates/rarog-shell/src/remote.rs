@@ -1049,13 +1049,13 @@ mod tests {
     }
 
     #[test]
-    fn loopback_enter_submits_enabled_fieldset_controls_in_order() {
+    fn loopback_enter_submits_enabled_fieldset_choices_in_order() {
         let (url, server) = serve(vec![
             Reply {
                 path: "/index.html",
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8",
-                body: b"<!doctype html><link rel=stylesheet href=form.css><form action=results><fieldset><input type=HiDdEn name=lang value=ru><input name=q value='find ' required><fieldset disabled><input type=hidden name=omit value=disabled></fieldset><button type=reset>Reset</button><button name=go value=search>Find</button></fieldset></form>",
+                body: b"<!doctype html><link rel=stylesheet href=form.css><form action=results><fieldset><input type=HiDdEn name=lang value=ru><input name=q value='find ' required><fieldset disabled><input type=hidden name=omit value=disabled></fieldset><input type=checkbox name=detail checked><input type=checkbox name=unselected><input type=radio name=layout value=compact checked><button type=reset>Reset</button><button name=go value=search>Find</button></fieldset></form>",
             },
             Reply {
                 path: "/form.css",
@@ -1064,7 +1064,7 @@ mod tests {
                 body: b"body{margin:0} input{display:block;width:80px;height:20px;background:silver} button{display:block;width:80px;height:24px;background:red}",
             },
             Reply {
-                path: "/results?lang=ru&q=find+snow+%26+%E9%9B%AA%21&go=search",
+                path: "/results?lang=ru&q=find+snow+%26+%E9%9B%AA%21&detail=on&layout=compact&go=search",
                 status: "200 OK",
                 headers: "Content-Type: text/html; charset=utf-8",
                 body: b"<!doctype html><link rel=stylesheet href=results.css><p>Results</p>",
